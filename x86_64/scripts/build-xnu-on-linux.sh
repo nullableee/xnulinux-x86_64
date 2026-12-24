@@ -27,6 +27,10 @@ linker needs private host libraries. XNU_HOST_MACHO_HEADERS and
 XNU_HOST_MACHO_LIBDIR select native cctools headers/libraries for Linux SETUP
 utilities. HOST_TCSH can select a locally provided tcsh. Build resource usage
 is limited to one make job.
+XNU_PROFILE_RUNTIME and XNU_PROFILE_RUNTIME_SHA256 select a verified, pinned
+single-architecture Mach-O compiler-rt profile archive for the target compiler.
+The 10.15 SDK's libcc_kext implements an incompatible older PGO ABI. Build
+the compatible archive with build-xnu-profile-runtime.sh first.
 
 IIG_BUNDLE selects the unpacked verified Xcode-generated source bundle. No
 implicit fallback to the old local placeholder iig-linux is allowed.
@@ -64,7 +68,7 @@ for p in "$src" "$tc" "$sdk"; do
     case "$build/" in "$p/"*) fail 'Build directory must be outside source, toolchain and SDK.' ;; esac
     case "$p/" in "$build/"*) fail 'Build directory must not enclose source, toolchain or SDK.' ;; esac
 done
-for t in realpath file python3 make sha256sum nice ionice timeout find awk gawk llvm-readobj llvm-objdump git; do
+for t in realpath file python3 make sha256sum nice ionice timeout find awk gawk llvm-ar llvm-nm llvm-readobj llvm-objdump git; do
     command -v "$t" >/dev/null || fail "Missing host utility: $t"
 done
 # Preserve executable names for clang++ symlinks; the driver uses argv[0].
@@ -124,10 +128,21 @@ cat > "$run/bin/darwin-clang" <<'WRAPPER'
 set -euo pipefail
 case ${0##*/} in darwin-clang++) driver=$XNU_LINUX_TARGET_CXX ;; *) driver=$XNU_LINUX_TARGET_CC ;; esac
 link=(--ld-path="$XNU_LINUX_WRAPPERS/darwin-ld")
+codegen=no
+no_backend=no
+dtor_flags=()
 for arg in "$@"; do
-    case "$arg" in -c|-E|-S|-fsyntax-only|-M|-MM|-emit-llvm) link=(); break ;; esac
+    case "$arg" in
+        -c|-S) link=(); codegen=yes ;;
+        -E|-fsyntax-only|-M|-MM|-emit-llvm) link=(); no_backend=yes ;;
+    esac
 done
-exec "$driver" --target=x86_64-apple-darwin "${link[@]}" "$@"
+# XNU unloads KLD by walking Mach-O terminators. On Darwin LLVM can lower
+# llvm.global_dtors to userspace __cxa_atexit instead. Keep real terminators.
+if [[ ${0##*/} == darwin-clang++ && $codegen == yes && $no_backend == no ]]; then
+    dtor_flags=(-mllvm -disable-atexit-based-global-dtor-lowering)
+fi
+exec "$driver" --target=x86_64-apple-darwin "${link[@]}" "${dtor_flags[@]}" "$@"
 WRAPPER
 chmod 700 "$run/bin/darwin-clang"
 ln -s darwin-clang "$run/bin/darwin-clang++"
@@ -217,6 +232,26 @@ if [[ -s $archive ]]; then
 else
     blocked 'Missing Mach-O libcc_kext.a in SDK.'
 fi
+# Never let -lcc_kext silently substitute an older PGO implementation.
+# Copy into this private run before checking its digest and link that same copy.
+profile_stage="$run/probe/libxnu_profile.a"
+if [[ -z ${XNU_PROFILE_RUNTIME:-} || ! -f $XNU_PROFILE_RUNTIME || ! -r $XNU_PROFILE_RUNTIME ||
+      ! ${XNU_PROFILE_RUNTIME_SHA256:-} =~ ^[[:xdigit:]]{64}$ ]]; then
+    blocked 'Set XNU_PROFILE_RUNTIME and XNU_PROFILE_RUNTIME_SHA256 for the pinned Darwin compiler-rt (build-xnu-profile-runtime.sh).'
+elif [[ ! $profile_stage =~ ^[a-zA-Z0-9_./+-]+$ ]]; then
+    blocked 'Profile runtime link argument needs a build path with only letters, digits, dot, slash, plus, underscore or hyphen.'
+elif cp -- "$XNU_PROFILE_RUNTIME" "$profile_stage" &&
+     bash "$here/linux/verify-profile-archive.sh" "$profile_stage" "$XNU_PROFILE_RUNTIME_SHA256" > "$run/probe/profile-archive.log" 2>&1 &&
+     "$run/bin/darwin-clang++" -### -fapple-kext -nostdlib -mmacosx-version-min=26.0 "$run/probe/target.o" \
+         "-Wl,$profile_stage" -lcc_kext -o "$run/probe/unused" > "$run/probe/profile-driver.log" 2>&1 &&
+     awk -v ld="\"$run/bin/darwin-ld\"" -v archive="\"$profile_stage\"" \
+         '$1 == ld { for (i=2; i<=NF; i++) if ($i == archive) forwarded++ }
+          END { exit !(forwarded == 1) }' "$run/probe/profile-driver.log"; then
+    printf 'profile_runtime=%s\nprofile_runtime_sha256=%s\n' "$profile_stage" "${XNU_PROFILE_RUNTIME_SHA256,,}" >> "$run/inputs.txt"
+    echo 'PASS: pinned x86_64 Mach-O v10 profile runtime and driver-to-linker archive forwarding'
+else
+    blocked "Profile runtime digest, Mach-O symbols or linker forwarding failed: $run/probe/profile-*.log"
+fi
 cat > "$run/probe/probe.defs" <<'DEFS'
 subsystem Probe 43000;
 #include <mach/std_types.defs>
@@ -301,6 +336,23 @@ if "$MIGCC" -mkernel -mmacosx-version-min=26.0 -isysroot "$sdk" -c "$run/probe/t
     echo 'PASS: XNU allocator type builtins (C/C++)'
 else
     blocked "The target compiler needs actual XNU allocator type builtins; logs: $run/probe/types-*.log."
+fi
+# Match libsa/bootstrap.cpp's always_destroy under XNU's no-default-dtors policy.
+cat > "$run/probe/kld-dtor.cpp" <<'KLD_DTOR'
+struct KldLifetime { KldLifetime(); ~KldLifetime(); };
+[[clang::always_destroy]] static KldLifetime bootstrap;
+KLD_DTOR
+if "$run/bin/darwin-clang++" -std=c++20 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
+       -fc++-static-destructors=none -O2 -mmacosx-version-min=26.0 -isysroot "$sdk" \
+       -c "$run/probe/kld-dtor.cpp" -o "$run/probe/kld-dtor.o" > "$run/probe/kld-dtor.log" 2>&1 &&
+   llvm-objdump --macho --reloc "$run/probe/kld-dtor.o" > "$run/probe/kld-dtor.reloc" &&
+   llvm-nm -u "$run/probe/kld-dtor.o" > "$run/probe/kld-dtor.undef" &&
+   grep -Eq 'Relocation information \(__DATA,__mod_term_func\) 1 entr' "$run/probe/kld-dtor.reloc" &&
+   grep -Eq 'KldLifetimeD[12]Ev$' "$run/probe/kld-dtor.undef" &&
+   ! grep -Eq 'atexit$' "$run/probe/kld-dtor.undef"; then
+    echo 'PASS: KLD destructor is retained through Mach-O __mod_term_func without atexit'
+else
+    blocked "KLD C++ destructor lowering failed; inspect $run/probe/kld-dtor.*"
 fi
 # Validate the actual patched x86 trap header with the selected compiler.
 # This is a byte-level code generation test only; never execute a trap.
@@ -441,7 +493,9 @@ opts=(
     PYTHON="$(command -v python3)" GIT="$(command -v git)" AWK="$(command -v gawk)" PLUTIL="$plutil"
     OBJROOT="$run/obj" SYMROOT="$run/sym" DSTROOT="$run/dst"
 )
-opts+=(IIG="$iig_selected")
+# Forward our archive before the stock kernel runtime (which some upstream
+# Clang distributions silently omit). Do not override other SDK archives.
+opts+=("LD_KERNEL_LIBS=-Wl,$profile_stage -lcc_kext" IIG="$iig_selected")
 printf '%q ' make -j1 -C "$src" build "${opts[@]}" > "$run/make-command.txt"
 printf '\n' >> "$run/make-command.txt"
 log="$run/xnu-build.log"
