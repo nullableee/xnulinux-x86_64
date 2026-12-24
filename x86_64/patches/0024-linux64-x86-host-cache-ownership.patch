@@ -1,0 +1,98 @@
+diff --git a/osfmk/i386/mtrr.c b/osfmk/i386/mtrr.c
+--- a/osfmk/i386/mtrr.c
++++ b/osfmk/i386/mtrr.c
+@@ -35,6 +35,7 @@
+ #include <i386/proc_reg.h>
+ #include <i386/mtrr.h>
+ #include <i386/machine_check.h>
++#include <linux64/linux64_x86_64.h>
+ 
+ struct mtrr_var_range {
+ 	uint64_t  base;         /* in IA32_MTRR_PHYSBASE format */
+@@ -268,6 +269,16 @@
+ void
+ mtrr_init(void)
+ {
++	/*
++	 * Linux owns physical MTRRs. Do not copy its register state into a
++	 * guest-owned MTRR allocator or advertise mutable guest ranges.
++	 * The loader has supplied an ordinary write-back RAM arena, not
++	 * a guest MTRR service. Leave mtrr_initialized false.
++	 */
++	if (linux64_hook) {
++		return;
++	}
++
+ 	/* no reason to init more than once */
+ 	if (mtrr_initialized == TRUE) {
+ 		return;
+@@ -325,6 +336,12 @@
+ {
+ 	uintptr_t cr0, cr4;
+ 	uintptr_t tmp;
++
++	/* Fail closed even if an unintended future caller reaches this
++	 * private helper. Never change host MSRs/cache controls. */
++	if (linux64_hook) {
++		panic("LINUX64: physical PAT/MTRR update is not supported");
++	}
+ 
+ 	cr0 = get_cr0();
+ 	cr4 = get_cr4();
+@@ -416,7 +433,7 @@
+ kern_return_t
+ mtrr_update_all_cpus(void)
+ {
+-	if (mtrr_initialized == FALSE) {
++	if (linux64_hook || mtrr_initialized == FALSE) {
+ 		return KERN_NOT_SUPPORTED;
+ 	}
+ 
+@@ -439,7 +456,7 @@
+ {
+ 	boolean_t       match = TRUE;
+ 
+-	if (mtrr_initialized == FALSE) {
++	if (linux64_hook || mtrr_initialized == FALSE) {
+ 		return KERN_NOT_SUPPORTED;
+ 	}
+ 
+@@ -503,7 +520,7 @@
+ 	DBG("mtrr_range_add base = 0x%llx, size = 0x%llx, type = %d\n",
+ 	    address, length, type);
+ 
+-	if (mtrr_initialized == FALSE) {
++	if (linux64_hook || mtrr_initialized == FALSE) {
+ 		return KERN_NOT_SUPPORTED;
+ 	}
+ 
+@@ -601,7 +618,7 @@
+ 	DBG("mtrr_range_remove base = 0x%llx, size = 0x%llx, type = %d\n",
+ 	    address, length, type);
+ 
+-	if (mtrr_initialized == FALSE) {
++	if (linux64_hook || mtrr_initialized == FALSE) {
+ 		return KERN_NOT_SUPPORTED;
+ 	}
+ 
+@@ -699,6 +716,20 @@
+ 		return;
+ 	}
+ 
++	if (linux64_hook) {
++		/*
++		 * The host owns the physical PAT. Our ordinary RAM PTEs use
++		 * index zero; verify its actual value without programming
++		 * PA6 (or any other index). This does not advertise other
++		 * cache types or invent guest WC support.
++		 */
++		if ((rdmsr64(MSR_IA32_CR_PAT) & 0xFFULL) !=
++		    MTRR_TYPE_WRITEBACK) {
++			panic("LINUX64: host PAT index zero is not write-back");
++		}
++		return;
++	}
++
+ 	istate = ml_set_interrupts_enabled(FALSE);
+ 
+ 	pat = rdmsr64(MSR_IA32_CR_PAT);

@@ -12,7 +12,34 @@
 гостевой serial-лог. `kprintf_probe=1` отклоняется ещё до входа в ядро.
 Подробности: [методика проверки](resume-2026-12-24.md).
 
-## Текущая сборка 0022–0023: программный BSP и cooperative timer
+## Текущая сборка 0024: первый ядровый тред и планировщик
+
+Hosted XNU оставляет физические PAT/MTRR Linux; CPUID-gated проверка
+реального PAT0 требует WB, mutators возвращают unsupported. Native
+код не меняется. Fixture проверяет все 256 PAT0 кодировок и эквивалентный
+native ход. Дополнительная чистая проверка descriptor alias (без live
+переключения) подтверждает ожидаемые физические страницы KC, эффективный
+NX и отсутствие чтения чужих корней.
+
+Staged native image SHA256 `4f77ae659d1f2e50919e68c1c238ffa2e483d835b154b9887ddddb8355c43152`.
+GDB hardware breakpoint `kernel_bootstrap_thread` (0xffffff80003ab170)
+сработал на новом стеке, 709 upcalls. Следующий контроль
+`thread_daemon_init` (0xffffff80003c3fc0) подтверждает завершение вызова
+`sched_startup`. В прогоне до `bsd_init` лог подтвердил protected kernel
+text, RTCLOCK calibrated, BANK/IPC и cooperative PREEMPTED. Новое
+исключение #PF E=3 `_memmove+0x12` (0xffffff8000102092) при записи
+15-байтной строки `commpage 32-bit` в kernel commpage VA. Это ожидаемый
+VM demand-protection fault: `vm_map_protect` специально убирает W из PTE
+перед первым fault для COW/VM проверок. В hosted ранний fault hook 0006
+вместо XNU VM repair завершает запуск. После переключения GDTR обратно на
+Linux CS остался 0x08 (Linux compat segment), hidden TR/LDTR гостя, IRQ
+привёл к CS32/тройному fault. Нужно восстановить согласованные descriptor
+world и штатный guest `vm_fault` для VM-ready страниц, не снимать WP и
+не делать writable user commpage. Это не загрузка BSD/launchd.
+Журналы: `~/w/build/xnulinux-smoke-20261224/real-xnu/linux-native-first-thread-1642Z/`,
+`linux-native-scheduler-1643Z/`, `linux-native-commpage-fault-1644Z/`.
+
+## Сборка 0022–0023: программный BSP и cooperative timer
 
 0022 инициализирует единственный реально предоставленный BSP без native
 LAPIC/SIPI/NMI/real-mode trampoline; queues/prewarm и программная SMP
