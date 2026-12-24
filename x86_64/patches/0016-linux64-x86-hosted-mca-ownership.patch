@@ -1,0 +1,106 @@
+diff --git a/osfmk/i386/machine_check.c b/osfmk/i386/machine_check.c
+--- a/osfmk/i386/machine_check.c
++++ b/osfmk/i386/machine_check.c
+@@ -36,6 +36,7 @@
+ #include <i386/machine_cpu.h>
+ #include <i386/machine_check.h>
+ #include <i386/proc_reg.h>
++#include <linux64/linux64_x86_64.h>
+ 
+ /*
+  * At the time of the machine-check exception, all hardware-threads panic.
+@@ -116,6 +117,17 @@
+ mca_cpu_init(void)
+ {
+ 	unsigned int    i;
++
++	/*
++	 * Linux owns physical machine-check facilities in hosted mode. Do not
++	 * discover, qualify or program the hardware as an independently
++	 * booted Apple platform, clear pending errors, change CR4.MCE or claim
++	 * that a guest MCA/CMCI implementation was initialized. Leave native
++	 * discovery and hardware checks intact for native boots.
++	 */
++	if (linux64_hook) {
++		return;
++	}
+ 
+ 	/*
+ 	 * The first (boot) processor is responsible for discovering the
+@@ -168,6 +180,10 @@
+ boolean_t
+ mca_is_cmci_present(void)
+ {
++	/* No guest-owned corrected-error interrupt has been provided. */
++	if (linux64_hook) {
++		return FALSE;
++	}
+ 	if (!mca_initialized) {
+ 		mca_cpu_init();
+ 	}
+@@ -178,6 +194,10 @@
+ mca_cpu_alloc(cpu_data_t        *cdp)
+ {
+ 	vm_size_t       mca_state_size;
++
++	if (linux64_hook) {
++		return;
++	}
+ 
+ 	/*
+ 	 * Allocate space for an array of error banks.
+@@ -206,6 +226,10 @@
+ 	mca_mci_bank_t  *bank;
+ 	unsigned int    i;
+ 
++	if (linux64_hook) {
++		return;
++	}
++
+ 	assert(!ml_get_interrupts_enabled() || get_preemption_level() > 0);
+ 
+ 	if (mca_state == NULL) {
+@@ -244,7 +268,7 @@
+ void
+ mca_check_save(void)
+ {
+-	if (mca_dump_state > CLEAR) {
++	if (!linux64_hook && mca_dump_state > CLEAR) {
+ 		mca_save_state(current_cpu_datap()->cpu_mca_state);
+ 	}
+ }
+@@ -308,9 +332,21 @@
+ void
+ mca_dump(void)
+ {
+-	mca_state_t     *mca_state = current_cpu_datap()->cpu_mca_state;
++	mca_state_t     *mca_state;
+ 	uint64_t        deadline;
+ 	unsigned int    i = 0;
++
++	/*
++	 * In hosted mode the actual MCA banks belong to Linux. Never inspect
++	 * them, acquire an uninitialized MCA lock or wait for guest MCA
++	 * snapshots that were not allocated. The only caller, panic_64() on
++	 * the machine-check path, still panics with the original trap state;
++	 * this is not recovery or a host machine-check delivery mechanism.
++	 */
++	if (linux64_hook) {
++		return;
++	}
++	mca_state = current_cpu_datap()->cpu_mca_state;
+ 
+ 	/*
+ 	 * Capture local MCA registers to per-cpu data.
+@@ -384,6 +420,11 @@
+ void
+ mca_exception_panic(void)
+ {
++	/* This debug sysctl requests a fatal test. Report unsupported host
++	 * hardware injection without accessing the physical LAPIC. */
++	if (linux64_hook) {
++		panic("LINUX64: native machine-check injection is not supported");
++	}
+ 	lapic_trigger_MC();
+ }
+ #endif

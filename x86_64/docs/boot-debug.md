@@ -12,7 +12,29 @@
 гостевой serial-лог. `kprintf_probe=1` отклоняется ещё до входа в ядро.
 Подробности: [методика проверки](resume-2026-12-24.md).
 
-## Текущая сборка 0015: калибровка TSC
+## Текущая сборка 0016: владение Machine Check
+
+Патч 0016 сохраняет владение физическими MCA MSR, CR4.MCE и LAPIC/CMCI
+за Linux. Hosted XNU не очищает физические записи ошибок, не выделяет
+отдельное состояние MCA и не инициирует аппаратный Machine Check. Native
+ветка сохраняет исходные операции и проверки. Реальный #MC остаётся
+фатальным, асинхронная доставка #MC/NMI ещё не реализована.
+
+`python3 -B x86_64/scripts/linux/test-hosted-mca.py <XNU source or tar>`
+сравнивает реальный оригинальный и patched `machine_check.c` под UBSan:
+native операции совпали, hosted не выполнил ни одной аппаратной операции.
+Staged retry воспроизвёл исходный `machine_check.o` побайтно и слинковал
+новый образ SHA256 `12e51b1bb4726c862fa000a7542483c79608ea0182db316f2eb33b75bcdfbc8f`.
+В QEMU новая сборка дошла до 96 host upcalls, миновала MCA panic. QMP
+показал `_crc32+0x55/0x63` → `_efi_get_cfgtbl_by_guid+0x5e` →
+`_efi_get_rsdp_physaddr+0x10` → `_acpi_count_enabled_logical_processors+0x13`:
+отсутствующий EFI System Table был интерпретирован как память с мусором,
+`HeaderSize` ~0xf000ff53. Отдельно старый диагностический watchdog Linux
+вызвал #PF, читая сохранённый RSP XNU вне собственного vmalloc-стека.
+Обе причины требуют исправления, а не игнорирования ошибок.
+Журналы: `~/w/build/xnulinux-smoke-20261224/real-xnu/linux-native-mca-1558Z/`.
+
+## Сборка 0015: калибровка TSC
 
 После `2d79d8a` два QEMU-теста приватного гостевого стека (abort/return)
 прошли. Настоящее ядро впервые вывело `Idle_PTs_init done`, затем host call
