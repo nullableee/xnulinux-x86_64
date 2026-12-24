@@ -226,6 +226,33 @@ if (
 else
     blocked "The MIG pair has not demonstrated required mach_msg2 server generation: $run/probe/mig-msg2.log"
 fi
+# The native Linux build lacks Apple's /usr/bin/plutil. Test actual source
+# symbol-list generation and binary plist conversion without skipping KPIs.
+plutil="$here/linux/plutil.py"
+if (
+    cd "$run/probe" || exit 1
+    for name in BSDKernel Mach; do
+        "$src/config/generate_symbolset_plist.sh" "$name.plist" \
+            "$src/config/System.kext/PlugIns/$name.kext/Info.plist" \
+            "$src/config/$name.exports" "$src/config/$name.x86_64.exports" || exit 1
+        "$plutil" -lint -s "$name.plist" || exit 1
+    done
+    "$src/config/generate_combined_symbolsets_plist.sh" symbolsets.xml.plist BSDKernel.plist Mach.plist || exit 1
+    "$plutil" -convert binary1 -o symbolsets.plist symbolsets.xml.plist || exit 1
+    python3 - <<'PY_PLIST' || exit 1
+import plistlib
+from pathlib import Path
+xml = plistlib.loads(Path('symbolsets.xml.plist').read_bytes())
+binary = Path('symbolsets.plist').read_bytes()
+assert binary.startswith(b'bplist00') and plistlib.loads(binary) == xml
+assert len(xml['SymbolsSets']) == 2 and all(x['Symbols'] for x in xml['SymbolsSets'])
+assert xml['WeakRefFallbackSymbol']['SymbolName'] == '_gOSKextUnresolved'
+PY_PLIST
+) > "$run/probe/plutil.log" 2>&1; then
+    echo 'PASS: actual XNU KPI symbolset generation and lossless binary plist conversion'
+else
+    blocked "Native plist processing failed: $run/probe/plutil.log"
+fi
 # XNU kalloc's real compiler builtins distinguish pointer-containing, scalar,
 # and mixed types. A substitute macro pretending all types are data would
 # compile while destroying allocator semantics, so fail here instead.
@@ -304,7 +331,7 @@ opts=(
     STRIP="$tc/bin/strip" LIPO="$tc/bin/lipo" LIBTOOL="$tc/bin/libtool" OTOOL="$tc/bin/otool" NM="$tc/bin/nm"
     UNIFDEF="$tc/bin/unifdef" DSYMUTIL="$tc/bin/dsymutil" NMEDIT="$tc/bin/nmedit"
     HOST_FLEX="$(command -v flex)" HOST_BISON="$(command -v bison)" HOST_GM4="$(command -v m4)"
-    PYTHON="$(command -v python3)" GIT="$(command -v git)" AWK="$(command -v gawk)"
+    PYTHON="$(command -v python3)" GIT="$(command -v git)" AWK="$(command -v gawk)" PLUTIL="$plutil"
     OBJROOT="$run/obj" SYMROOT="$run/sym" DSTROOT="$run/dst"
 )
 [[ ! -x $tc/bin/iig ]] || opts+=(IIG="$tc/bin/iig")
