@@ -294,6 +294,54 @@ int macho_x86_hib_altroot_span(const struct xnu_image_x86 *img, u64_t va)
     return 0;
 }
 
+/* One page exactly, with no neighboring object in the same section. This
+ * provides a positive image declaration for the bounded host reply mailbox. */
+int macho_x86_rng_span(const struct xnu_image_x86 *img, u64_t va)
+{
+    unsigned int matched = 0, containing = 0;
+    if (!img || !img->file || (va & 4095ULL) || va > ~0ULL - 4096)
+        return 0;
+    FOR_EACH_LC(img, l) {
+        const struct seg64 *seg = (const void *)l;
+        const struct sect64 *sec;
+        u32_t i;
+        int overlaps;
+        if (l->cmd != LC_SEGMENT_64)
+            continue;
+        if (!fits(seg->vmaddr, seg->vmsize, ~0ULL))
+            return 0;
+        overlaps = seg->vmsize && va < seg->vmaddr + seg->vmsize &&
+            seg->vmaddr < va + 4096;
+        if (overlaps && (++containing != 1 || seg->initprot != 3 ||
+            strncmp(seg->segname, "__DATA", sizeof(seg->segname)) ||
+            va < seg->vmaddr || !fits(va - seg->vmaddr, 4096, seg->vmsize)))
+            return 0;
+        sec = (const void *)(seg + 1);
+        for (i = 0; i < seg->nsects; i++, sec++) {
+            /* Check every nonempty section, including sections in other
+             * segments. A forged out-of-segment section cannot claim this
+             * page. Zero-size linker markers legitimately occupy no bytes. */
+            if (!sec->size)
+                continue;
+            if (sec->addr < seg->vmaddr ||
+                !fits(sec->addr - seg->vmaddr, sec->size, seg->vmsize))
+                return 0;
+            if (va >= sec->addr + sec->size || sec->addr >= va + 4096)
+                continue;
+            if (!overlaps || strncmp(sec->segname, "__DATA", sizeof(sec->segname)) ||
+                strncmp(sec->sectname, "__linux64rng", sizeof(sec->sectname)) ||
+                va != sec->addr || sec->size != 4096 || sec->align < 12 ||
+                (sec->flags & ~0x10000001U) || ++matched != 1)
+                return 0;
+            if (!(sec->flags & 1U) &&
+                (!fits(va - seg->vmaddr, 4096, seg->filesize) ||
+                sec->offset != seg->fileoff + (va - seg->vmaddr)))
+                return 0;
+        }
+    }
+    return containing == 1 && matched == 1;
+}
+
 int macho_x86_boot_trap_span(const struct xnu_image_x86 *img, u64_t va)
 {
     FOR_EACH_LC(img, l) {

@@ -45,20 +45,30 @@ prologue = r'''
 #include <sys/syscall.h>
 #include <unistd.h>
 
-enum { ABORT_MODE = 1, RETURN_MODE = 2 };
-enum { TRACE_GOOD, TRACE_PRIVATE, TRACE_MISSING, TRACE_PRIVATE_MISSING };
+enum { ABORT_MODE = 1, RETURN_MODE = 2, RNG_INVALID = 4, CLOCK_INVALID = 8 };
+enum { TRACE_GOOD, TRACE_PRIVATE, TRACE_MISSING, TRACE_PRIVATE_MISSING, TRACE_RNG_INVALID, TRACE_CLOCK_INVALID };
 static const char good_trace[] =
     "site tag done a1=0x585301\nsite tag done a1=0x585302\n"
-    "site tag done a1=0x585304\nsite tag done a1=0x585305\nxnu log: XNUSMOKE LOG OK\n";
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nxnu log: XNUSMOKE LOG OK\n";
 static const char private_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
     "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
-    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585303\n";
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x585303\n";
 static const char private_missing_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
-    "site tag done a1=0x585302\nsite tag done a1=0x585304\nsite tag done a1=0x585305\nxnu log: XNUSMOKE LOG OK\n";
+    "site tag done a1=0x585302\nsite tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nxnu log: XNUSMOKE LOG OK\n";
 static const char missing_trace[] = "site tag done a1=0x585301\n";
-static const char *variants[] = {good_trace, private_trace, missing_trace, private_missing_trace};
+static const char rng_invalid_trace[] =
+    "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
+    "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x585303\n"
+    "site tag done a1=0x585309\nxnu: bounded RANDOM rejected (-22)\n";
+static const char clock_invalid_trace[] =
+    "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
+    "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x585303\n"
+    "site tag done a1=0x585309\nxnu: bounded WALLCLOCK rejected (-22)\n";
+static const char *variants[] = {good_trace, private_trace, missing_trace, private_missing_trace, rng_invalid_trace, clock_invalid_trace};
 
 struct scenario {
     int mode, private_stack, load_err, initial_present, unload_err, post_present, trace;
@@ -94,6 +104,8 @@ static int fake_access(const char *path, int mode) {
     if (strcmp(path, "/xnulinux-smoke-world-abort") == 0) exists = config.mode & ABORT_MODE;
     else if (strcmp(path, "/xnulinux-smoke-world-return") == 0) exists = config.mode & RETURN_MODE;
     else if (strcmp(path, "/xnulinux-smoke-world-private-stack") == 0) exists = config.private_stack;
+    else if (strcmp(path, "/xnulinux-smoke-world-rng-invalid") == 0) exists = config.mode & RNG_INVALID;
+    else if (strcmp(path, "/xnulinux-smoke-world-clock-invalid") == 0) exists = config.mode & CLOCK_INVALID;
     else assert(0);
     if (!exists) { errno = ENOENT; return -1; }
     return 0;
@@ -169,7 +181,9 @@ static void run(const struct scenario *s) {
             s->mode, s->load_err, s->initial_present, s->unload_err, s->post_present, s->trace, output);
         abort();
     }
-    if (s->mode == (ABORT_MODE | RETURN_MODE)) {
+    if ((s->mode & (ABORT_MODE|RETURN_MODE)) == (ABORT_MODE|RETURN_MODE) ||
+        ((s->mode & (RNG_INVALID|CLOCK_INVALID)) && (!(s->mode & ABORT_MODE) || !s->private_stack ||
+            (s->mode & (RNG_INVALID|CLOCK_INVALID)) == (RNG_INVALID|CLOCK_INVALID)))) {
         assert(!loads && has("XNUSMOKE:FAIL") && !has("XNUSMOKE:WORLD_COMPLETE"));
         return;
     }
@@ -177,7 +191,7 @@ static void run(const struct scenario *s) {
     if (result) {
         assert(module_present == 0);
         assert(has("XNUSMOKE:PASS") && has("XNUSMOKE:WORLD_UNLOADED") && has("XNUSMOKE:WORLD_COMPLETE"));
-        if (s->mode == ABORT_MODE)
+        if (s->mode & ABORT_MODE)
             assert(has("XNUSMOKE:WORLD_ABORT_ECANCELED") && !has("XNUSMOKE:WORLD_RETURN_OK"));
         else
             assert(has("XNUSMOKE:WORLD_RETURN_OK") && !has("XNUSMOKE:WORLD_ABORT_ECANCELED"));
@@ -217,6 +231,12 @@ int main(void) {
         {RETURN_MODE, 1, 0, 1, 0, 0, TRACE_PRIVATE_MISSING, 0, 0},
         {ABORT_MODE, 1, ECANCELED, 0, 0, 0, TRACE_PRIVATE_MISSING, 0, 0},
         {ABORT_MODE | RETURN_MODE, 0, 0, 0, 0, 0, TRACE_GOOD, 0, 0},
+        {ABORT_MODE | RNG_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_RNG_INVALID, 1, 0},
+        {ABORT_MODE | CLOCK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_CLOCK_INVALID, 1, 0},
+        {ABORT_MODE | RNG_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_PRIVATE, 0, 0},
+        {ABORT_MODE | CLOCK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_RNG_INVALID, 0, 0},
+        {ABORT_MODE | RNG_INVALID, 0, ECANCELED, 0, 0, 0, TRACE_RNG_INVALID, 0, 0},
+        {ABORT_MODE | RNG_INVALID | CLOCK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_RNG_INVALID, 0, 0},
     };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) run(&cases[i]);
     puts("PASS: actual guest errno/presence verdict, non-forced unload, trace and cleanup markers");
@@ -228,7 +248,7 @@ int main(void) {
 serial_start = shell.rfind("if (( rc != 0 )); then", 0, shell.index("# ENOENT alone"))
 if serial_start < 0:
     raise SystemExit("Cannot find synthetic shell validator")
-serial_validator = 'set -euo pipefail\nlog=$1\nworld=$2\nprivate_stack=$3\nrc=$4\nwork=${log%/*}\n' + shell[serial_start:]
+serial_validator = 'set -euo pipefail\nlog=$1\nworld=$2\nprivate_stack=$3\nrc=$4\ninvalid_bounce=${5:-none}\nwork=${log%/*}\n' + shell[serial_start:]
 
 common_lines = [
     "XNUSMOKE:FKI_READY",
@@ -239,8 +259,12 @@ common_lines = [
     "site tag done a1=0x585302",
     "site tag done a1=0x585304",
     "site tag done a1=0x585305",
+    "site tag done a1=0x585308",
     "upcall#4 call=810 ret=0xffffff8000200350 a1=0xf4240 a2=0x0",
     "upcall#5 call=811 ret=0xffffff8000200370 a1=0x1 a2=0x0",
+    "upcall#6 call=822 ret=0xffffff8000200400 a1=0x1 a2=0x0",
+    "upcall#7 call=822 ret=0xffffff8000200410 a1=0xff8 a2=0x0",
+    "upcall#8 call=812 ret=0xffffff8000200420 a1=0x10 a2=0x0",
     "xnu log: XNUSMOKE LOG OK",
     "XNUSMOKE:WORLD_UNLOADED",
     "XNUSMOKE:WORLD_COMPLETE",
@@ -278,11 +302,11 @@ with tempfile.TemporaryDirectory(prefix="xnu-smoke-world-verdict.") as td:
     )
     subprocess.run([str(exe)], check=True)
 
-    def verify(lines, mode, private, success, rc=0):
+    def verify(lines, mode, private, success, rc=0, invalid="none"):
         log = work / "serial.log"
         log.write_bytes(("\r\n".join(lines) + "\r\n").encode())
         verdict = subprocess.run(
-            ["bash", "-c", serial_validator, "--", str(log), mode, str(int(private)), str(rc)],
+            ["bash", "-c", serial_validator, "--", str(log), mode, str(int(private)), str(rc), invalid],
             text=True, capture_output=True,
         )
         if (verdict.returncode == 0) != success:
@@ -302,6 +326,17 @@ with tempfile.TemporaryDirectory(prefix="xnu-smoke-world-verdict.") as td:
                    mode, private, False)
             verify(lines + ["XNUSMOKE synthetic register check FAILED"], mode, private, False)
 
+    for kind, call, length, reason in (("rng",822,"ff9","RANDOM"),("clock",812,"f","WALLCLOCK")):
+        lines = common_lines + private_lines + [line for line in abort_lines if "panic:" not in line] + [
+            "site tag done a1=0x585309", f"upcall#99 call={call} ret=0xffffff8000200500 a1=0x{length} a2=0x0",
+            f"xnu: bounded {reason} rejected (-22)",
+        ]
+        verify(lines,"abort",True,True,invalid=kind)
+        for missing in lines:
+            verify([line for line in lines if line != missing],"abort",True,False,invalid=kind)
+        verify(lines,"abort",True,False,invalid="clock" if kind == "rng" else "rng")
+        verify(lines + ["xnu: panic: XNUSMOKE synthetic abort after two tags"],"abort",True,False,invalid=kind)
+        verify(lines + ["XNUSMOKE synthetic register check FAILED"],"abort",True,False,invalid=kind)
     verify(common_lines + return_lines, "abort", False, False)
     verify(common_lines + abort_lines, "return", False, False)
     print("PASS: actual shell validator rejects missing/wrong errno, unload, trace and world markers")

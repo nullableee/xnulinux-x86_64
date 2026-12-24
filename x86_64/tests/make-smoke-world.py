@@ -17,6 +17,8 @@ TRAP_OFFSET = 0xfe0
 PAGE = 0x1000
 HOOK_OFFSET = PAGE
 DATA_SIZE = 24
+BOUNCE = TEXT + 2 * PAGE
+GUARD = BOUNCE + PAGE
 DESC_OFFSET = 2 * PAGE
 DESC_SIZE = 5 * PAGE
 ALT_ROOT = TEXT - PAGE
@@ -52,6 +54,7 @@ def generate(payload):
         ('_master_ldt', HIB+4*PAGE, 1), ('_linux64_smoke_alt_root', ALT_ROOT, 2),
         ('_vstart', TEXT+ENTRY_OFFSET, 3), ('_vstart_trap_handler', TEXT+TRAP_OFFSET, 3),
         ('_linux64_hook', TEXT+HOOK_OFFSET, 4), ('_linux64_slide', TEXT+HOOK_OFFSET+8, 4),
+        ('_linux64_rng_bounce', BOUNCE, 5),
     )
     for name, addr, section in entries:
         symbols += struct.pack('<IBBHQ', len(strings), 0x0f, section, 0, addr)
@@ -69,13 +72,19 @@ def generate(payload):
     sect = struct.pack(sectfmt, b'__smoke', b'__TEXT',
                        TEXT+ENTRY_OFFSET, PAGE-ENTRY_OFFSET, ENTRY_OFFSET, 4,
                        0, 0, 0x80000400, 0, 0, 0)
-    data = struct.pack(segfmt, 0x19, 72+80, b'__DATA', TEXT+PAGE, PAGE,
-                       PAGE, DATA_SIZE, 3, 3, 1, 0)
+    data = struct.pack(segfmt, 0x19, 72+3*80, b'__DATA', TEXT+PAGE, 3*PAGE,
+                       PAGE, DATA_SIZE, 3, 3, 3, 0)
     dsect = struct.pack(sectfmt, b'__data', b'__DATA',
                         TEXT+PAGE, DATA_SIZE, PAGE, 3, 0, 0, 0, 0, 0, 0)
+    # Dedicated registered guest reply page, followed by a separate
+    # owned guard page. Neither is backed by extra file bytes.
+    bounce = struct.pack(sectfmt, b'__linux64rng', b'__DATA', BOUNCE, PAGE,
+                         0, 12, 0, 0, 1, 0, 0, 0)
+    guard = struct.pack(sectfmt, b'__rngguard', b'__DATA', GUARD, PAGE,
+                        0, 12, 0, 0, 1, 0, 0, 0)
     symoff = DESC_OFFSET + DESC_SIZE
     sym = struct.pack('<IIIIII', 2, 24, symoff, len(entries), symoff+len(symbols), len(strings))
-    commands = hib + descsect + rootsect + text + sect + data + dsect + sym
+    commands = hib + descsect + rootsect + text + sect + data + dsect + bounce + guard + sym
     header = struct.pack('<IIIIIIII', 0xfeedfacf, 0x01000007, 3, 2, 4,
                          len(commands), 1, 0)
     assert len(header) + len(commands) < ENTRY_OFFSET

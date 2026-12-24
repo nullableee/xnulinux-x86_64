@@ -14,19 +14,8 @@
  * its first push on this stack would fault before dispatching the hook.
  */
 	.macro CHECK_PRIVATE_STACK
-	cmpq %rbx, %rsp
-	jne failed
-	movabsq $0xffffff80001fefe0, %rax
-	cmpq %rax, %rsp
-	jne failed
-	movabsq $0xfeedface00c0ffee, %rax
-	cmpq %rax, 0(%rsp)
-	jne failed
-	movabsq $0x55aa0a0a87654321, %rax
-	cmpq %rax, 8(%rsp)
-	jne failed
-	cmpq %r14, 16(%rsp)
-	jne failed
+	movq %rsp, %r11
+	call .Lcheck_private_stack
 	.endm
 #endif
 /* All bootstrap descriptor registers must belong to this synthetic guest,
@@ -36,21 +25,7 @@
 	call .Lcheck_boot_descriptors
 	.endm
 	.macro CHECK_COOPERATIVE_RETURN
-	movq %cr3, %rax
-	cmpq %r12, %rax
-	jne failed
-	cmpq %rbx, %rsp
-	jne failed
-#ifdef SMOKE_PRIVATE_STACK
-	CHECK_PRIVATE_STACK
-#endif
-	movabsq $0x1234fedc5678abba, %rax
-	cmpq %r13, %rax
-	jne failed
-	movabsq $0xcafe0123456789ab, %rax
-	cmpq %r15, %rax
-	jne failed
-	CHECK_BOOT_DESCRIPTORS
+	call .Lcheck_cooperative_return
 	.endm
 	.globl smoke_entry
 smoke_entry:
@@ -182,6 +157,86 @@ smoke_entry:
 	movq %cr0, %rax
 	cmpq original_cr0(%rip), %rax
 	jne failed
+	/* Dedicated guest-owned bounce page, scalar requests only. Test
+	 * completion token, exact payload bounds, adjacent owned canaries,
+	 * and clearing payload/token before requesting the next response. */
+	movabsq $0xffffff8000202000, %rdi
+	movabsq $0x1122334455667788, %rax
+	movq %rax, -8(%rdi)
+	movabsq $0x8877665544332211, %rax
+	movq %rax, 4096(%rdi)
+	call .Lfill_reply_sentinel
+	movl $822, %edi /* LINUX64_CALL_RANDOM */
+	movl $1, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	call .Lcheck_reply_canaries
+	movabsq $0x33600000001, %rax /* (822<<32)|1 */
+	cmpq %rax, (%rdi)
+	jne failed
+	movb $0, 8(%rdi) /* first byte may genuinely equal sentinel */
+	movq $0, (%rdi)
+	addq $9, %rdi
+	movl $4087, %ecx
+	movb $0xa5, %al
+	cld
+	repe scasb
+	jne failed
+	call .Lfill_reply_sentinel
+	movl $822, %edi
+	movl $4088, %esi /* entire payload, not the token */
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	call .Lcheck_reply_canaries
+	movabsq $0x33600000ff8, %rax
+	cmpq %rax, (%rdi)
+	jne failed
+	addq $8, %rdi
+	movl $511, %ecx
+	movabsq $0xa5a5a5a5a5a5a5a5, %r11
+.Lcheck_reply_full:
+	movq (%rdi), %rax
+	/* Neither an untouched 8-byte chunk nor a fake zero-filled
+	 * response passes (probability for genuine random data negligible). */
+	cmpq %rax, %r11
+	je failed
+	testq %rax, %rax
+	jz failed
+	movq $0, (%rdi)
+	addq $8, %rdi
+	decl %ecx
+	jnz .Lcheck_reply_full
+	movq $0, -4096(%rdi) /* token, after all payload bytes cleared */
+	call .Lfill_reply_sentinel
+	movl $812, %edi /* LINUX64_CALL_WALLCLOCK */
+	movl $16, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	call .Lcheck_reply_canaries
+	movabsq $0x32c00000010, %rax
+	cmpq %rax, (%rdi)
+	jne failed
+	cmpq $946684800, 8(%rdi) /* Unix seconds >= year 2000 */
+	jb failed
+	cmpq $1000000000, 16(%rdi) /* nanoseconds range */
+	jae failed
+	movq $0, 8(%rdi)
+	movq $0, 16(%rdi)
+	movq $0, (%rdi)
+	addq $24, %rdi
+	movl $4072, %ecx
+	movb $0xa5, %al
+	cld
+	repe scasb
+	jne failed
+	movl $1001, %edi
+	movl $0x585308, %esi /* both bounded payload protocols passed */
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
 	/* Scalar LOG_WORD framing: pack bytes in little-endian order, pass
 	 * exact byte count, then explicitly FLUSH the partial line. No
 	 * guest string pointer; each call must restore the cloned CR3. */
@@ -245,7 +300,25 @@ smoke_entry:
 	CHECK_PRIVATE_STACK
 #endif
 	CHECK_BOOT_DESCRIPTORS
-#ifdef SMOKE_NORMAL_RETURN
+#if defined(SMOKE_RNG_INVALID) || defined(SMOKE_CLOCK_INVALID)
+	/* Rejected requests must abort this foreign world before resuming.
+	 * Run this only after all positive checks. A return is a failure. */
+	movl $1001, %edi
+	movl $0x585309, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+#ifdef SMOKE_RNG_INVALID
+	movl $822, %edi
+	movl $4089, %esi /* one byte too large */
+#else
+	movl $812, %edi
+	movl $15, %esi /* malformed timespec length */
+#endif
+	xorl %edx, %edx
+	call *hook(%rip)
+	jmp failed
+#elif defined(SMOKE_NORMAL_RETURN)
 #ifdef SMOKE_PRIVATE_STACK
 	/* Return via the loader-provided stack's original call frame. */
 	movq %r14, %rsp
@@ -270,6 +343,42 @@ failed:
 	xorl %edx, %edx
 	call *hook(%rip)
 	ud2
+
+#ifdef SMOKE_PRIVATE_STACK
+.Lcheck_private_stack:
+	cmpq %rbx, %r11
+	jne failed
+	movabsq $0xffffff80001fefe0, %rax
+	cmpq %rax, %r11
+	jne failed
+	movabsq $0xfeedface00c0ffee, %rax
+	cmpq %rax, 0(%r11)
+	jne failed
+	movabsq $0x55aa0a0a87654321, %rax
+	cmpq %rax, 8(%r11)
+	jne failed
+	cmpq %r14, 16(%r11)
+	jne failed
+	ret
+#endif
+.Lcheck_cooperative_return:
+	movq %cr3, %rax
+	cmpq %r12, %rax
+	jne failed
+	leaq 8(%rsp), %r11
+	cmpq %rbx, %r11
+	jne failed
+#ifdef SMOKE_PRIVATE_STACK
+	call .Lcheck_private_stack
+#endif
+	movabsq $0x1234fedc5678abba, %rax
+	cmpq %r13, %rax
+	jne failed
+	movabsq $0xcafe0123456789ab, %rax
+	cmpq %r15, %rax
+	jne failed
+	CHECK_BOOT_DESCRIPTORS
+	ret
 
 .Lcheck_boot_descriptors:
 	movw %cs, %ax
@@ -307,6 +416,26 @@ failed:
 	popq %rax
 	testq $0x200, %rax /* real IRQ delivery remains masked */
 	jnz failed
+	ret
+
+.Lcheck_reply_canaries:
+	movabsq $0xffffff8000202000, %rdi
+	movabsq $0x1122334455667788, %rax
+	cmpq %rax, -8(%rdi)
+	jne failed
+	movabsq $0x8877665544332211, %rax
+	cmpq %rax, 4096(%rdi)
+	jne failed
+	ret
+.Lfill_reply_sentinel:
+	call .Lcheck_reply_canaries
+	cmpq $0, (%rdi) /* no stale completion permitted */
+	jne failed
+	addq $8, %rdi
+	movabsq $0xa5a5a5a5a5a5a5a5, %rax
+	movl $511, %ecx
+	cld
+	rep stosq
 	ret
 
 /*

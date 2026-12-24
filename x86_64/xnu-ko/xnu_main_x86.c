@@ -11,6 +11,7 @@
 #include "stack_watch_window.h"
 #include "boot_pt_verify.h"
 #include "guest_desc_verify.h"
+#include "guest_rng_verify.h"
 #include "ram_arena.h"
 
 #include "../include/linux64_abi_x86_64.h"
@@ -150,7 +151,7 @@ static int verify_kernel_tables(const struct xnu_kernel_tables_snapshot *snapsho
 static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *desc)
 {
 	struct xnu_kernel_tables_snapshot *snapshot;
-	uint64_t image_size;
+	uint64_t image_size, rng_va;
 	int err;
 
 	if (!mem.kc.va || img.vmhigh <= img.vmlow ||
@@ -174,7 +175,17 @@ static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *d
 	snapshot->expected = host_map_store;
 	snapshot->desc = *desc;
 	snapshot->verify_desc = xnu_desc_verify_guest;
-	if (!xnu_desc_layout_valid(snapshot)) {
+	rng_va = macho_x86_sym(&img, "_linux64_rng_bounce");
+	if (rng_va < img.vmlow || !macho_x86_rng_span(&img, rng_va)) {
+		pr_err("xnu86: missing exact writable Linux64 reply mailbox\n");
+		kfree(snapshot);
+		return -ENOEXEC;
+	}
+	snapshot->rng_offset = rng_va - img.vmlow;
+	snapshot->verify_rng = xnu_rng_verify_guest;
+	if (!xnu_desc_layout_valid(snapshot) || !fki_rng_bounce_layout_valid(snapshot) ||
+	    memchr_inv((const char *)mem.kc.va + snapshot->rng_offset, 0,
+	    LINUX64_REPLY_PAGE_SIZE)) {
 		kfree(snapshot);
 		return -EINVAL;
 	}
@@ -940,7 +951,7 @@ static int setup_guest_descriptors(struct xnu_world_x86 *w,
     if (alt) {
         /* Only the explicitly named one-page original synthetic fixture.
          * Its live clone still requires exact PML4 comparison on every entry. */
-        if (d->image_size != 0x102000ULL || img.text_vmaddr - d->image_base != 0x100000ULL ||
+        if (d->image_size != 0x104000ULL || img.text_vmaddr - d->image_base != 0x100000ULL ||
             alt != img.text_vmaddr - PAGE_SIZE ||
             !macho_x86_hib_altroot_span(&img, alt))
             return -ENOEXEC;

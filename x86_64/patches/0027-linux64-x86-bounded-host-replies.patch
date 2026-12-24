@@ -1,0 +1,230 @@
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+@@ -104,26 +104,11 @@
+ 	}
+ }
+ 
+-static inline void
+-linux64_random(void *buf, unsigned long len)
+-{
+-	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)buf, len);
+-}
+-
+-static inline __UINT64_TYPE__
+-linux64_random_uniform(__UINT64_TYPE__ bound)
+-{
+-	__UINT64_TYPE__ v, limit;
+-
+-	if (bound == 0) {
+-		return 0;
+-	}
+-	limit = -bound % bound;
+-	do {
+-		linux64_random(&v, sizeof(v));
+-	} while (v < limit);
+-	return v % bound;
+-}
++/* Hosted replies use a verified, fixed kernel-image mailbox. Never pass
++ * a caller's guest stack or VM buffer to Linux. Defined in linux64_x86.c. */
++void linux64_random(void *buf, unsigned long len);
++__UINT64_TYPE__ linux64_random_uniform(__UINT64_TYPE__ bound);
++void linux64_read_wallclock(__UINT64_TYPE__ out[2]);
+ 
+ static inline void
+ linux64_count(enum linux64_counter c)
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+@@ -30,14 +30,14 @@
+ 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* a1 = XNU PML4 physical address; host installs shared kernel entries */
+ 	LINUX64_CALL_IDLE           = 810,	/* a1 = ns to next XNU timer, a2 = pending IPI word for this CPU */
+ 	LINUX64_CALL_PREEMPTED      = 811,	/* host interrupt pending: a1 = 1 from kernel, 0 from user */
+-	LINUX64_CALL_WALLCLOCK      = 812,	/* a1 = u64[2] {seconds, nanoseconds} UTC */
++	LINUX64_CALL_WALLCLOCK      = 812,	/* a1 = 16, a2 = 0; verified mailbox UTC reply */
+ 	LINUX64_CALL_NET_SEND       = 816,	/* a1 = struct linux64_buf_req: one Ethernet frame */
+ 	LINUX64_CALL_NET_RECV       = 817,	/* a1 = struct linux64_buf_req: one Ethernet frame, result 0 if none */
+ 	LINUX64_CALL_INPUT_READ     = 818,	/* a1 = struct linux64_buf_req: evdev records */
+ 	LINUX64_CALL_KEYSTORE_RW    = 819,	/* a1 = struct linux64_rw_req */
+ 	LINUX64_CALL_DISK_RW        = 820,	/* a1 = struct linux64_rw_req */
+ 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: system disk size in bytes */
+-	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length */
++	LINUX64_CALL_RANDOM         = 822,	/* a1 = bytes (1..4088), a2 = 0; verified mailbox entropy */
+ 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req */
+ 	LINUX64_CALL_CPU_START      = 840,	/* a1 = APIC ID, a2 = cpu_data_t: host enters linux64_cpu_entry(a2) */
+ 	LINUX64_CALL_IPI            = 841,	/* a1 = target APIC ID: set its pending-IPI word and wake it */
+diff --git a/osfmk/i386/linux64_x86.c b/osfmk/i386/linux64_x86.c
+--- a/osfmk/i386/linux64_x86.c
++++ b/osfmk/i386/linux64_x86.c
+@@ -40,6 +40,142 @@
+ 	return ebx >> 24;
+ }
+ 
++/*
++ * Fixed guest-image mailbox: the host loader verifies this exact symbol,
++ * dedicated regular data section, size and supervisor writable mapping
++ * before writing. Completion is zero before a request and published by
++ * the host only after the actual reply bytes are valid:
++ *     completion = ((uint64_t)call << 32) | byte_count.
++ * Call arguments carry only the length, never a guest pointer.
++ *
++ * One BSP is enterable. Mask virtual interrupts during the fill, private
++ * copy and wipe; the guest cannot schedule in this interval. A recursive
++ * call is an error, not a spin on the same BSP. No GS-relative preemption
++ * API is needed, so early calls work before cpu_desc_load().
++ */
++#define LINUX64_REPLY_PAGE_BYTES 4096UL
++#define LINUX64_REPLY_PAYLOAD_BYTES (LINUX64_REPLY_PAGE_BYTES - sizeof(__UINT64_TYPE__))
++#define LINUX64_REPLY_CHUNK_BYTES 512UL
++
++struct linux64_reply_page {
++	volatile __UINT64_TYPE__ completed;
++	volatile unsigned char bytes[LINUX64_REPLY_PAYLOAD_BYTES];
++};
++
++_Static_assert(sizeof(struct linux64_reply_page) == LINUX64_REPLY_PAGE_BYTES,
++    "Linux64 reply mailbox ABI");
++struct linux64_reply_page linux64_rng_bounce
++    __attribute__((aligned(4096), section("__DATA,__linux64rng"), used)) = { 0 };
++static unsigned int linux64_reply_busy;
++
++static boolean_t
++linux64_reply_target_valid(const void *result, unsigned long len)
++{
++	uintptr_t dst = (uintptr_t)result;
++	uintptr_t bounce = (uintptr_t)&linux64_rng_bounce;
++
++	return result != NULL && len != 0 && len <= __UINTPTR_MAX__ - dst &&
++	       (dst + len <= bounce || dst >= bounce + sizeof(linux64_rng_bounce));
++}
++
++static void
++linux64_reply_chunk(enum linux64_call call, void *result, unsigned long len)
++{
++	volatile unsigned char local[LINUX64_REPLY_CHUNK_BYTES];
++	unsigned char *dst = result;
++	unsigned int slot, prior_vif;
++	unsigned long i;
++	__UINT64_TYPE__ token;
++
++	if (!linux64_hook || !linux64_reply_target_valid(result, len) ||
++	    len > sizeof(local) ||
++	    (call != LINUX64_CALL_RANDOM &&
++	    (call != LINUX64_CALL_WALLCLOCK || len != 2 * sizeof(__UINT64_TYPE__)))) {
++		panic("LINUX64: invalid bounded host reply");
++	}
++	token = ((__UINT64_TYPE__)call << 32) | len;
++	slot = linux64_cpu_slot();
++	prior_vif = __atomic_exchange_n(&linux64_vint[slot], 0, __ATOMIC_ACQ_REL);
++	if (prior_vif > 1 || __atomic_exchange_n(&linux64_reply_busy, 1, __ATOMIC_ACQUIRE)) {
++		panic("LINUX64: recursive host reply");
++	}
++	if (__atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) != 0) {
++		panic("LINUX64: stale host reply");
++	}
++
++	linux64_call2(call, len, 0);
++	/* Old hosts cannot provide a completion token. Fail closed even
++	 * if a host returned to XNU without filling this mailbox. */
++	if (__atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) != token) {
++		for (i = 0; i < len; i++) {
++			linux64_rng_bounce.bytes[i] = 0;
++		}
++		__atomic_store_n(&linux64_rng_bounce.completed, 0, __ATOMIC_RELEASE);
++		panic("LINUX64: missing or invalid host reply");
++	}
++	for (i = 0; i < len; i++) {
++		local[i] = linux64_rng_bounce.bytes[i];
++		linux64_rng_bounce.bytes[i] = 0;
++	}
++	__atomic_store_n(&linux64_rng_bounce.completed, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_reply_busy, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_vint[slot], prior_vif, __ATOMIC_RELEASE);
++
++	/* The guest-private destination can require an ordinary VM write
++	 * fault. Copy only after releasing the shared mailbox and restoring
++	 * virtual IF. Volatile staging reads/wipes and the compiler barrier
++	 * prevent moving this copy into the locked interval. */
++	__asm__ volatile ("" ::: "memory");
++	for (i = 0; i < len; i++) {
++		dst[i] = local[i];
++		local[i] = 0;
++	}
++}
++
++void
++linux64_random(void *buf, unsigned long len)
++{
++	unsigned char *dst = buf;
++
++	if (!len) {
++		return;
++	}
++	if (!linux64_reply_target_valid(buf, len)) {
++		panic("LINUX64: invalid random destination");
++	}
++	while (len) {
++		unsigned long n = len < LINUX64_REPLY_CHUNK_BYTES ? len : LINUX64_REPLY_CHUNK_BYTES;
++
++		linux64_reply_chunk(LINUX64_CALL_RANDOM, dst, n);
++		dst += n;
++		len -= n;
++	}
++}
++
++__UINT64_TYPE__
++linux64_random_uniform(__UINT64_TYPE__ bound)
++{
++	__UINT64_TYPE__ v, limit;
++
++	if (bound == 0) {
++		return 0;
++	}
++	limit = -bound % bound;
++	do {
++		linux64_random(&v, sizeof(v));
++	} while (v < limit);
++	return v % bound;
++}
++
++void
++linux64_read_wallclock(__UINT64_TYPE__ out[2])
++{
++	linux64_reply_chunk(LINUX64_CALL_WALLCLOCK, out, 2 * sizeof(*out));
++	if (out[0] > __INT64_MAX__ || out[1] >= 1000000000ULL) {
++		panic("LINUX64: invalid host UTC reply");
++	}
++}
++
+ void
+ linux64_assert_report(const char *file, int line, const char *expr)
+ {
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1410,11 +1410,20 @@
+ {
+ 	clock_nsec_t    nsecs = 0;
+ 
+-	/* LINUX64: hosted, no RTC; the host's wall clock (UTC) through upcall 812 */
+-	uint64_t host[2] = { 0, 0 };
+-	linux64_call(LINUX64_CALL_WALLCLOCK, host);
+-	*secs = (clock_sec_t)host[0];
+-	nsecs = (clock_nsec_t)host[1];
++	if (linux64_hook) {
++		/* The host writes only the validated shared reply page, not
++		 * this local array on a potentially private guest stack. */
++		__UINT64_TYPE__ host[2];
++		linux64_read_wallclock(host);
++		*secs = (clock_sec_t)host[0];
++		nsecs = (clock_nsec_t)host[1];
++	} else {
++		/* Preserve the native platform RTC path. */
++		*secs = 0;
++		if (gIOPlatform) {
++			gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
++		}
++	}
+ 
+ 	assert(nsecs < NSEC_PER_SEC);
+ 	*usecs = nsecs / NSEC_PER_USEC;

@@ -32,13 +32,19 @@ int main(int argc, char **argv)
     unsigned char *file=malloc(n); assert(file && fread(file,1,n,f)==(size_t)n && !fclose(f));
     struct xnu_image_x86 image={0};
     assert(!macho_x86_load(&image,file,n,~0UL));
-    assert(image.vmlow==HIB && image.vmhigh==TEXT+2*PG && image.text_vmaddr==TEXT);
+    assert(image.vmlow==HIB && image.vmhigh==TEXT+4*PG && image.text_vmaddr==TEXT);
     uint64_t gdt=macho_x86_sym(&image,"_master_gdt"), tss=macho_x86_sym(&image,"_master_ktss64");
     uint64_t idt=macho_x86_sym(&image,"_master_boot_idt64"), fullidt=macho_x86_sym(&image,"_master_idt64");
     uint64_t ldt=macho_x86_sym(&image,"_master_ldt"), trap=macho_x86_sym(&image,"_vstart_trap_handler");
     uint64_t alt=macho_x86_sym(&image,"_linux64_smoke_alt_root"), entry=macho_x86_sym(&image,"_vstart");
     assert(gdt==HIB && tss==HIB+PG && idt==HIB+2*PG && fullidt==HIB+3*PG && ldt==HIB+4*PG);
     assert(trap==TEXT+0xfe0 && alt==TEXT-PG && entry==TEXT+0x300);
+    uint64_t bounce=macho_x86_sym(&image,"_linux64_rng_bounce");
+    assert(bounce==TEXT+2*PG);
+    assert(macho_x86_rng_span(&image,bounce));
+    assert(!macho_x86_rng_span(&image,bounce-1));
+    assert(!macho_x86_rng_span(&image,bounce+PG));
+    assert(!macho_x86_rng_span(&image,TEXT+PG));
     assert(macho_x86_hosted_layout(&image,entry,macho_x86_sym(&image,"_linux64_hook"),macho_x86_sym(&image,"_linux64_slide")));
     assert(macho_x86_hib_desc_span(&image,gdt,XNU_GDT_SIZE));
     assert(macho_x86_hib_desc_span(&image,tss,XNU_TSS_SIZE));
@@ -71,6 +77,7 @@ int main(int argc, char **argv)
             !(i>=idt-HIB && i<idt-HIB+32*16)) assert(mem[i]==old[i]);
     for (unsigned i=0;i<PG;i++) assert(!mem[alt-HIB+i]);
     assert(mem[trap-HIB]==0xfa && mem[trap-HIB+1]==0xf4);
+    for (unsigned i=0;i<2*PG;i++) assert(!mem[bounce-HIB+i]);
     assert(!xnu_desc_init_bootstrap(mem+gdt-HIB,mem+tss-HIB,mem+idt-HIB,tss,trap)); /* not idempotent on converted gate records */
     free(old); free(mem); free(file);
     puts("PASS: Mach-O synthetic descriptor sections + alternate root + actual bootstrap TSS/IDT conversion");
@@ -83,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='xnu-smoke-desc-') as name:
     executable = work / 'probe'
     source.write_text(probe)
     subprocess.run(cc + ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-I'+str(root / 'xnu-ko'), str(source), str(root / 'xnu-ko/macho_x86.c'), '-o', str(executable)], check=True)
-    for flags in ([], ['-DSMOKE_NORMAL_RETURN'], ['-DSMOKE_PRIVATE_STACK'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_NORMAL_RETURN']):
+    for flags in ([], ['-DSMOKE_NORMAL_RETURN'], ['-DSMOKE_PRIVATE_STACK'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_NORMAL_RETURN'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_RNG_INVALID'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_CLOCK_INVALID']):
         obj, raw, image = (work / i for i in ('world.o', 'world.bin', 'world.kernel'))
         subprocess.run(cc + ['-c', *flags, str(tests / 'qemu-smoke-world.S'), '-o', str(obj)], check=True)
         assert 'There are no relocations' in subprocess.check_output(['readelf', '-rW', str(obj)], text=True)

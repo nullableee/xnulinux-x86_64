@@ -11,6 +11,7 @@
 
 #include "../include/linux64_abi_x86_64.h"
 #include "fki_log_word.h"
+#include "fki_rng_bounce.h"
 
 #include <linux/kernel.h>
 #include <linux/minmax.h>
@@ -155,10 +156,18 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		kernel_tables_registration.state.tables_root = 0;
 		kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_BOOT;
 		fki_desc_private_reset();
+		/* Guest may have aborted after a real reply but before consuming
+		 * it. The run is quiescent and its KC allocation still lives;
+		 * erase only the exact validated private-ledger mailbox, not an
+		 * address supplied by the guest. Never erase on failed register. */
+		if (copy && fki_rng_bounce_layout_valid(copy))
+			memzero_explicit((unsigned char *)copy->kc_va + copy->rng_offset,
+			    LINUX64_REPLY_PAGE_SIZE);
 		vfree(copy);
 		return 0;
 	}
-	if (!xnu_kernel_tables_layout_valid(ledger) || !ledger->verify_desc)
+	if (!xnu_kernel_tables_layout_valid(ledger) || !ledger->verify_desc ||
+	    !fki_rng_bounce_layout_valid(ledger))
 		return -EINVAL;
 	if (READ_ONCE(kernel_tables_registration.state.verify) ||
 	    READ_ONCE(kernel_tables_registration.state.ledger))
@@ -214,6 +223,59 @@ int fki_desc_buffers_private(const void *host, unsigned long host_size,
         if (!kernel_tables_page_private(ledger, (const void *)(g + i)))
             return 0;
     return 1;
+}
+
+/* These fills run only after the actual captured CR3 and exact fixed mailbox
+ * mapping have been verified. Linux owns the CPU here; the guest cannot
+ * concurrently consume the response until we return to its world. */
+static int fki_fill_random(void *dst, unsigned int len)
+{
+	get_random_bytes(dst, len);
+	return 0;
+}
+
+static int fki_fill_wallclock(void *dst, unsigned int len)
+{
+	struct timespec64 ts;
+	__le64 out[2];
+
+	/* The common bounded dispatch has positively checked len == 16. */
+	ktime_get_real_ts64(&ts);
+	if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= NSEC_PER_SEC ||
+	    len != sizeof(out))
+		return -ERANGE;
+	out[0] = cpu_to_le64((fki_u64)ts.tv_sec);
+	out[1] = cpu_to_le64((fki_u64)ts.tv_nsec);
+	memcpy(dst, out, len);
+	return 0;
+}
+
+static long fki_bounded_reply(unsigned long call, unsigned long a1, unsigned long a2)
+{
+	const struct xnu_kernel_tables_snapshot *ledger =
+	    READ_ONCE(kernel_tables_registration.state.ledger);
+	const struct fki_x86_state *capture = fki_desc_last_guest();
+	const char *name = call == LINUX64_CALL_RANDOM ? "RANDOM" : "WALLCLOCK";
+	char trace[96];
+	int err;
+	int n;
+
+	/* Do not give the guest predictable/uncertified initialization entropy. */
+	if (call == LINUX64_CALL_RANDOM && !rng_is_initialized())
+		err = -EAGAIN;
+	else
+		err = fki_rng_bounce(ledger, capture,
+		    kernel_tables_registration.state.tables_root,
+		    kernel_tables_registration.state.desc_stage, call, a1, a2,
+		    call == LINUX64_CALL_RANDOM ? fki_fill_random : fki_fill_wallclock);
+	if (!err)
+		return 0;
+	/* A rejected reply is a clean foreign abort, never a partial success. */
+	n = snprintf(trace, sizeof(trace), "xnu: bounded %s rejected (%d)\n", name, err);
+	if (n > 0)
+		fki_trace_push(trace, min_t(int, n, sizeof(trace) - 1));
+	pr_err("xnu: bounded %s rejected (%d)\n", name, err);
+	return 1;
 }
 
 /* SITE_TAG markers go only to the lock-free ring; the logger thread writes
@@ -375,22 +437,8 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	}
 
 	case LINUX64_CALL_RANDOM:
-		if (a1 && a2)
-			get_random_bytes((void *)(uintptr_t)hx(a1), (unsigned int)a2);
-		return 0;
-
-	case LINUX64_CALL_WALLCLOCK: {
-		struct timespec64 ts;
-
-		if (a1) {
-			fki_u64 *out = (fki_u64 *)(uintptr_t)hx(a1);
-
-			ktime_get_real_ts64(&ts);
-			out[0] = (fki_u64)ts.tv_sec;
-			out[1] = (fki_u64)ts.tv_nsec;
-		}
-		return 0;
-	}
+	case LINUX64_CALL_WALLCLOCK:
+		return fki_bounded_reply(call, a1, a2);
 
 	case LINUX64_CALL_CONSOLE_WRITE: {
 		const char *s = (const char *)(uintptr_t)hx(a1);

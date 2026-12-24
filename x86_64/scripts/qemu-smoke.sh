@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --real HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --real HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
 By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
@@ -22,6 +22,9 @@ SITE_TAG upcalls, scalar LOG_WORD/flush and foreign abort, no XNU code).
 the fixture onto an XNU-only high virtual stack, verify CR3, stack pointer,
 canaries, registers and multiple completed hooks, then test abort / return.
 These modes retain QEMU exception diagnostics for negative reproduction.
+Synthetic modes cover bounded RANDOM/WALLCLOCK reply payloads and token checks.
+--world-rng-invalid and --world-clock-invalid run the private-stack variant
+then issue one malformed request and require a clean ECANCELED abort.
 All synthetic-world modes need objcopy.
 --real is a diagnostic run, not a boot-success test. Pack an explicitly
 supplied, locally built hosted XNU in the guest initramfs after checking its
@@ -37,11 +40,14 @@ mode=run
 case "${1:-}" in --check) mode=check; shift;; --prepare) mode=prepare; shift;; esac
 world=none
 private_stack=0
+invalid_bounce=none
 firmware=
 expected=
 case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shift;;
     --world-private-stack) world=abort; private_stack=1; shift;;
     --world-private-stack-return) world=return; private_stack=1; shift;;
+    --world-rng-invalid) world=abort; private_stack=1; invalid_bounce=rng; shift;;
+    --world-clock-invalid) world=abort; private_stack=1; invalid_bounce=clock; shift;;
     --real) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
         world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
 esac
@@ -118,11 +124,13 @@ if [[ $world == abort || $world == return ]]; then
     flags=()
     [[ $world != return ]] || flags+=(-DSMOKE_NORMAL_RETURN)
     (( private_stack == 0 )) || flags+=(-DSMOKE_PRIVATE_STACK)
+    [[ $invalid_bounce != rng ]] || flags+=(-DSMOKE_RNG_INVALID)
+    [[ $invalid_bounce != clock ]] || flags+=(-DSMOKE_CLOCK_INVALID)
     cc -c "${flags[@]}" "$here/../tests/qemu-smoke-world.S" -o "$work/world.o"
     objcopy -O binary -j .text "$work/world.o" "$work/world.bin"
     python3 "$here/../tests/make-smoke-world.py" "$work/world.bin" "$work/world.kernel"
 fi
-python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" <<'PY'
+python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" <<'PY'
 # Write a tiny newc (root-owned *inside the archive*), including /dev/console
 # without ever making a device node on the host.
 from pathlib import Path
@@ -160,6 +168,8 @@ with (w/'initramfs.cpio').open('wb') as out:
             entry('xnulinux-smoke-world-'+sys.argv[4], stat.S_IFREG | 0o444)
             if sys.argv[7] == '1':
                 entry('xnulinux-smoke-world-private-stack', stat.S_IFREG | 0o444)
+            if sys.argv[8] != 'none':
+                entry('xnulinux-smoke-world-'+sys.argv[8]+'-invalid', stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)
     out.write(b'\0' * (-out.tell() % 512))
 PY
@@ -172,6 +182,8 @@ memory=512M
 # contiguous arena in Linux. Leave enough guest RAM for the Linux kernel
 # and its allocations; do not silently shrink the requested XNU arena.
 if [[ $world != none ]]; then
+    # The actual state gate rejects unsupported active xstate (e.g. AMX).
+    cpu=Haswell-noTSX
     memory=768M
 fi
 extra=()
@@ -230,7 +242,7 @@ fi
 echo "PASS: FKI initialized; XNU loader rejected absent firmware before execution. See $log"
 
 if [[ $world != none ]]; then
-    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'site tag done a1=0x585304' 'site tag done a1=0x585305' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
+    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'site tag done a1=0x585304' 'site tag done a1=0x585305' 'site tag done a1=0x585308' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
         grep -Fq -- "$marker" "$log" ||
             { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
     done
@@ -247,6 +259,11 @@ if [[ $world != none ]]; then
        ! grep -Ea '^upcall#[0-9]+ call=811 ret=0x[0-9a-f]+ a1=0x1 a2=0x0[[:space:]]*$' "$log" >/dev/null; then
         echo "FAIL: cooperative scalar IDLE/PREEMPTED roundtrips missing. See $log" >&2; exit 1
     fi
+    if ! grep -Ea '^upcall#[0-9]+ call=822 ret=0x[0-9a-f]+ a1=0x1 a2=0x0[[:space:]]*$' "$log" >/dev/null ||
+       ! grep -Ea '^upcall#[0-9]+ call=822 ret=0x[0-9a-f]+ a1=0xff8 a2=0x0[[:space:]]*$' "$log" >/dev/null ||
+       ! grep -Ea '^upcall#[0-9]+ call=812 ret=0x[0-9a-f]+ a1=0x10 a2=0x0[[:space:]]*$' "$log" >/dev/null; then
+        echo "FAIL: missing bounded RNG/WALLCLOCK requests. See $log" >&2; exit 1
+    fi
     if [[ $world == return ]]; then
         for marker in 'xnu86: vstart returned 0' 'XNUSMOKE:WORLD_RETURN_OK'; do
             grep -Fq -- "$marker" "$log" ||
@@ -255,7 +272,19 @@ if [[ $world != none ]]; then
         grep -Ea '^XNUSMOKE:WORLD_LOAD_RETURN errno=0[[:space:]]*$' "$log" >/dev/null ||
             { echo "FAIL: missing successful module init. See $log" >&2; exit 1; }
     else
-        for marker in 'xnu86: vstart returned 1' 'xnu: panic: XNUSMOKE synthetic abort after two tags' 'XNUSMOKE:WORLD_ABORT_ECANCELED'; do
+        case "$invalid_bounce" in
+            none) reason='xnu: panic: XNUSMOKE synthetic abort after two tags';;
+            rng) reason='xnu: bounded RANDOM rejected (-22)'; invalid_call=822; invalid_len=ff9;;
+            clock) reason='xnu: bounded WALLCLOCK rejected (-22)'; invalid_call=812; invalid_len=f;;
+            *) echo "FAIL: unexpected invalid-bounce mode" >&2; exit 1;;
+        esac
+        if [[ $invalid_bounce != none ]]; then
+            grep -Fq -- 'site tag done a1=0x585309' "$log" &&
+              grep -Ea "^upcall#[0-9]+ call=$invalid_call ret=0x[0-9a-f]+ a1=0x$invalid_len a2=0x0[[:space:]]*$" "$log" >/dev/null &&
+              ! grep -Fq -- 'xnu: panic: XNUSMOKE synthetic abort after two tags' "$log" ||
+                { echo "FAIL: malformed bounded request did not reach expected abort path. See $log" >&2; exit 1; }
+        fi
+        for marker in 'xnu86: vstart returned 1' "$reason" 'XNUSMOKE:WORLD_ABORT_ECANCELED'; do
             grep -Fq -- "$marker" "$log" ||
                 { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
         done
@@ -267,6 +296,8 @@ if [[ $world != none ]]; then
     fi
     echo "PASS: synthetic foreign entry, both SITE_TAGs, scalar LOG_WORD/flush and $world verified (no Apple code)."
     echo "PASS: scalar IDLE and PREEMPTED returned with guest CR3, stack and callee-saved registers intact."
+    echo "PASS: bounded RNG/WALLCLOCK reply payloads, exact token and guard bytes checked."
+    [[ $invalid_bounce == none ]] || echo "PASS: malformed $invalid_bounce request rejected before guest resumed."
     if (( private_stack )); then
         echo 'PASS: private guest high stack survived the hook round trips.'
     fi

@@ -22,6 +22,12 @@ typedef int (*xnu_hook_desc_verify_fn)(
     const struct xnu_kernel_tables_snapshot *ledger,
     struct fki_x86_state *state, uint64_t tables_root, unsigned int stage);
 
+/* Verified canonical reply mailbox, fixed by the copied image rather than
+ * supplied by a guest request. The host never writes an arbitrary guest VA. */
+typedef int (*xnu_hook_rng_verify_fn)(
+    const struct xnu_kernel_tables_snapshot *ledger,
+    const struct fki_x86_state *state, uint64_t tables_root, unsigned int stage);
+
 #define XNU_DESC_STAGE_BOOT 0U
 #define XNU_DESC_STAGE_TABLES 1U
 #define XNU_DESC_STAGE_READY 2U
@@ -33,6 +39,8 @@ struct xnu_kernel_tables_snapshot {
 	struct linux64_host_map expected;
 	struct xnu_descriptor_layout desc;
 	xnu_hook_desc_verify_fn verify_desc;
+	uint64_t rng_offset;
+	xnu_hook_rng_verify_fn verify_rng;
 };
 
 /* The boot page-table walk is restricted to the KC scratch view inside the

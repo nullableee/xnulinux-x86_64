@@ -30,14 +30,14 @@ enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* a1 = live XNU PML4 PA, a2 = 0; host verifies required bootstrap mappings */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = relative ns to next guest timer, a2 = 0; BSP cooperative host wait */
 	LINUX64_CALL_PREEMPTED      = 811,	/* a1 = 1 from kernel, 0 from user; a2 = 0; cooperative host yield */
-	LINUX64_CALL_WALLCLOCK      = 812,	/* a1 = u64[2] {seconds, nanoseconds} UTC */
+	LINUX64_CALL_WALLCLOCK      = 812,	/* a1 = 16, a2 = 0; fixed reply mailbox {u64 seconds, u64 nanoseconds} UTC */
 	LINUX64_CALL_NET_SEND       = 816,	/* a1 = struct linux64_buf_req: one Ethernet frame */
 	LINUX64_CALL_NET_RECV       = 817,	/* a1 = struct linux64_buf_req: one Ethernet frame, result 0 if none */
 	LINUX64_CALL_INPUT_READ     = 818,	/* a1 = struct linux64_buf_req: evdev records */
 	LINUX64_CALL_KEYSTORE_RW    = 819,	/* a1 = struct linux64_rw_req */
 	LINUX64_CALL_DISK_RW        = 820,	/* a1 = struct linux64_rw_req */
 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: system disk size in bytes */
-	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length */
+	LINUX64_CALL_RANDOM         = 822,	/* a1 = 1..4088 bytes, a2 = 0; fixed reply mailbox */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req */
 	LINUX64_CALL_CPU_START      = 840,	/* reserved for AP startup; rejected in BSP-only mode */
 	LINUX64_CALL_IPI            = 841,	/* reserved for host IPI delivery; rejected in BSP-only mode */
@@ -59,6 +59,14 @@ enum linux64_call {
 /* Bound the cooperative host wait, not the guest's timer deadline:
  * early return simply asks the guest to sample its own time again. */
 #define LINUX64_IDLE_MAX_NS 1000000000ULL
+
+/* One exact, page-aligned __DATA,__linux64rng image mailbox: zero completion
+ * word at offset 0, payload at offset 8. Guest consumes and clears while the
+ * one-BSP protocol excludes reentry. A completed token is (call << 32)|len. */
+#define LINUX64_REPLY_PAGE_SIZE 4096u
+#define LINUX64_REPLY_HEADER_SIZE 8u
+#define LINUX64_REPLY_MAX_BYTES (LINUX64_REPLY_PAGE_SIZE - LINUX64_REPLY_HEADER_SIZE)
+#define LINUX64_WALLCLOCK_BYTES 16u
 
 /* x86-only scalar console message. Low byte is a count (0..8).
  * FLUSH terminates the current line even without a newline. */

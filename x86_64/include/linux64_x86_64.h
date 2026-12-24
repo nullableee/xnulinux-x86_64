@@ -104,26 +104,11 @@ linux64_log_buffer(const char *text, unsigned long len, int flush)
 	}
 }
 
-static inline void
-linux64_random(void *buf, unsigned long len)
-{
-	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)buf, len);
-}
-
-static inline __UINT64_TYPE__
-linux64_random_uniform(__UINT64_TYPE__ bound)
-{
-	__UINT64_TYPE__ v, limit;
-
-	if (bound == 0) {
-		return 0;
-	}
-	limit = -bound % bound;
-	do {
-		linux64_random(&v, sizeof(v));
-	} while (v < limit);
-	return v % bound;
-}
+/* Hosted replies use a verified, fixed kernel-image mailbox. Never pass
+ * a caller's guest stack or VM buffer to Linux. Defined in linux64_x86.c. */
+void linux64_random(void *buf, unsigned long len);
+__UINT64_TYPE__ linux64_random_uniform(__UINT64_TYPE__ bound);
+void linux64_read_wallclock(__UINT64_TYPE__ out[2]);
 
 static inline void
 linux64_count(enum linux64_counter c)
