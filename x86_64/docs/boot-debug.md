@@ -794,6 +794,21 @@ initproc=0, AMFI=0 и отсутствие opt-in task root fixture; all-stop,
 exit 0. PASS: 13.241s, пик 566 MiB, без swap в cgroup. Этот результат
 не означает полного прохождения всех XNU POST или запуска BSD/PID 1.
 
+В 20:50 UTC тот же образ прошёл ещё два штатных BASIC POST, каждый
+в отдельной diskless QEMU до BSD, с выбором единственного теста:
+
+| Native POST | Проверка | Wall time | Пик памяти |
+| --- | --- | ---: | ---: |
+| `#10 xnu.bitmap_post_test` | Малые heap-выделения, битовые операции, поиск/итерация и арифметика bitmap | 12.610s | 553.4 MiB |
+| `#19 xnu.counter_tests` | Сохранение раннего per-CPU scalable counter (инкремент на `STARTUP(PMAP_STEAL)`; ожидается 1) | 12.685s | 569.7 MiB |
+
+Обе записи native таблицы подтвердили `action=2`, `retval=expected=1`,
+ненулевое время выполнения и пропуск именно остальных 19 POST. QMP/FKI
+подтвердили diskless kernel state до BSD (initproc/rootvnode/AMFI=0,
+task root fixture отключён), shutdown exit 0; оба прогона без swap
+в cgroup. Это три независимо подтверждённых native POST (#10, #18,
+#19), а не результат полного набора; user code не исполнялся.
+
 Отдельный host-only ASan/UBSan-тест
 `x86_64/scripts/linux/test-native-codedirectory-integrity.py` проверил
 настоящие XNU `cs_validate_blob/codedirectory/csblob`, `hashes` и
