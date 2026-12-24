@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256 | --real-exec-ramdisk HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
 By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
@@ -40,6 +40,11 @@ bounded to 120 seconds. No host firmware installs, host mounts or networking.
 read-only sector fixture via initramfs firmware and asks XNU to test md0.
 It is not a filesystem, root mount or macOS boot-success claim. No host disk,
 external storage image, or user path is accepted; --real remains diskless.
+--real-exec-ramdisk is a separate generated original static x86_64 Mach-O
+fixture for DEVELOPMENT MOCKFS mount/exec-stage inspection. It includes no
+Apple userland or external disk image. Requires --check or --prepare only;
+never runs QEMU directly, since the current approved witness stops before
+native user execution. Use the reviewed staged hardware-breakpoint harness.
 Serial output and test artifacts are in a fresh private directory under TMPDIR.
 HELP
 }
@@ -61,11 +66,16 @@ case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shi
     --world-disk) world=return; private_stack=1; disk_test=present; shift;;
     --world-disk-absent) world=return; private_stack=1; disk_test=absent; shift;;
     --world-disk-invalid) world=abort; private_stack=1; disk_test=present; invalid_bounce=disk; shift;;
-    --real|--real-ramdisk) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+    --real|--real-ramdisk|--real-exec-ramdisk) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
         [[ $1 != --real-ramdisk ]] || disk_test=present
+        [[ $1 != --real-exec-ramdisk ]] || disk_test=exec
         world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
 esac
 [[ $# == 3 ]] || { usage >&2; exit 2; }
+if [[ $disk_test == exec && $mode == run ]]; then
+    echo 'Executable MOCKFS fixture requires --check or --prepare and a staged pre-exec hardware breakpoint; direct execution is not approved.' >&2
+    exit 2
+fi
 # Refuse to run the emulator or compiler as the real machine's root.
 (( EUID != 0 )) || { echo 'Run as an ordinary user, not root.' >&2; exit 2; }
 here="$(cd -- "$(dirname -- "$0")" && pwd)"
@@ -130,8 +140,10 @@ VALIDATE
 fi
 if [[ $disk_test != none ]]; then
     parms="$(modinfo -F parmtype "$xnu")"
-    grep -Eq '^smoke_ramdisk:(bool|int)$' <<<"$parms" ||
-        { echo 'Refusing older loader: smoke_ramdisk parameter missing' >&2; exit 2; }
+    disk_parm=smoke_ramdisk
+    [[ $disk_test != exec ]] || disk_parm=smoke_exec_ramdisk
+    grep -Eq "^${disk_parm}:(bool|int)$" <<<"$parms" ||
+        { echo "Refusing older loader: $disk_parm parameter missing" >&2; exit 2; }
 fi
 echo "Inputs: x86_64 Linux $release and matching fki_x86/xnu_x86 modules"
 [[ $mode != check ]] || exit 0
@@ -153,7 +165,7 @@ if [[ $world == abort || $world == return ]]; then
     objcopy -O binary -j .text "$work/world.o" "$work/world.bin"
     python3 "$here/../tests/make-smoke-world.py" "$work/world.bin" "$work/world.kernel"
 fi
-python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" "$disk_test" <<'PY'
+python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" "$disk_test" "$here/../tests/make-smoke-exec.py" <<'PY'
 # Write a tiny newc (root-owned *inside the archive*), including /dev/console
 # without ever making a device node on the host.
 from pathlib import Path
@@ -199,6 +211,23 @@ with (w/'initramfs.cpio').open('wb') as out:
             data = bytes((i*37 + (i >> 9)*11 + 0x5a) & 255 for i in range(65536))
             entry('lib/firmware/xnulinux-smoke-ramdisk.bin', stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-ramdisk', stat.S_IFREG | 0o444)
+        elif sys.argv[9] == 'exec':
+            # Original deterministic fixture generated in memory from the
+            # fixed repository script, not a disk/path supplied by the user.
+            import json, runpy
+            if sys.argv[4] != 'real':
+                sys.exit('Executable fixture requires a real development kernel')
+            fixture = runpy.run_path(sys.argv[10])
+            data, manifest = fixture['generate'](), fixture['manifest']()
+            pin = '83c8a0099ee4d4268161e968dfe0c73e70187b72fb8b486fd4ea623b5685c82c'
+            if (len(data) != 65536 or manifest['bytes'] != len(data) or
+                    hashlib.sha256(data).hexdigest() != pin or manifest['sha256'] != pin):
+                sys.exit('Original executable fixture SHA256 mismatch')
+            entry('lib/firmware/xnulinux-smoke-exec-ramdisk.bin', stat.S_IFREG | 0o400, data)
+            entry('xnulinux-smoke-exec-ramdisk', stat.S_IFREG | 0o444)
+            with (w/'smoke-exec-manifest.json').open('x') as meta:
+                json.dump(manifest, meta, indent=2, sort_keys=True)
+                meta.write('\n')
         if sys.argv[4] != 'real' and sys.argv[9] != 'none':
             entry('xnulinux-smoke-world-disk-test', stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)

@@ -39,6 +39,9 @@ IIG candidate; IIG_REFERENCE_KERNEL and IIG_REFERENCE_KERNEL_SHA256 provide
 an authenticated same-tag Apple-built XNU for the native RPC ID gate.
 Optional IIG_RESOURCE_DIR selects its host Clang resource directory.
 Native IIG preflight proves generated pairs and IDs, not complete Apple ABI.
+XNU_LINUX_MOCKFS=1 enables the upstream MOCKFS option for this DEVELOPMENT
+smoke build only, using a private MASTER config copy. Default 0 keeps normal
+configuration. Runtime mounting requires the separate explicit smoke gate.
 HELP
 }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
@@ -49,6 +52,8 @@ case "${1:-}" in
     --build) mode=build; shift ;;
 esac
 [[ $# == 4 ]] || { usage >&2; exit 2; }
+mockfs=${XNU_LINUX_MOCKFS:-0}
+[[ $mockfs == 0 || $mockfs == 1 ]] || fail 'XNU_LINUX_MOCKFS must be 0 or 1.'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 && $EUID != 0 ]] || fail 'Use an ordinary user on x86_64 Linux.'
 src=$(realpath -e -- "$1")
 build=$(realpath -m -- "$2")
@@ -107,6 +112,12 @@ umask 077
 run=$(mktemp -d -- "$build/linux-xnu.XXXXXXXX")
 echo "Private output: $run"
 mkdir -p "$run/bin" "$run/probe" "$run/tmp"
+mockfs_master=
+if [[ $mockfs == 1 ]]; then
+    mockfs_master="$run/mockfs-config"
+    python3 "$here/linux/stage-mockfs-config.py" "$src/config" "$mockfs_master" > "$run/mockfs-config.json" \
+        || fail 'Unable to stage private development MOCKFS configuration.'
+fi
 export TMPDIR="$run/tmp"
 export XNU_LINUX_TC="$tc" XNU_LINUX_SDK="$sdk" XNU_LINUX_SDK_VERSION="$version"
 export XNU_LINUX_TARGET_CC="$target_cc" XNU_LINUX_TARGET_CXX="$target_cxx" XNU_LINUX_MIGCOM="$migcom" XNU_LINUX_MIG="$mig_tool"
@@ -193,6 +204,10 @@ export MIGCC="$run/bin/darwin-clang" MIGCOM="$migcom" SDKROOT="$sdk"
     "$target_cc" --version
     "$target_cxx" --version
     sha256sum "$src/config/MASTER.x86_64" "$src/osfmk/i386/i386_init.c" "$sdk/SDKSettings.json"
+    printf 'development_mockfs=%s\n' "$mockfs"
+    if [[ -n $mockfs_master ]]; then
+        sha256sum "$run/mockfs-config.json" "$mockfs_master/MASTER" "$mockfs_master/MASTER.x86_64"
+    fi
 } > "$run/inputs.txt"
 cat "$run/inputs.txt"
 [[ $("$run/bin/xcrun" --sdk "$sdk" --show-sdk-version) == "$version" ]] || fail 'SDK resolver mismatch.'
@@ -493,6 +508,12 @@ opts=(
     PYTHON="$(command -v python3)" GIT="$(command -v git)" AWK="$(command -v gawk)" PLUTIL="$plutil"
     OBJROOT="$run/obj" SYMROOT="$run/sym" DSTROOT="$run/dst"
 )
+# A command-line variable is inherited by recursive component makes and
+# overrides each upstream MASTERCONFDIR assignment. Normal builds retain the
+# pristine source config; opt-in is scoped to this fixed DEVELOPMENT build.
+if [[ -n $mockfs_master ]]; then
+    opts+=("MASTERCONFDIR=$mockfs_master")
+fi
 # Forward our archive before the stock kernel runtime (which some upstream
 # Clang distributions silently omit). Do not override other SDK archives.
 opts+=("LD_KERNEL_LIBS=-Wl,$profile_stage -lcc_kext" IIG="$iig_selected")

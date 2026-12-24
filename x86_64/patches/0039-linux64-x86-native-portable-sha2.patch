@@ -1,0 +1,228 @@
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -31,13 +31,123 @@
+ #include <libkern/libkern.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#if defined(__x86_64__)
++#include <linux64/linux64.h>
++#endif
+ 
+ #if defined(CRYPTO_SHA2)
+ 
++#if defined(__x86_64__)
++/* The hosted x86 kernel already links the actual portable SHA-256 and
++ * SHA-512 implementations used by its early crypto subsystem. Select these
++ * scalar descriptors for the whole hosted context lifetime regardless of
++ * subsequent provider registration. Do not install a partial crypto table. */
++static void
++linux64_sha2_validate(const struct ccdigest_info *di, ccdigest_ctx_t ctx, size_t cap)
++{
++	size_t state_size, block_size, output_size;
++
++	if (di == &ccsha256_ltc_di) {
++		state_size = CCSHA256_STATE_SIZE;
++		block_size = CCSHA256_BLOCK_SIZE;
++		output_size = CCSHA256_OUTPUT_SIZE;
++	} else if (di == &ccsha512_ltc_di) {
++		state_size = CCSHA512_STATE_SIZE;
++		block_size = CCSHA512_BLOCK_SIZE;
++		output_size = CCSHA512_OUTPUT_SIZE;
++	} else {
++		panic("linux64: unsupported portable SHA2 descriptor");
++	}
++
++	if (ctx == NULL || ((uintptr_t)ctx & (__alignof__(struct ccdigest_ctx) - 1)) != 0 ||
++	    cap > UINTPTR_MAX - (uintptr_t)ctx ||
++	    di->state_size != state_size || di->block_size != block_size ||
++	    di->output_size != output_size || !di->initial_state ||
++	    !di->compress || !di->final || ccdigest_di_size(di) > cap) {
++		panic("linux64: invalid portable SHA2 context or descriptor");
++	}
++}
++
++static void
++linux64_sha2_check_length(const struct ccdigest_info *di, ccdigest_ctx_t ctx, size_t len)
++{
++	uint64_t bits = ccdigest_nbits(di, ctx);
++	unsigned int buffered = ccdigest_num(di, ctx);
++	uint64_t bytes_remaining = (UINT64_MAX - bits) / 8;
++
++	/* Both in-tree implementations track a 64-bit bit count, including
++	 * SHA-512 (its finalizer emits zero for the high 64 bits). Refuse
++	 * invalid counters or a message too long for that representation. */
++	if (buffered >= di->block_size || bits % (di->block_size * 8) != 0 ||
++	    buffered > bytes_remaining || len > bytes_remaining - buffered) {
++		panic("linux64: invalid or overflowing portable SHA2 length");
++	}
++}
++
++static void
++linux64_sha2_init(const struct ccdigest_info *di, ccdigest_ctx_t ctx, size_t cap)
++{
++	linux64_sha2_validate(di, ctx, cap);
++	ccdigest_init(di, ctx);
++}
++
++static void
++linux64_sha2_update(const struct ccdigest_info *di, ccdigest_ctx_t ctx, size_t cap,
++    const void *data, size_t len)
++{
++	linux64_sha2_validate(di, ctx, cap);
++	linux64_sha2_check_length(di, ctx, len);
++	if (len && (!data || len > UINTPTR_MAX - (uintptr_t)data)) {
++		panic("linux64: invalid portable SHA2 input span");
++	}
++	ccdigest_update(di, ctx, len, data);
++}
++
++static void
++linux64_sha2_final(const struct ccdigest_info *di, ccdigest_ctx_t ctx, size_t cap,
++    void *digest)
++{
++	linux64_sha2_validate(di, ctx, cap);
++	linux64_sha2_check_length(di, ctx, 0);
++	if (!digest || di->output_size > UINTPTR_MAX - (uintptr_t)digest) {
++		panic("linux64: invalid portable SHA2 output span");
++	}
++	/* Preserve the native finalizer's clone semantics for the ABI. */
++	ccdigest_final(di, ctx, digest);
++}
++
++static void
++linux64_sha384_require_provider(void)
++{
++	const struct ccdigest_info *di;
++
++	/* There is no linked portable SHA-384 descriptor in this kernel.
++	 * Never truncate SHA-512 or synthesize a digest. A genuine registered
++	 * provider (which cannot be replaced) may supply SHA-384 normally. */
++	if (!g_crypto_funcs || !g_crypto_funcs->ccsha384_di ||
++	    !g_crypto_funcs->ccdigest_init_fn || !g_crypto_funcs->ccdigest_update_fn) {
++		panic("linux64: SHA384 requires a registered crypto provider");
++	}
++	di = g_crypto_funcs->ccsha384_di;
++	if (di->state_size != CCSHA512_STATE_SIZE ||
++	    di->block_size != CCSHA512_BLOCK_SIZE || di->output_size != CCSHA384_OUTPUT_SIZE ||
++	    !di->initial_state || !di->compress || !di->final ||
++	    ccdigest_di_size(di) > sizeof(SHA384_CTX)) {
++		panic("linux64: invalid registered SHA384 descriptor");
++	}
++}
++#endif /* __x86_64__ */
++
+ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha2_init(&ccsha256_ltc_di, ctx ? ctx->ctx : NULL, sizeof(*ctx));
++		return;
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -52,6 +162,12 @@
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha2_update(&ccsha256_ltc_di, ctx ? ctx->ctx : NULL, sizeof(*ctx), data, len);
++		return;
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -61,6 +177,12 @@
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha2_final(&ccsha256_ltc_di, ctx ? ctx->ctx : NULL, sizeof(*ctx), digest);
++		return;
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+@@ -70,6 +192,11 @@
+ SHA384_Init(SHA384_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha384_require_provider();
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -84,6 +211,11 @@
+ SHA384_Update(SHA384_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha384_require_provider();
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -94,6 +226,11 @@
+ SHA384_Final(void *digest, SHA384_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha384_require_provider();
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+@@ -103,6 +240,12 @@
+ SHA512_Init(SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha2_init(&ccsha512_ltc_di, ctx ? ctx->ctx : NULL, sizeof(*ctx));
++		return;
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -117,6 +260,12 @@
+ SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha2_update(&ccsha512_ltc_di, ctx ? ctx->ctx : NULL, sizeof(*ctx), data, len);
++		return;
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -126,6 +275,12 @@
+ SHA512_Final(void *digest, SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_sha2_final(&ccsha512_ltc_di, ctx ? ctx->ctx : NULL, sizeof(*ctx), digest);
++		return;
++	}
++#endif
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);

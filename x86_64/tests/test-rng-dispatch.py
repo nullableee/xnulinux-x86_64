@@ -6,6 +6,7 @@ real entropy, privileged instructions or guest-pointer access.
 """
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 
@@ -22,6 +23,7 @@ reg_start = hook.index("static union {\n\tstruct {")
 registration = hook[reg_start:hook.index("} kernel_tables_registration __aligned(PAGE_SIZE);", reg_start) + len("} kernel_tables_registration __aligned(PAGE_SIZE);")]
 funcs = "\n".join(function(prefix) for prefix in (
     "static bool kernel_tables_page_private(",
+    "static bool fki_smoke_backing_matches(",
     "static int fki_smoke_disk_open(",
     "static void fki_smoke_disk_close(",
     "int xnu_hook_set_kernel_tables_verify(",
@@ -47,6 +49,9 @@ preamble = r'''
 #include <errno.h>
 #include "fki_rng_bounce.h"
 #include "fki_disk_bounce.h"
+#include "fki_smoke_exec.h"
+#include <openssl/sha.h>
+#define SHA256_DIGEST_SIZE SHA256_DIGEST_LENGTH
 #define PAGE_SIZE 4096UL
 #define PAGE_MASK (~(PAGE_SIZE-1))
 #define __aligned(x) __attribute__((aligned(x)))
@@ -68,12 +73,14 @@ static uint64_t cpu_to_le64(uint64_t x) { return x; } /* x86_64 fixture */
 static _Alignas(4096) unsigned char kc[KC_BYTES], copy_page[PAGE_SIZE], desc_page[PAGE_SIZE];
 static _Alignas(4096) unsigned char disk_pages[FKI_SMOKE_DISK_BYTES];
 static struct page disk_phys[FKI_SMOKE_DISK_BYTES/PAGE_SIZE];
-static bool disk_live, fw_live, disk_alloc_fail, device_live;
+static bool disk_live, fw_live, disk_alloc_fail, device_live, fetched_exec;
+static unsigned char exact_exec[FKI_SMOKE_EXEC_BYTES];
+static unsigned int sha_calls;
 static int device_error;
 static unsigned int device_registers, device_unregisters;
 static unsigned int disk_allocs,disk_frees,fw_requests,fw_releases,disk_lookups,info_logs;
 static int missing_disk_page;
-static enum { FW_GOOD,FW_MISSING,FW_SHORT,FW_LONG,FW_WRONG_BUFFER,FW_WRONG_PATTERN,FW_NULL_HANDLE,FW_NO_OUTPUT,FW_POST_RELEASE_CORRUPTED } fw_mode;
+static enum { FW_GOOD,FW_MISSING,FW_SHORT,FW_LONG,FW_WRONG_BUFFER,FW_WRONG_PATTERN,FW_NULL_HANDLE,FW_NO_OUTPUT,FW_POST_RELEASE_CORRUPTED, FW_WRONG_MEDIUM, FW_TAMPER_HEADER, FW_TAMPER_CODE, FW_TAMPER_SIGNATURE } fw_mode;
 struct firmware { const unsigned char *data; size_t size; };static struct firmware fw;
 struct device { unsigned int initialized; }; static struct device fw_dev;
 #define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)
@@ -124,7 +131,10 @@ static void vfree(const void *p) {
     }
     assert(copy_live && p==copy_page&&!disk_live);copy_live=false;frees++;
 }
-static unsigned char expected_disk(unsigned int off) {return (unsigned char)((off*37u+(off>>9)*11u+0x5au)&255u);}
+static unsigned char expected_disk(unsigned int off) {return fetched_exec?exact_exec[off]:(unsigned char)((off*37u+(off>>9)*11u+0x5au)&255u);}
+static void sha256(const unsigned char *data,unsigned long bytes,unsigned char *out){
+    assert(data&&bytes==FKI_SMOKE_EXEC_BYTES&&out);sha_calls++;assert(SHA256(data,bytes,out)==out);
+}
 static struct device *root_device_register(const char *name) {
     assert(!strcmp(name,"xnulinux-smoke-ramdisk")&&!device_live&&!fw_live&&disk_live&&disk_lookups==16);
     device_registers++;
@@ -138,8 +148,9 @@ static void root_device_unregister(struct device *dev) {
     if(fw_mode==FW_POST_RELEASE_CORRUPTED)disk_pages[0]^=1;
 }
 static int request_firmware_into_buf(const struct firmware **out,const char *name,struct device *dev,void *buf,size_t bytes) {
-    assert(out&&!strcmp(name,"xnulinux-smoke-ramdisk.bin")&&dev==&fw_dev&&dev->initialized&&buf==disk_pages&&bytes==sizeof(disk_pages));
+    assert(out&&(!strcmp(name,FKI_SMOKE_DISK_NAME)||!strcmp(name,FKI_SMOKE_EXEC_NAME))&&dev==&fw_dev&&dev->initialized&&buf==disk_pages&&bytes==sizeof(disk_pages));
     assert(disk_live&&!fw_live&&device_live&&disk_lookups==16&&!kernel_tables_registration.state.smoke_disk);fw_requests++;
+    fetched_exec=!strcmp(name,FKI_SMOKE_EXEC_NAME);assert(fetched_exec==(bool)input.smoke_exec_ramdisk);
     if(fw_mode==FW_MISSING)return -ENOENT;
     if(fw_mode==FW_NULL_HANDLE){*out=NULL;return 0;}
     if(fw_mode==FW_NO_OUTPUT)return 0;
@@ -149,11 +160,15 @@ static int request_firmware_into_buf(const struct firmware **out,const char *nam
     if(fw_mode==FW_LONG)fw.size++;
     if(fw_mode==FW_WRONG_BUFFER)fw.data=kc;
     if(fw_mode==FW_WRONG_PATTERN)disk_pages[sizeof(disk_pages)-1]^=1;
+    if(fw_mode==FW_WRONG_MEDIUM){fetched_exec=!fetched_exec;for(unsigned int i=0;i<sizeof(disk_pages);i++)disk_pages[i]=expected_disk(i);fetched_exec=!fetched_exec;}
+    if(fw_mode==FW_TAMPER_HEADER)disk_pages[0]^=1;
+    if(fw_mode==FW_TAMPER_CODE)disk_pages[4096]^=1;
+    if(fw_mode==FW_TAMPER_SIGNATURE)disk_pages[8192+20+112]^=1;
     *out=&fw;return 0;
 }
 static void release_firmware(const struct firmware *p) {assert(fw_live&&device_live&&p==&fw);fw_live=false;fw_releases++;}
 static void pr_info(const char *fmt,...) {
-    assert(!strcmp(fmt,"xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n"));info_logs++;
+    assert(!strcmp(fmt,fetched_exec?"xnu: synthetic read-only smoke executable registered (%u bytes, SHA256 verified)\n":"xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n"));info_logs++;
 }
 static void *fki_desc_private_page(void) { return desc_page; }
 static void fki_desc_private_reset(void) { capture_valid=false; resets++; }
@@ -204,7 +219,7 @@ static void reset(void) {
     alloc_fail=false; entropy_ready=true; entropy_seed=117; mapping_error=0;
     disk_alloc_fail=false;missing_disk_page=-1;fw_mode=FW_GOOD;
     device_error=0;device_registers=device_unregisters=0;
-    disk_allocs=disk_frees=fw_requests=fw_releases=disk_lookups=info_logs=0;
+    disk_allocs=disk_frees=fw_requests=fw_releases=disk_lookups=info_logs=sha_calls=0;fetched_exec=false;
     for(unsigned int i=0;i<sizeof(disk_phys)/sizeof(disk_phys[0]);i++)disk_phys[i].pa=0x30010000ULL+i*PAGE_SIZE;
     clock_value=(struct timespec64){1798131234,987654321};
     copies=frees=resets=wipes=traces=errors=entropy_calls=clock_calls=verifies=0;
@@ -260,7 +275,8 @@ static void disk_registration_fail(int error,unsigned int allocations,unsigned i
     assert(device_registers==requests+(device_error?1u:0u)&&device_unregisters==requests);
     assert(!memcmp(expected,kc,sizeof(kc)));
 }
-int main(void) {
+int main(int argc,char **argv) {
+    assert(argc==2);FILE *fp=fopen(argv[1],"rb");assert(fp&&fread(exact_exec,1,sizeof(exact_exec),fp)==sizeof(exact_exec)&&fgetc(fp)==EOF&&!fclose(fp));
     reset(); expect_reject(LINUX64_CALL_RANDOM,8,0); assert(!verifies && !copies);
     reset(); input.verify_rng=NULL; assert(xnu_hook_set_kernel_tables_verify(kernel_verify,&input)==-EINVAL && !copy_live && !copies && !wipes);
     reset(); input.rng_offset=PAGE_SIZE; assert(xnu_hook_set_kernel_tables_verify(kernel_verify,&input)==-EINVAL && !copies && !wipes);
@@ -353,7 +369,24 @@ int main(void) {
     assert(disk_allocs==1&&disk_frees==1&&fw_requests==1&&fw_releases==1);
     expect_reject(LINUX64_CALL_RAMDISK_SIZE,8,0);
     assert(xnu_hook_set_kernel_tables_verify(NULL,NULL)==0&&disk_frees==1&&wipes==1);
-    puts("PASS: actual FKI RNG/UTC/disk dispatch, private immutable ledger/backing, firmware failure rollback and quiescent full mailbox wipe");
+    // Distinct exact executable backing, genuine SHA256 via system crypto
+    // oracle in this userspace fixture. FKI production invokes Linux sha256.
+    reset();input.smoke_ramdisk=input.smoke_exec_ramdisk=1;disk_registration_fail(-EINVAL,0,0,0);assert(!sha_calls);
+    reset();input.smoke_exec_ramdisk=2;disk_registration_fail(-EINVAL,0,0,0);assert(!sha_calls);
+    reset();input.smoke_exec_ramdisk=1;disk_alloc_fail=true;disk_registration_fail(-ENOMEM,0,0,0);assert(!sha_calls);
+    reset();input.smoke_exec_ramdisk=1;missing_disk_page=15;disk_registration_fail(-EACCES,1,0,0);assert(!sha_calls);
+    reset();input.smoke_exec_ramdisk=1;fw_mode=FW_MISSING;disk_registration_fail(-ENOENT,1,1,0);assert(!sha_calls);
+    for(int m=FW_SHORT;m<=FW_WRONG_BUFFER;m++) {reset();input.smoke_exec_ramdisk=1;fw_mode=m;disk_registration_fail(-ENOEXEC,1,1,1);assert(!sha_calls);}
+    for(int m=FW_WRONG_MEDIUM;m<=FW_TAMPER_SIGNATURE;m++){reset();input.smoke_exec_ramdisk=1;fw_mode=m;disk_registration_fail(-ENOEXEC,1,1,1);assert(sha_calls==1);}
+    reset();input.smoke_exec_ramdisk=1;fw_mode=FW_POST_RELEASE_CORRUPTED;disk_registration_fail(-ENOEXEC,1,1,1);assert(sha_calls==2);
+    reset();input.smoke_ramdisk=1;fw_mode=FW_WRONG_MEDIUM;disk_registration_fail(-ENOEXEC,1,1,1);assert(!sha_calls);
+    reset();input.smoke_exec_ramdisk=1;register_valid();assert(sha_calls==2&&fetched_exec&&disk_live&&disk_lookups==16&&fw_requests==1&&fw_releases==1&&!memcmp(disk_pages,exact_exec,sizeof(disk_pages)));
+    assert(!kernel_tables_registration.state.ledger->smoke_ramdisk&&kernel_tables_registration.state.ledger->smoke_exec_ramdisk==1);
+    input.smoke_exec_ramdisk=0;input.smoke_ramdisk=1;descriptor_ready();disk_reply(LINUX64_CALL_RAMDISK_SIZE,8,0,true,0);
+    for(unsigned int off=0;off<FKI_SMOKE_EXEC_BYTES;off+=512)disk_reply(LINUX64_CALL_RAMDISK_RW,off,512,true,0);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,UINT64_MAX,512,true,-EINVAL);assert(sha_calls==2&&!memcmp(disk_pages,exact_exec,sizeof(disk_pages)));
+    unregister_valid();assert(disk_frees==1&&sha_calls==2&&fw_requests==1&&fw_releases==1);
+    puts("PASS: actual FKI RNG/UTC/disk dispatch, private immutable ledger/sector and original executable backing, SHA256 gate and firmware rollback, quiescent full mailbox wipe");
     return 0;
 }
 '''
@@ -362,5 +395,7 @@ with tempfile.TemporaryDirectory(prefix="xnu-reply-dispatch-") as temp:
     cfile = Path(temp) / "test.c"
     binary = Path(temp) / "test"
     cfile.write_text(source)
-    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=undefined", "-I", str(root / "fki-ko"), str(cfile), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    original=Path(temp)/"original-macho.bin"
+    original.write_bytes(runpy.run_path(str(root/"tests/make-smoke-exec.py"))["generate"]())
+    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=undefined", "-I", str(root / "fki-ko"), str(cfile), "-o", str(binary),"-lcrypto"], check=True)
+    subprocess.run([str(binary),str(original)], check=True)

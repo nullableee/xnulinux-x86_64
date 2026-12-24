@@ -59,6 +59,8 @@ static u64_t xnu_upcall_va;
 unsigned long xnu_host_cr3_x86;
 static u64_t a_vstart = VLOW + 32;
 static volatile int xnu_run_active;
+static int smoke_exec_ramdisk, exec_fixture;
+static unsigned publish_calls;
 
 static _Alignas(4096) unsigned char boot_stack[16*1024];
 static _Alignas(4096) unsigned char kc_storage[KC_SIZE];
@@ -78,7 +80,7 @@ static int restore_rc;
 
 enum stage { NONE, STACK, THREAD, HOST_MAP, INITIAL_PT, BIND,
     XSAVE_GEOMETRY, BAD_XSAVE_GEOMETRY, XSAVE_FIRST, XSAVE_INIT, BAD_XSAVE_MASK,
-    XSAVE_SECOND, SETUP, DESCRIPTORS, APIC, GLOBALS, SNAPSHOT };
+    XSAVE_SECOND, SETUP, DESCRIPTORS, APIC, GLOBALS, SNAPSHOT, EXEC_DT };
 static enum stage failed;
 static int hits;
 
@@ -251,6 +253,11 @@ static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *d
     snapshot_live = 1;
     return 0;
 }
+static int publish_verified_smoke_exec(void) {
+    assert(smoke_exec_ramdisk && snapshot_live && binding_live && !xnu_run_active && !world_calls);
+    ++publish_calls;
+    return fault(EXEC_DT) ? -EINVAL : 0;
+}
 int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
     const struct xnu_kernel_tables_snapshot *ledger) {
     assert(!fn && !ledger && snapshot_live && !xnu_run_active && binding_live);
@@ -263,6 +270,7 @@ long xnu_world_call_x86(struct xnu_world_x86 *w, unsigned long fn, unsigned long
     assert(pt_live && binding_live && snapshot_live && stack_live);
     assert(xsave_live[0] && xsave_live[1] && xnu_run_active && w->xnu_state.xcr0 == 7);
     assert(host_map_store.count == 3 && ba_storage.host_map.count == 3);
+    assert(publish_calls == (unsigned)smoke_exec_ramdisk);
     ++world_calls;
     return simulated_r;
 }
@@ -280,6 +288,8 @@ static void test(enum stage stage, long result, int restore, int expected, int e
     pt_frees = affinity_restores = snapshot_unregisters = setup_calls = 0;
     cpu_get = cpu_put = logs_enter = xstate_sizes = xstate_inits = 0;
     failed = stage;
+    smoke_exec_ramdisk = exec_fixture || stage == EXEC_DT;
+    publish_calls = 0;
     hits = 0;
     simulated_r = result;
     restore_rc = restore;
@@ -301,7 +311,8 @@ static void test(enum stage stage, long result, int restore, int expected, int e
     }
     check_empty();
     assert(hits == (stage != NONE) && world_calls == (unsigned)entered);
-    assert(snapshot_unregisters == world_calls && logs_enter == world_calls);
+    assert(snapshot_unregisters == world_calls + (stage == EXEC_DT) && logs_enter == world_calls);
+    assert(publish_calls == (unsigned)(smoke_exec_ramdisk && (entered || stage == EXEC_DT)));
     assert(xsave_frees == xsave_allocs && cpu_get == cpu_put);
     assert(stack_frees == (stage != STACK));
     assert(thread_joins == (stage != STACK && stage != THREAD));
@@ -335,6 +346,10 @@ int main(void) {
     test(APIC, 0, 0, -EINVAL, 0);
     test(GLOBALS, 0, 0, -EIO, 0);
     test(SNAPSHOT, 0, 0, -EBUSY, 0);
+    exec_fixture = 1;
+    test(NONE, 0, 0, 0, 1); test(NONE, 1, 0, -ECANCELED, 1);
+    test(SNAPSHOT, 0, 0, -EBUSY, 0); test(EXEC_DT, 0, 0, -EINVAL, 0);
+    exec_fixture = 0;
     xsave_geometry = 4096; test(NONE, 0, 0, 0, 1);
     xsave_geometry = 64*1024; test(NONE, 0, 0, 0, 1);
     puts("PASS: actual world return errno, dynamic XSAVE+clean guest image, normal/abort cleanup and affinity restore precedence");

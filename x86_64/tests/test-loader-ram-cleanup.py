@@ -58,6 +58,7 @@ prologue = r'''
 static char *image = "mock.kernel", *boot_line = "-v", *cmdline_copy;
 static int ram_mb = 128, nr_cpus = 1, allow_unhosted, kprintf_probe;
 static int conservative_boot = 1;
+static int smoke_ramdisk, smoke_exec_ramdisk;
 static struct xnu_image_x86 img;
 static struct fki_region ram_owner, efi_region;
 static struct xnu_ram_layout ram_layout;
@@ -339,8 +340,14 @@ int main(void) {
         check_empty();
     }
     ram_mb = 128;
+    smoke_ramdisk = smoke_exec_ramdisk = 1;
+    assert(xnu_x86_init() == -EINVAL && !allocs);
+    check_empty();
+    smoke_ramdisk = smoke_exec_ramdisk = 0;
     for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
     test_stage(SUCCESS);
+    smoke_ramdisk = 1; test_stage(SUCCESS); smoke_ramdisk = 0;
+    smoke_exec_ramdisk = 1; test_stage(SUCCESS); smoke_exec_ramdisk = 0;
     puts("PASS: actual loader init tears down original arena and all views/callbacks on staged faults and success");
     return 0;
 }

@@ -18,6 +18,16 @@ static inline unsigned char fki_smoke_disk_byte(unsigned int offset)
 	return (unsigned char)((offset * 37u + (offset >> 9) * 11u + 0x5au) & 0xffu);
 }
 
+/* Only one immutable generated medium may be registered at a time.
+ * Separate flags keep the sector-pattern fixture and executable fixture
+ * from being mistaken for each other. */
+static inline int
+fki_disk_policy_valid(const struct xnu_kernel_tables_snapshot *l)
+{
+	return l && l->smoke_ramdisk <= 1 && l->smoke_exec_ramdisk <= 1 &&
+	    !(l->smoke_ramdisk && l->smoke_exec_ramdisk);
+}
+
 static inline int fki_smoke_disk_pattern(const unsigned char *disk,
     unsigned long bytes)
 {
@@ -62,7 +72,8 @@ fki_disk_bounce(const struct xnu_kernel_tables_snapshot *l,
 	uint64_t payload, status = 0;
 	int err;
 
-	if (!l || !capture || l->smoke_ramdisk != (unsigned int)!!disk ||
+	if (!fki_disk_policy_valid(l) || !capture ||
+	    (l->smoke_ramdisk + l->smoke_exec_ramdisk) != (unsigned int)!!disk ||
 	    (stage != XNU_DESC_STAGE_READY &&
 	    (stage != XNU_DESC_STAGE_BOOT || !l->desc.smoke_root ||
 	    l->desc.smoke_root >= l->desc.image_size ||

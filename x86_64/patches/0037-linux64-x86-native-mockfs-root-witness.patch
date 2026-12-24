@@ -1,0 +1,85 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -447,6 +447,71 @@
+ 	}
+ }
+ 
++#if DEVELOPMENT && defined(__x86_64__)
++/* Read-only debugger observations of native mount completion. These are
++ * not consulted by any boot path and do not stand in for VFS state. */
++volatile uint32_t linux64_smoke_mockfs_verified = 0;
++volatile uint64_t linux64_smoke_mockfs_rootvnode = 0;
++volatile uint64_t linux64_smoke_mockfs_mount = 0;
++volatile uint64_t linux64_smoke_mockfs_devvp = 0;
++volatile uint32_t linux64_smoke_mockfs_mount_flags = 0;
++volatile uint32_t linux64_smoke_mockfs_fs_type = 0;
++volatile uint32_t linux64_smoke_mockfs_vnode_type = 0;
++volatile uint32_t linux64_smoke_mockfs_rootdev = 0;
++
++extern boolean_t mdev_smoke_exec_device(dev_t dev, uint64_t size);
++
++static void
++linux64_smoke_mockfs_record(void)
++{
++	mount_t mp;
++	vnode_t vp;
++
++	linux64_smoke_mockfs_verified = 0;
++	linux64_smoke_mockfs_rootvnode = 0;
++	linux64_smoke_mockfs_mount = 0;
++	linux64_smoke_mockfs_devvp = 0;
++	linux64_smoke_mockfs_mount_flags = 0;
++	linux64_smoke_mockfs_fs_type = 0;
++	linux64_smoke_mockfs_vnode_type = 0;
++	linux64_smoke_mockfs_rootdev = 0;
++
++	if (!linux64_hook ||
++	    !PE_parse_boot_argn("linux64-smoke-exec", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0)) {
++		return;
++	}
++
++	mp = mountlist.tqh_first;
++	vp = rootvnode;
++	if (mp == NULL || vp == NULLVP || vp->v_mount != mp ||
++	    !vnode_isdir(vp) || !vnode_isvroot(vp) || vnode_fsnode(vp) == NULL ||
++	    kernproc == NULL || kernproc->p_fd.fd_cdir != vp ||
++	    mp->mnt_data == NULL || mp->mnt_vtable == NULL ||
++	    (mp->mnt_flag & (MNT_RDONLY | MNT_ROOTFS)) != (MNT_RDONLY | MNT_ROOTFS) ||
++	    strncmp(mp->mnt_vfsstat.f_fstypename, "mockfs", sizeof("mockfs")) != 0 ||
++	    strncmp(mp->mnt_vtable->vfc_name, "mockfs", sizeof("mockfs")) != 0 ||
++	    mp->mnt_vtable->vfc_typenum != 0x6d6f636b ||
++	    rootvp == NULLVP || rootvp != mp->mnt_devvp ||
++	    !vnode_isblk(rootvp) || rootvp->v_specinfo == NULL ||
++	    vnode_specrdev(rootvp) != rootdev ||
++	    strncmp(rootdevice, "md0", sizeof("md0")) != 0 ||
++	    !mdev_smoke_exec_device(rootdev, 65536)) {
++		return;
++	}
++
++	/* Only publish after the real VFS_ROOT, set_rootvnode, and all checks. */
++	linux64_smoke_mockfs_rootvnode = (uintptr_t)vp;
++	linux64_smoke_mockfs_mount = (uintptr_t)mp;
++	linux64_smoke_mockfs_devvp = (uintptr_t)rootvp;
++	linux64_smoke_mockfs_mount_flags = mp->mnt_flag;
++	linux64_smoke_mockfs_fs_type = (uint32_t)mp->mnt_vtable->vfc_typenum;
++	linux64_smoke_mockfs_vnode_type = (uint32_t)vnode_vtype(vp);
++	linux64_smoke_mockfs_rootdev = (uint32_t)rootdev;
++	linux64_smoke_mockfs_verified = 1;
++}
++#endif /* DEVELOPMENT && __x86_64__ */
++
+ #define RAMDEV "md0"
+ 
+ bool
+@@ -930,6 +995,9 @@
+ 	set_rootvnode(init_rootvnode);
+ 	lck_rw_unlock_exclusive(&rootvnode_rw_lock);
+ 	init_rootvnode = NULLVP;  /* use rootvnode after this point */
++#if DEVELOPMENT && defined(__x86_64__)
++	linux64_smoke_mockfs_record();
++#endif
+ 
+ 
+ 	if (!bsd_rooted_ramdisk()) {

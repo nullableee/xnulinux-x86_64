@@ -28,6 +28,7 @@ prologue = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "boot_args_x86_64.h"
 
 typedef uint64_t u64_t;
 typedef uint32_t u32_t;
@@ -41,7 +42,15 @@ typedef uint32_t __le32;
 
 static unsigned int tsc_khz;
 static union { uint64_t align; unsigned char bytes[4096]; } storage;
-static struct { struct { void *va; size_t size; } dt; } mem;
+static struct x86_boot_args boot_args;
+static struct { struct { void *va; size_t size; uint64_t pa; } dt, ba; } mem;
+static void *memchr_inv(const void *p, int c, size_t len)
+{
+    const unsigned char *b = p;
+    for (size_t i = 0; i < len; ++i)
+        if (b[i] != (unsigned char)c) return (void *)(b+i);
+    return NULL;
+}
 
 static void get_random_bytes(unsigned char *dst, size_t size)
 {
@@ -52,7 +61,7 @@ static void get_random_bytes(unsigned char *dst, size_t size)
 driver = r'''
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     tsc_khz = (unsigned int)strtoul(argv[1], NULL, 10);
     memset(storage.bytes, 0xab, sizeof(storage.bytes));
     mem.dt.va = storage.bytes;
@@ -63,9 +72,49 @@ int main(int argc, char **argv)
             assert(storage.bytes[i] == 0xab);
         return -rc;
     }
-    for (size_t i = LINUX64_DT_SIZE; i < sizeof(storage.bytes); ++i)
+    size_t size = LINUX64_DT_SIZE;
+    if (argc == 3) {
+        unsigned char before[sizeof(storage.bytes)];
+        struct x86_boot_args before_ba;
+        memset(&boot_args, 0, sizeof(boot_args));
+        mem.dt.pa = 0x12345000;
+        mem.ba.va = &boot_args;
+        mem.ba.size = sizeof(boot_args);
+        boot_args.device_tree_p = mem.dt.pa;
+        boot_args.device_tree_length = LINUX64_DT_SIZE;
+        memset(storage.bytes + LINUX64_DT_SIZE, 0, 40);
+        int mode = atoi(argv[2]);
+        switch (mode) {
+        case 0: break;
+        case 1: boot_args.device_tree_p++; break;
+        case 2: boot_args.device_tree_length++; break;
+        case 3: ((struct linux64_dt_root *)storage.bytes)->efi.platform.n_properties++; break;
+        case 4: ((struct linux64_dt_root *)storage.bytes)->efi.platform.n_children++; break;
+        case 5: mem.dt.size = LINUX64_DT_SIZE+39; break;
+        case 6: mem.ba.size--; break;
+        case 7: storage.bytes[LINUX64_DT_SIZE+39] = 9; break;
+        default: assert(0);
+        }
+        memcpy(before, storage.bytes, sizeof(before));
+        before_ba = boot_args;
+        if (mode) {
+            assert(publish_verified_smoke_exec() == -EINVAL);
+            assert(!memcmp(before, storage.bytes, sizeof(before)));
+            assert(!memcmp(&before_ba, &boot_args, sizeof(before_ba)));
+            return 0;
+        }
+        assert(publish_verified_smoke_exec() == 0);
+        size = boot_args.device_tree_length;
+        assert(size == LINUX64_DT_SIZE+40);
+        memcpy(before, storage.bytes, sizeof(before));
+        before_ba = boot_args;
+        assert(publish_verified_smoke_exec() == -EINVAL); /* no second property */
+        assert(!memcmp(before, storage.bytes, sizeof(before)));
+        assert(!memcmp(&before_ba, &boot_args, sizeof(before_ba)));
+    }
+    for (size_t i = size; i < sizeof(storage.bytes); ++i)
         assert(storage.bytes[i] == 0xab);
-    assert(fwrite(mem.dt.va, 1, LINUX64_DT_SIZE, stdout) == LINUX64_DT_SIZE);
+    assert(fwrite(mem.dt.va, 1, size, stdout) == size);
     return 0;
 }
 '''
@@ -101,7 +150,8 @@ with tempfile.TemporaryDirectory(prefix="xnu-hosted-dt-") as tmp:
     exe = Path(tmp) / "probe"
     c.write_text(prologue + builder + driver)
     subprocess.run([os.environ.get("HOST_CC", "cc"), "-std=c11",
-                    "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)], check=True)
+                    "-Wall", "-Wextra", "-Werror", "-I", str(loader.parent.parent / "include"),
+                    str(c), "-o", str(exe)], check=True)
     for khz in (1000, 3187868, 100000000):
         blob = subprocess.check_output([str(exe), str(khz)])
         tree, end = walk(blob)
@@ -112,6 +162,14 @@ with tempfile.TemporaryDirectory(prefix="xnu-hosted-dt-") as tmp:
         assert set(props) == {"name", "Linux64TSCFrequency", "Linux64CPUCount"}
         assert props["Linux64TSCFrequency"] == struct.pack("<Q", khz * 1000)
         assert props["Linux64CPUCount"] == struct.pack("<I", 1)
+    blob = subprocess.check_output([str(exe), "3187868", "0"])
+    tree, end = walk(blob)
+    assert end == len(blob) == 432
+    props = tree["/root/efi/platform"]
+    assert set(props) == {"name", "Linux64TSCFrequency", "Linux64CPUCount", "Linux64SmokeExecRamdisk"}
+    assert props["Linux64SmokeExecRamdisk"] == struct.pack("<I", 1)
+    for failure in range(1, 8):
+        assert not subprocess.check_output([str(exe), "3187868", str(failure)])
     for khz in (0, 999, 100000001, 4294967295):
         result = subprocess.run([str(exe), str(khz)], capture_output=True)
         assert result.returncode == errno.EINVAL and not result.stdout

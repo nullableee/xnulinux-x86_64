@@ -1,0 +1,154 @@
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -884,6 +884,22 @@
+ 	return mdevadd_internal(devid, base, size, phys, FALSE);
+ }
+ 
++#if DEVELOPMENT && defined(__x86_64__)
++/* Only the actual initialized, immutable host md0 is eligible for the
++ * isolated native MOCKFS executable fixture. No synthetic memory range. */
++boolean_t mdev_smoke_exec_device(dev_t dev, uint64_t size);
++boolean_t
++mdev_smoke_exec_device(dev_t dev, uint64_t size)
++{
++	return linux64_hook && dev != (dev_t)-1 && minor(dev) == 0 &&
++	       mdev[0].mdFlags == (mdHost | mdRO | mdInited) &&
++	       mdev[0].mdBDev == dev && mdev[0].mdBase == 0 &&
++	       mdev[0].mdSize != 0 && ((uint64_t)mdev[0].mdSize << 12) == size &&
++	       mdev[0].mdSecsize == DEV_BSIZE &&
++	       mdev[0].mdbdevb != NULL && mdev[0].mdcdevb != NULL;
++}
++#endif
++
+ #if DEVELOPMENT
+ /* Debugger-only witness for the opt-in fixture, not a boot decision.
+  * The console may not drain before an external stop at vfs_mountroot. */
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -38,8 +38,104 @@
+ #include <sys/malloc.h>
+ #include <sys/mount_internal.h>
+ #include <sys/vnode_internal.h>
++#if defined(__x86_64__)
++#include <linux64/linux64.h>
++#if DEVELOPMENT
++#include <kern/startup.h>
++#include <mach-o/loader.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/buf.h>
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/ucred.h>
++#endif
++#endif
+ 
+ static LCK_GRP_DECLARE(mockfs_mtx_grp, "mockfs-mutex");
++
++#if DEVELOPMENT && defined(__x86_64__)
++/* Set only by native startup, before PE_init_iokit can consume/free the DT.
++ * The loader publishes this flag only after checking and registering an
++ * immutable, exact original smoke executable. A boot argument alone is
++ * never authority to mount a device as MOCKFS. */
++static SECURITY_READ_ONLY_LATE(uint32_t) linux64_mockfs_smoke_enabled = 0;
++
++__startup_func
++static void
++linux64_mockfs_smoke_init(void)
++{
++	DTEntry entry;
++	const void *value;
++	unsigned int size;
++	uint32_t flag;
++
++	if (!linux64_hook ||
++	    !PE_parse_boot_argn("linux64-smoke-exec", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0)) {
++		return;
++	}
++	if (SecureDTLookupEntry(0, "/efi/platform", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "Linux64SmokeExecRamdisk", &value, &size) != kSuccess ||
++	    value == NULL || size != sizeof(flag)) {
++		return;
++	}
++	memcpy(&flag, value, sizeof(flag));
++	if (flag == 1) {
++		linux64_mockfs_smoke_enabled = 1;
++	}
++}
++STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, linux64_mockfs_smoke_init);
++
++extern boolean_t mdev_smoke_exec_device(dev_t dev, uint64_t size);
++
++static int
++linux64_mockfs_smoke_validate(mount_t mp, vnode_t rvp)
++{
++	const uint64_t fixture_size = 65536;
++	struct mach_header_64 header;
++	buf_t bp = NULL;
++	int error;
++
++	if (!linux64_mockfs_smoke_enabled || !linux64_hook ||
++	    !PE_parse_boot_argn("linux64-smoke-exec", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0) ||
++	    mp == NULL || rvp == NULLVP || mp->mnt_devvp != rvp ||
++	    (mp->mnt_flag & (MNT_RDONLY | MNT_ROOTFS)) != (MNT_RDONLY | MNT_ROOTFS) ||
++	    !vnode_isblk(rvp) || rvp->v_specinfo == NULL ||
++	    rvp->v_specinfo->si_devsize != fixture_size ||
++	    vnode_specrdev(rvp) != rootdev ||
++	    !mdev_smoke_exec_device(rootdev, fixture_size)) {
++		return ENODEV;
++	}
++
++	/* Native block read through the real md strategy; this verifies basic
++	 * format only. Native exec/load_machfile and code-signing checks are
++	 * still required before any user instruction can execute. */
++	error = buf_meta_bread(rvp, 0, DEV_BSIZE, NOCRED, &bp);
++	if (!error && (bp == NULL || buf_count(bp) != DEV_BSIZE ||
++	    buf_resid(bp) != 0 || buf_error(bp) != 0 || buf_dataptr(bp) == 0)) {
++		error = EIO;
++	}
++	if (!error) {
++		memcpy(&header, (const void *)buf_dataptr(bp), sizeof(header));
++		if (header.magic != MH_MAGIC_64 || header.cputype != CPU_TYPE_X86_64 ||
++		    header.cpusubtype != CPU_SUBTYPE_X86_64_ALL ||
++		    header.filetype != MH_EXECUTE || header.reserved != 0 ||
++		    header.flags != MH_NOUNDEFS || header.ncmds != 6 ||
++		    header.sizeofcmds != 520 ||
++		    header.ncmds > header.sizeofcmds / sizeof(struct load_command) ||
++		    header.sizeofcmds > fixture_size - sizeof(header)) {
++			error = ENOEXEC;
++		}
++	}
++	if (bp != NULL) {
++		buf_markinvalid(bp);
++		buf_brelse(bp);
++	}
++	return error;
++}
++#endif /* DEVELOPMENT && __x86_64__ */
+ 
+ int mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx);
+ 
+@@ -70,6 +166,19 @@
+ 	mockfs_fsnode_t file_fsnode = NULL;
+ 	mockfs_mount_t mockfs_mount_data = NULL;
+ 	dk_memdev_info_t memdev_info;
++
++#if defined(__x86_64__)
++	if (linux64_hook) {
++#if DEVELOPMENT
++		rvalue = linux64_mockfs_smoke_validate(mp, rvp);
++		if (rvalue) {
++			return rvalue;
++		}
++#else
++		return ENOTSUP;
++#endif
++	}
++#endif
+ 
+ 	/*
+ 	 * TODO: Validate that the device at least LOOKS like a mach-o (has a sane header); this would prevent us

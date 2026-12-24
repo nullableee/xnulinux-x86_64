@@ -1,0 +1,116 @@
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode.c
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.c
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <kern/kalloc.h>
+ #include <miscfs/mockfs/mockfs.h>
+ #include <miscfs/mockfs/mockfs_fsnode.h>
+ #include <miscfs/mockfs/mockfs_vnops.h>
+@@ -85,7 +86,7 @@
+ 		goto done;
+ 	}
+ 
+-	*fsnpp = kalloc_type(mockfs_fsnode_t, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	*fsnpp = kalloc_type(struct mockfs_fsnode, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 	(*fsnpp)->size = new_size;
+ 	(*fsnpp)->type = type;
+ 	(*fsnpp)->mnt = mp;
+@@ -112,7 +113,9 @@
+ 	 * We will not destroy a root node that is actively pointed to by the mount structure; the
+ 	 *   mount must drop the reference to the mockfs tree before we can deallocate it.
+ 	 */
+-	if (!fsnp || (((mockfs_mount_t)fsnp->mnt->mnt_data)->mockfs_root == fsnp)) {
++	if (!fsnp || !fsnp->mnt ||
++	    (fsnp->mnt->mnt_data != NULL &&
++	    ((mockfs_mount_t)fsnp->mnt->mnt_data)->mockfs_root == fsnp)) {
+ 		rvalue = EINVAL;
+ 		goto done;
+ 	}
+@@ -154,7 +157,7 @@
+ 		}
+ 	}
+ 
+-	kfree_type(mockfs_fsnode_t, fsnp);
++	kfree_type(struct mockfs_fsnode, fsnp);
+ done:
+ 	return rvalue;
+ }
+@@ -175,7 +178,7 @@
+ 	/*
+ 	 * The child must be an orphan, and the parent cannot be the child.
+ 	 */
+-	if ((!parent || !child || child->parent) && (parent != child)) {
++	if (!parent || !child || child->parent || parent == child) {
+ 		rvalue = EINVAL;
+ 		goto done;
+ 	}
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -190,10 +190,17 @@
+ 	 */
+ 
+ 	mockfs_mount_data = kalloc_type(struct mockfs_mount, Z_WAITOK | Z_ZERO);
+-	mockfs_fsnode_create(mp, MOCKFS_ROOT, &root_fsnode);
+-	mockfs_fsnode_create(mp, MOCKFS_DEV, &dev_fsnode);
+-	mockfs_fsnode_create(mp, MOCKFS_FILE, &file_fsnode);
+-
++	if (mockfs_mount_data == NULL) {
++		return ENOMEM;
++	}
++	/* All subsequent failure paths own an initialized mutex and mount
++	 * data, but do not publish the data to VFS until the tree is ready. */
++	lck_mtx_init(&mockfs_mount_data->mockfs_mnt_mtx, &mockfs_mtx_grp, LCK_ATTR_NULL);
++	if ((rvalue = mockfs_fsnode_create(mp, MOCKFS_ROOT, &root_fsnode)) ||
++	    (rvalue = mockfs_fsnode_create(mp, MOCKFS_DEV, &dev_fsnode)) ||
++	    (rvalue = mockfs_fsnode_create(mp, MOCKFS_FILE, &file_fsnode))) {
++		goto done;
++	}
+ 	if (!root_fsnode || !dev_fsnode || !file_fsnode) {
+ 		rvalue = ENOMEM;
+ 		goto done;
+@@ -218,8 +225,6 @@
+ 		}
+ 	}
+ 
+-	lck_mtx_init(&mockfs_mount_data->mockfs_mnt_mtx, &mockfs_mtx_grp, LCK_ATTR_NULL);
+-
+ 	/*
+ 	 * All of the needed nodes/structures have been set up; now we just need to establish the relationships
+ 	 *   between the various mockfs nodes.
+@@ -237,19 +242,19 @@
+ 
+ done:
+ 	if (rvalue) {
+-		if (file_fsnode) {
+-			mockfs_fsnode_destroy(file_fsnode);
+-		}
+-		if (dev_fsnode) {
+-			mockfs_fsnode_destroy(dev_fsnode);
+-		}
+-		if (root_fsnode) {
+-			mockfs_fsnode_destroy(root_fsnode);
+-		}
+-		if (mockfs_mount_data) {
+-			lck_mtx_destroy(&mockfs_mount_data->mockfs_mnt_mtx, &mockfs_mtx_grp);
+-			kfree_type(struct mockfs_mount, mockfs_mount_data);
+-		}
++		/* Unpublished nodes have no live vnode references. Destroy children
++		 * first, which also orphans any successfully adopted child. */
++		if (file_fsnode && mockfs_fsnode_destroy(file_fsnode)) {
++			panic("mockfs_mountroot: rollback of file node failed");
++		}
++		if (dev_fsnode && mockfs_fsnode_destroy(dev_fsnode)) {
++			panic("mockfs_mountroot: rollback of dev node failed");
++		}
++		if (root_fsnode && mockfs_fsnode_destroy(root_fsnode)) {
++			panic("mockfs_mountroot: rollback of root node failed");
++		}
++		lck_mtx_destroy(&mockfs_mount_data->mockfs_mnt_mtx, &mockfs_mtx_grp);
++		kfree_type(struct mockfs_mount, mockfs_mount_data);
+ 	}
+ 
+ 	return rvalue;

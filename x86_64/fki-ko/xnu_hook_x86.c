@@ -14,7 +14,9 @@
 #include "fki_rng_bounce.h"
 #include "fki_aes_bounce.h"
 #include "fki_disk_bounce.h"
+#include "fki_smoke_exec.h"
 #include <crypto/aes.h>
+#include <crypto/sha2.h>
 
 #include <linux/kernel.h>
 #include <linux/minmax.h>
@@ -145,6 +147,25 @@ static bool kernel_tables_page_private(
 	    page_to_phys(page));
 }
 
+/* The whole original fixture hash is fixed at source build time. Do not
+ * accept a guest-supplied digest, arbitrary image, or mere Mach-O magic. */
+static bool fki_smoke_backing_matches(const struct xnu_kernel_tables_snapshot *ledger,
+    const unsigned char *disk, unsigned long bytes)
+{
+	unsigned char digest[SHA256_DIGEST_SIZE];
+	_Static_assert(FKI_SMOKE_EXEC_BYTES == FKI_SMOKE_DISK_BYTES, "disk fixture allocation");
+	_Static_assert(sizeof(fki_smoke_exec_sha256) == SHA256_DIGEST_SIZE,
+	    "executable fixture digest size");
+
+	if (!fki_disk_policy_valid(ledger) || !disk || bytes != FKI_SMOKE_DISK_BYTES)
+		return false;
+	if (ledger->smoke_exec_ramdisk) {
+		sha256(disk, bytes, digest);
+		return !memcmp(digest, fki_smoke_exec_sha256, sizeof(digest));
+	}
+	return ledger->smoke_ramdisk && fki_smoke_disk_pattern(disk, bytes);
+}
+
 /* Allocate the backing in FKI, not in the mapped loader globals. This runs
  * only before entry. The one fixed-size firmware request cannot be influenced
  * by the guest and is bounded even when the file is malformed. The firmware
@@ -159,9 +180,9 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 	unsigned int i;
 	int err;
 
-	if (!ledger || !out || ledger->smoke_ramdisk > 1)
+	if (!fki_disk_policy_valid(ledger) || !out)
 		return -EINVAL;
-	if (!ledger->smoke_ramdisk) {
+	if (!ledger->smoke_ramdisk && !ledger->smoke_exec_ramdisk) {
 		*out = NULL;
 		return 0;
 	}
@@ -187,13 +208,14 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 		err = -ENODEV;
 		goto fail;
 	}
-	err = request_firmware_into_buf(&fw, FKI_SMOKE_DISK_NAME, dev,
-	    disk, FKI_SMOKE_DISK_BYTES);
+	err = request_firmware_into_buf(&fw,
+	    ledger->smoke_exec_ramdisk ? FKI_SMOKE_EXEC_NAME : FKI_SMOKE_DISK_NAME,
+	    dev, disk, FKI_SMOKE_DISK_BYTES);
 	if (!err) {
 		if (!fw) {
 			err = -ENOEXEC;
 		} else {
-			if (fw->data != disk || !fki_smoke_disk_pattern(disk, fw->size))
+			if (fw->data != disk || !fki_smoke_backing_matches(ledger, disk, fw->size))
 				err = -ENOEXEC;
 			release_firmware(fw);
 		}
@@ -203,7 +225,7 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 	root_device_unregister(dev);
 	if (err)
 		goto fail;
-	if (!fki_smoke_disk_pattern(disk, FKI_SMOKE_DISK_BYTES)) {
+	if (!fki_smoke_backing_matches(ledger, disk, FKI_SMOKE_DISK_BYTES)) {
 		err = -ENOEXEC;
 		goto fail;
 	}
@@ -253,7 +275,7 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		return 0;
 	}
 	if (!xnu_kernel_tables_layout_valid(ledger) || !ledger->verify_desc ||
-	    !fki_rng_bounce_layout_valid(ledger) || ledger->smoke_ramdisk > 1)
+	    !fki_rng_bounce_layout_valid(ledger) || !fki_disk_policy_valid(ledger))
 		return -EINVAL;
 	if (READ_ONCE(kernel_tables_registration.state.verify) ||
 	    READ_ONCE(kernel_tables_registration.state.ledger) ||
@@ -276,7 +298,10 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		vfree(copy);
 		return err;
 	}
-	if (disk)
+	if (disk && copy->smoke_exec_ramdisk)
+		pr_info("xnu: synthetic read-only smoke executable registered (%u bytes, SHA256 verified)\n",
+		    FKI_SMOKE_EXEC_BYTES);
+	else if (disk)
 		pr_info("xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n",
 		    FKI_SMOKE_DISK_BYTES);
 	WRITE_ONCE(kernel_tables_registration.state.smoke_disk, disk);

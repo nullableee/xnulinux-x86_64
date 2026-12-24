@@ -47,6 +47,9 @@ module_param(ram_mb, int, 0444);
 static bool smoke_ramdisk;
 module_param(smoke_ramdisk, bool, 0444);
 MODULE_PARM_DESC(smoke_ramdisk, "Opt in to the fixed generated read-only smoke ramdisk fixture");
+static bool smoke_exec_ramdisk;
+module_param(smoke_exec_ramdisk, bool, 0444);
+MODULE_PARM_DESC(smoke_exec_ramdisk, "Opt in to the fixed generated read-only MOCKFS executable fixture");
 static int nr_cpus = 1;
 module_param(nr_cpus, int, 0444);
 static int allow_unhosted;
@@ -187,6 +190,7 @@ static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *d
 	snapshot->rng_offset = rng_va - img.vmlow;
 	snapshot->verify_rng = xnu_rng_verify_guest;
 	snapshot->smoke_ramdisk = smoke_ramdisk;
+	snapshot->smoke_exec_ramdisk = smoke_exec_ramdisk;
 	if (!xnu_desc_layout_valid(snapshot) || !fki_rng_bounce_layout_valid(snapshot) ||
 	    memchr_inv((const char *)mem.kc.va + snapshot->rng_offset, 0,
 	    LINUX64_REPLY_PAGE_SIZE)) {
@@ -866,6 +870,40 @@ static int build_device_tree(void)
 	return 0;
 }
 
+/* Only called after FKI successfully verifies and holds the immutable
+ * exact executable fixture, before any foreign instruction. The platform
+ * node is the last subtree, so append one complete 4-byte value property
+ * to its end without changing native/default/patterned DT bytes. */
+static int publish_verified_smoke_exec(void)
+{
+	struct linux64_dt_root *dt;
+	struct linux64_dt_cpu_count_prop *prop;
+	struct x86_boot_args *ba;
+	__le32 one = cpu_to_le32(1U);
+	const size_t extended_size = LINUX64_DT_SIZE + sizeof(*prop);
+	_Static_assert(LINUX64_DT_SIZE + sizeof(*prop) == 432,
+	    "verified executable device tree size");
+
+	if (!mem.dt.va || mem.dt.size < extended_size ||
+	    !mem.ba.va || mem.ba.size < sizeof(*ba))
+		return -EINVAL;
+	dt = mem.dt.va;
+	ba = mem.ba.va;
+	if (ba->device_tree_p != mem.dt.pa ||
+	    ba->device_tree_length != LINUX64_DT_SIZE ||
+	    dt->efi.platform.n_properties != 3 || dt->efi.platform.n_children != 0)
+		return -EINVAL;
+	prop = (void *)((char *)dt + LINUX64_DT_SIZE);
+	if (memchr_inv(prop, 0, sizeof(*prop)))
+		return -EINVAL;
+	memcpy(prop->name, "Linux64SmokeExecRamdisk", sizeof("Linux64SmokeExecRamdisk"));
+	prop->length = sizeof(one);
+	memcpy(prop->value, &one, sizeof(one));
+	dt->efi.platform.n_properties = 4;
+	ba->device_tree_length = extended_size;
+	return 0;
+}
+
 /* ---- XNU globals ---------------------------------------------------------- */
 
 static void *xnu_va_to_host(u64_t va)
@@ -1160,6 +1198,13 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 		pr_err("xnu86: cannot register KERNEL_TABLES snapshot (%d)\n", err);
 		goto out_xsave;
 	}
+	if (smoke_exec_ramdisk) {
+		err = publish_verified_smoke_exec();
+		if (err) {
+			xnu_hook_set_kernel_tables_verify(NULL, NULL);
+			goto out_xsave;
+		}
+	}
 	debugf("run: globals ok hook=0x%llx xsave=0x%llx/0x%llx\n",
 	    (unsigned long long)xnu_upcall_va,
 	    (unsigned long long)xsave_va, (unsigned long long)linux_xsave_va);
@@ -1223,6 +1268,10 @@ static int __init xnu_x86_init(void)
 	struct x86_boot_args *ba;
 	int err;
 
+	if (smoke_ramdisk && smoke_exec_ramdisk) {
+		pr_err("xnu86: select only one synthetic read-only ramdisk fixture\n");
+		return -EINVAL;
+	}
 	if (!conservative_boot || kprintf_probe || allow_unhosted) {
 		pr_err("xnu86: only conservative hosted boot is supported (conservative_boot=1 kprintf_probe=0 allow_unhosted=0)\n");
 		return -EINVAL;

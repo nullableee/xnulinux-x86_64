@@ -113,8 +113,14 @@ static void run_real(void)
      * line probe unmapped platform-specific MMIO UART registers. Linux
      * next_arg() recognizes and removes double quotes around the value. */
     int smoke_disk = access("/xnulinux-smoke-ramdisk", R_OK) == 0;
+    int smoke_exec = access("/xnulinux-smoke-exec-ramdisk", R_OK) == 0;
+    if (smoke_disk && smoke_exec) end_guest(0);
     if (smoke_disk) puts("XNUSMOKE:REAL_DISK_FIXTURE_BEGIN");
-    int err = load("/xnu_x86.ko", smoke_disk ?
+    if (smoke_exec) puts("XNUSMOKE:REAL_EXEC_FIXTURE_BEGIN");
+    int err = load("/xnu_x86.ko", smoke_exec ?
+                   "image=xnulinux-hosted-real.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
+                   "kprintf_probe=0 allow_unhosted=0 smoke_exec_ramdisk=1 "
+                   "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-exec\"" : smoke_disk ?
                    "image=xnulinux-hosted-real.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
                    "kprintf_probe=0 allow_unhosted=0 smoke_ramdisk=1 "
                    "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-ramdisk\"" :
