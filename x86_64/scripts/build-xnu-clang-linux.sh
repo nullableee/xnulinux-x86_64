@@ -165,7 +165,11 @@ src="$work/llvm-project"
 git init -q "$src"
 git -C "$src" remote add origin https://github.com/llvm/llvm-project.git
 git -C "$src" sparse-checkout init --cone
-git -C "$src" sparse-checkout set clang llvm cmake third-party
+# LLVM 24 unconditionally imports llvm-libc-common-utilities from
+# cmake/Modules/FindLibcCommonUtils.cmake, even when building just Clang.
+# It consumes libc's shared source headers; this does NOT enable the libc
+# runtime, compiler-rt, libc++ or other unrelated projects.
+git -C "$src" sparse-checkout set clang llvm cmake third-party libc
 git -C "$src" fetch --no-tags --depth=1 --filter=blob:none origin "$LLVM_REV"
 git -C "$src" checkout --detach FETCH_HEAD
 [[ $(git -C "$src" rev-parse HEAD) == "$LLVM_REV" ]] || die "LLVM commit mismatch"
@@ -180,6 +184,8 @@ cmake -S "$src/llvm" -B "$work/build" -G Ninja \
     "-DCMAKE_C_COMPILER=$host_cc" "-DCMAKE_CXX_COMPILER=$host_cxx" \
     "-DCMAKE_INSTALL_PREFIX=$stage" \
     -DLLVM_ENABLE_PROJECTS=clang -DLLVM_TARGETS_TO_BUILD=X86 \
+    -DLLVM_ENABLE_RUNTIMES= -DLLVM_INCLUDE_RUNTIMES=OFF \
+    -DCLANG_ENABLE_CIR=OFF -DLLVM_ENABLE_BINDINGS=OFF \
     -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_USE_LINKER=lld \
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
     -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
