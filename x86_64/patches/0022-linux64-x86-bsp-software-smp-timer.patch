@@ -1,0 +1,232 @@
+diff --git a/osfmk/i386/mp_native.c b/osfmk/i386/mp_native.c
+--- a/osfmk/i386/mp_native.c
++++ b/osfmk/i386/mp_native.c
+@@ -34,6 +34,8 @@
+ #include <i386/cpu_data.h>
+ #include <i386/pmap.h>
+ #include <i386/bit_routines.h>
++#include <kern/debug.h>
++#include <linux64/linux64_x86_64.h>
+ 
+ /* PAL-related routines */
+ void i386_cpu_IPI(int cpu);
+@@ -53,6 +55,23 @@
+ boolean_t
+ i386_smp_init(int nmi_vector, i386_intr_func_t nmi_handler, int ipi_vector, i386_intr_func_t ipi_handler)
+ {
++	if (linux64_hook) {
++		/* The loader creates only a BSP world. Establish the software
++		 * CPU-ID map using the same actual APIC ID as the host gate.
++		 * Do not enable, configure or probe the physical local APIC,
++		 * install a real-mode trampoline, or claim a hardware IRQ path. */
++		unsigned int apic = linux64_x86_apic_id();
++		if (boot_cpu_id != 0 || cpu_number() != boot_cpu_id ||
++		    real_ncpus != 1 || max_ncpus != 1 ||
++		    apic >= MAX_LAPICIDS) {
++			panic("Invalid Linux64 hosted BSP topology");
++		}
++		lapic_cpu_map_init();
++		lapic_cpu_map(apic, boot_cpu_id);
++		current_cpu_datap()->cpu_phys_number = apic;
++		return FALSE; /* Physical LAPIC is not owned by XNU. */
++	}
++
+ 	/* Local APIC? */
+ 	if (!lapic_probe()) {
+ 		return FALSE;
+@@ -71,6 +90,9 @@
+ void
+ i386_start_cpu(int lapic_id, __unused int cpu_num )
+ {
++	if (linux64_hook) {
++		panic("Linux64 hosted AP startup is not implemented");
++	}
+ 	LAPIC_WRITE_ICR(lapic_id, LAPIC_ICR_DM_INIT);
+ 	delay(100);
+ 	LAPIC_WRITE_ICR(lapic_id,
+@@ -82,12 +104,18 @@
+ void
+ NMIPI_enable(boolean_t enable)
+ {
++	if (linux64_hook && enable) {
++		panic("Linux64 hosted hardware NMI delivery is not implemented");
++	}
+ 	NMIPIs_enabled = enable;
+ }
+ 
+ void
+ i386_send_NMI(int cpu)
+ {
++	if (linux64_hook) {
++		panic("Linux64 hosted hardware NMI delivery is not implemented");
++	}
+ 	boolean_t state = ml_set_interrupts_enabled(FALSE);
+ 
+ 	if (NMIPIs_enabled == FALSE) {
+@@ -113,6 +141,22 @@
+ void
+ i386_cpu_IPI(int cpu)
+ {
++	if (linux64_hook) {
++		if (cpu != (int)boot_cpu_id || cpu != cpu_number()) {
++			panic("Linux64 hosted remote CPU IPI is not implemented");
++		}
++		/* No physical interrupt or synthetic frame. Only notify the
++		 * cooperative poll of existing, safe local software signals.
++		 * A wake-only request while this BSP is executing needs no IPI. */
++		unsigned int signals = (unsigned int)current_cpu_datap()->cpu_signals;
++		if (signals & ~((1U << MP_TLB_FLUSH) | (1U << MP_CALL))) {
++			panic("Unsupported Linux64 hosted CPU signal");
++		}
++		if (signals) {
++			__sync_fetch_and_or(&linux64_ipi_pending[linux64_cpu_slot()], 1);
++		}
++		return;
++	}
+ #ifdef  MP_DEBUG
+ 	if (cpu_datap(cpu)->cpu_signals & 6) {   /* (BRINGUP) */
+ 		kprintf("i386_cpu_IPI: sending enter debugger signal (%08X) to cpu %d\n", cpu_datap(cpu)->cpu_signals, cpu);
+diff --git a/osfmk/i386/mp.c b/osfmk/i386/mp.c
+--- a/osfmk/i386/mp.c
++++ b/osfmk/i386/mp.c
+@@ -76,6 +76,8 @@
+ #include <i386/machine_check.h>
+ #endif
+ #include <i386/acpi.h>
++#include <i386/rtclock_protos.h>
++#include <linux64/linux64_x86_64.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -212,10 +214,16 @@
+ 	console_init();
+ 
+ 	if (!i386_smp_init(LAPIC_NMI_INTERRUPT, NMIInterruptHandler,
+-	    LAPIC_VECTOR(INTERPROCESSOR), cpu_signal_handler)) {
++	    LAPIC_VECTOR(INTERPROCESSOR), cpu_signal_handler) && !linux64_hook) {
+ 		return;
+ 	}
+ 
++	/* Hosted BSP: the software topology/MP state must still be
++	 * initialized. Select software clock operations before
++	 * cpu_thread_init() can call timer_resync_deadlines(). */
++	if (linux64_hook) {
++		rtc_timer_init();
++	}
+ 	cpu_thread_init();
+ 
+ 	DBGLOG_CPU_INIT(boot_cpu_id);
+@@ -282,6 +290,9 @@
+ {
+ 	kern_return_t   rc;
+ 
++	if (linux64_hook) {
++		return KERN_NOT_SUPPORTED; /* No hosted AP world exists. */
++	}
+ 	/*
+ 	 * Try to perform a fast restart
+ 	 */
+@@ -428,6 +439,9 @@
+ intel_startCPU(
+ 	int     slot_num)
+ {
++	if (linux64_hook) {
++		return KERN_NOT_SUPPORTED;
++	}
+ 	int             lapic = cpu_to_lapic[slot_num];
+ 	boolean_t       istate;
+ 
+@@ -768,6 +782,15 @@
+ void
+ i386_signal_cpu(int cpu, mp_event_t event, mp_sync_t mode)
+ {
++	if (linux64_hook) {
++		/* A synchronous self IPI would wait forever with physical
++		 * IF clear. Only the local, deferred TLB/call polling events
++		 * are supported; do not fabricate interrupt state for others. */
++		if (cpu != (int)boot_cpu_id || cpu != cpu_number() ||
++		    mode == SYNC || (event != MP_TLB_FLUSH && event != MP_CALL)) {
++			panic("Unsupported Linux64 hosted CPU signal request");
++		}
++	}
+ 	volatile int    *signals = &cpu_datap(cpu)->cpu_signals;
+ 	uint64_t        tsc_timeout;
+ 
+@@ -1532,6 +1555,14 @@
+ 	cpu_t           cpu;
+ 	boolean_t       intrs_enabled = FALSE;
+ 
++	if (linux64_hook) {
++		if (cpus & ~cpu_to_cpumask(boot_cpu_id)) {
++			panic("Linux64 hosted remote CPU kick is not implemented");
++		}
++		/* The only world is this running BSP; no sleeping remote
++		 * processor needs a hardware wake interrupt. */
++		return;
++	}
+ 	intrs_enabled = ml_set_interrupts_enabled(FALSE);
+ 	mp_safe_spin_lock(&x86_topo_lock);
+ 
+diff --git a/osfmk/i386/rtclock_native.c b/osfmk/i386/rtclock_native.c
+--- a/osfmk/i386/rtclock_native.c
++++ b/osfmk/i386/rtclock_native.c
+@@ -49,6 +49,7 @@
+ #include <i386/rtclock_protos.h>
+ #include <i386/pal_routines.h>
+ #include <kern/timer_queue.h>
++#include <linux64/linux64_x86_64.h>
+ 
+ static uint64_t rtc_decrementer_min;
+ static uint64_t rtc_decrementer_max;
+@@ -144,6 +145,35 @@
+ }
+ 
+ /*
++ * Hosted absolute deadlines are software state, in the same monotonic
++ * nanosecond domain as setPop(). No LAPIC register or TSC-deadline MSR is
++ * programmed. The cooperative host/guest yield boundary polls rtcPop
++ * rather than synthesizing a hardware interrupt.
++ */
++static void
++rtc_hosted_config_timer(void)
++{
++	/* There is no guest-owned hardware timer to configure. */
++}
++
++static uint64_t
++rtc_hosted_set_timer(uint64_t deadline, uint64_t now)
++{
++	if (deadline == 0) {
++		return 0;
++	}
++	/* setPop() records the actual scheduled value in rtcPop and
++	 * returns pop-now. Overdue deadlines must not underflow that
++	 * result or postpone genuine due work. */
++	return MAX(deadline, now);
++}
++
++static rtc_timer_t rtc_timer_hosted = {
++	.rtc_config = rtc_hosted_config_timer,
++	.rtc_set    = rtc_hosted_set_timer,
++};
++
++/*
+  * Definitions for timer operations table
+  */
+ 
+@@ -166,6 +196,15 @@
+ rtc_timer_init(void)
+ {
+ 	int     TSC_deadline_timer = 0;
++
++	if (linux64_hook) {
++		/* Also called before cpu_thread_init() on the BSP.
++		 * Idempotent: keep any already recorded rtcPop/deadline. */
++		rtc_timer = &rtc_timer_hosted;
++		rtc_decrementer_max = UINT64_MAX;
++		rtc_decrementer_min = 1;
++		return;
++	}
+ 
+ 	/* See whether we can use the local apic in TSC-deadline mode */
+ 	if ((cpuid_features() & CPUID_FEATURE_TSCTMR)) {

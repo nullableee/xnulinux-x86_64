@@ -304,15 +304,33 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	}
 
 	switch (call) {
-	case LINUX64_CALL_IDLE:
-		/* a1 = ns to the next XNU timer, a2 = pending-IPI word */
-		fki_x86_idle_until(a1, 1000000000ULL,
-		    (const volatile unsigned int *)(uintptr_t)hx(a2));
-		return 0;
+	case LINUX64_CALL_IDLE: {
+		int err;
 
-	case LINUX64_CALL_PREEMPTED:
-		fki_x86_yield();
-		return 0;
+		/* Only a scalar relative wait is allowed in BSP mode. The old
+		 * wake-pointer ABI is unsafe and cannot be silently accepted. */
+		if (a2) {
+			pr_err("xnu: invalid BSP IDLE request (a2 must be zero)\n");
+			return 1;
+		}
+		err = fki_x86_idle_ns(a1);
+		if (err)
+			pr_err("xnu: unsafe Linux context for IDLE (%d)\n", err);
+		return err ? 1 : 0;
+	}
+
+	case LINUX64_CALL_PREEMPTED: {
+		int err;
+
+		if (a1 > 1 || a2) {
+			pr_err("xnu: invalid BSP PREEMPTED request\n");
+			return 1;
+		}
+		err = fki_x86_yield();
+		if (err)
+			pr_err("xnu: unsafe Linux context for PREEMPTED (%d)\n", err);
+		return err ? 1 : 0;
+	}
 
 	case LINUX64_CALL_RANDOM:
 		if (a1 && a2)
@@ -422,8 +440,10 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	case LINUX64_CALL_CPU_START:
 	case LINUX64_CALL_CPU_HALT:
 	case LINUX64_CALL_IPI:
-		/* These are handled by fki_x86_kick_cpu() on the host side. */
-		return 0;
+		/* No AP entry, halt or IPI injection exists in the one-BSP
+		 * contract. Linux owns the physical APIC. Never pretend success. */
+		pr_err("xnu: unsupported BSP host call %lu target=0x%lx\n", call, a1);
+		return 1;
 
 	case LINUX64_CALL_SITE_TAG:
 		/* Host-only breadcrumb from a patched XNU site. */

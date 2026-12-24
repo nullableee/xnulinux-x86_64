@@ -29,16 +29,30 @@
 	jne failed
 	.endm
 #endif
+	.macro CHECK_COOPERATIVE_RETURN
+	movq %cr3, %rax
+	cmpq %r12, %rax
+	jne failed
+	cmpq %rbx, %rsp
+	jne failed
+#ifdef SMOKE_PRIVATE_STACK
+	CHECK_PRIVATE_STACK
+#endif
+	movabsq $0x1234fedc5678abba, %rax
+	cmpq %r13, %rax
+	jne failed
+	movabsq $0xcafe0123456789ab, %rax
+	cmpq %r15, %rax
+	jne failed
+	.endm
 	.globl smoke_entry
 smoke_entry:
 	endbr64
 	pushq %r12
 	pushq %r13
 	pushq %r15
-#ifdef SMOKE_PRIVATE_STACK
 	pushq %r14
 	pushq %rbx
-#endif
 	/* Rebuild the boot PML4 in one page owned by this fixture: the
 	 * last unused page of its 1 MiB zero-filled __HIB, immediately below
 	 * __TEXT. The original boot root is loader-owned memory OUTSIDE the
@@ -64,6 +78,9 @@ smoke_entry:
 	movq %r12, %cr3
 	movabsq $0x1234fedc5678abba, %r13
 	movabsq $0xcafe0123456789ab, %r15
+#ifndef SMOKE_PRIVATE_STACK
+	movq %rsp, %rbx	/* shared-stack exact RSP for cooperative checks */
+#endif
 #ifdef SMOKE_PRIVATE_STACK
 	/* A control upcall on the original shared stack first. The same
 	 * binary must subsequently exercise a genuinely different %rsp. */
@@ -99,6 +116,24 @@ smoke_entry:
 	movabsq $0xcafe0123456789ab, %rax
 	cmpq %r15, %rax
 	jne failed
+	/* Cooperative BSP host wait and yield, with no guest pointer or
+	 * fabricated interrupt injection. Check the world and stack after
+	 * each return; actual wake latency is deliberately not asserted. */
+	movl $810, %edi		/* LINUX64_CALL_IDLE */
+	movl $1000000, %esi	/* relative 1 ms */
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	movl $811, %edi		/* LINUX64_CALL_PREEMPTED */
+	movl $1, %esi		/* from guest kernel */
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	movl $1001, %edi
+	movl $0x585304, %esi	/* cooperative IDLE/yield returned intact */
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
 	/* Scalar LOG_WORD framing: pack bytes in little-endian order, pass
 	 * exact byte count, then explicitly FLUSH the partial line. No
 	 * guest string pointer; each call must restore the cloned CR3. */
@@ -165,9 +200,9 @@ smoke_entry:
 #ifdef SMOKE_PRIVATE_STACK
 	/* Return via the loader-provided stack's original call frame. */
 	movq %r14, %rsp
+#endif
 	popq %rbx
 	popq %r14
-#endif
 	popq %r15
 	popq %r13
 	popq %r12

@@ -158,17 +158,16 @@ void fki_x86_leave(unsigned long cookie, struct fki_x86_state *saved, struct fki
 /* Swap only the GS-base pair and syscall MSRs (caller is already in the foreign world). */
 void fki_x86_swap_user_state(const struct fki_x86_state *load, struct fki_x86_state *save);
 
-/* Give Linux a slice of this CPU. Called from the Linux world, after fki_x86_leave():
- * preemption and IRQs are already on, and the next fki_x86_enter() disables them again.
- * Do not toggle preempt_count here: doing so underflows it and corrupts the host scheduler. */
-void fki_x86_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile unsigned int *wake);
-void fki_x86_yield(void);
+/* Cooperative BSP only: give Linux a slice after fki_x86_leave() has
+ * restored its own CR3, IRQs and preemption. Idle takes a relative scalar
+ * duration, not a guest pointer or an absolute guest clock. Zero is
+ * success (possibly an early wake), negative errno rejects unsafe context. */
+int fki_x86_idle_ns(fki_u64 relative_ns);
+int fki_x86_yield(void);
 
 /* CPUs are identified by their APIC ID, not by MPIDR. */
 int fki_x86_num_cpus(void);
 int fki_x86_cpu_apic_id(int cpu, fki_u64 *apic_id);
-/* Wake a CPU whose hosted kernel is idle or spinning with interrupts off. */
-void fki_x86_kick_cpu(int cpu);
 
 /* Optional Linux-side fault hook. The active path is the XNU trap patch in
  * patches/0006: XNU owns its IDT while running, so faults reach kernel_trap()

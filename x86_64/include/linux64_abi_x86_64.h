@@ -28,8 +28,8 @@
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* a1 = live XNU PML4 PA, a2 = 0; host verifies required bootstrap mappings */
-	LINUX64_CALL_IDLE           = 810,	/* a1 = ns to next XNU timer, a2 = pending IPI word for this CPU */
-	LINUX64_CALL_PREEMPTED      = 811,	/* host interrupt pending: a1 = 1 from kernel, 0 from user */
+	LINUX64_CALL_IDLE           = 810,	/* a1 = relative ns to next guest timer, a2 = 0; BSP cooperative host wait */
+	LINUX64_CALL_PREEMPTED      = 811,	/* a1 = 1 from kernel, 0 from user; a2 = 0; cooperative host yield */
 	LINUX64_CALL_WALLCLOCK      = 812,	/* a1 = u64[2] {seconds, nanoseconds} UTC */
 	LINUX64_CALL_NET_SEND       = 816,	/* a1 = struct linux64_buf_req: one Ethernet frame */
 	LINUX64_CALL_NET_RECV       = 817,	/* a1 = struct linux64_buf_req: one Ethernet frame, result 0 if none */
@@ -39,9 +39,9 @@ enum linux64_call {
 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: system disk size in bytes */
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req */
-	LINUX64_CALL_CPU_START      = 840,	/* a1 = APIC ID, a2 = cpu_data_t: host enters linux64_cpu_entry(a2) */
-	LINUX64_CALL_IPI            = 841,	/* a1 = target APIC ID: set its pending-IPI word and wake it */
-	LINUX64_CALL_CPU_HALT       = 842,	/* a1 = APIC ID: park a secondary CPU until CPU_START */
+	LINUX64_CALL_CPU_START      = 840,	/* reserved for AP startup; rejected in BSP-only mode */
+	LINUX64_CALL_IPI            = 841,	/* reserved for host IPI delivery; rejected in BSP-only mode */
+	LINUX64_CALL_CPU_HALT       = 842,	/* reserved for AP halt; rejected in BSP-only mode */
 	LINUX64_CALL_FAULT          = 843,	/* a1 = struct linux64_x86_fault: unhandled kernel fault, ends the run */
 	LINUX64_CALL_CONSOLE_READ   = 993,
 	LINUX64_CALL_RAMDISK_RW     = 994,
@@ -54,6 +54,10 @@ enum linux64_call {
 	LINUX64_CALL_LOG_WORD       = 1002, /* a1 = packed bytes, a2 = length and flags; no pointer */
 	LINUX64_CALL_USER_ENTER     = 9100,	/* a1 = first user RIP */
 };
+
+/* Bound the cooperative host wait, not the guest's timer deadline:
+ * early return simply asks the guest to sample its own time again. */
+#define LINUX64_IDLE_MAX_NS 1000000000ULL
 
 /* x86-only scalar console message. Low byte is a count (0..8).
  * FLUSH terminates the current line even without a newline. */

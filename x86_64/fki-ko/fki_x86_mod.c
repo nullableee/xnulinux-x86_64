@@ -10,9 +10,9 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include "../include/linux64_abi_x86_64.h"
 
 #include <linux/atomic.h>
-#include <linux/completion.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
@@ -49,10 +49,6 @@
 #include <asm/ptrace.h>
 #include <asm/processor.h>
 
-/* Every CPU that can host XNU gets one wake word + completion. */
-static const volatile unsigned int *x86_wake_word[NR_CPUS];
-static struct completion x86_wake[NR_CPUS];
-static DEFINE_PER_CPU(call_single_data_t, x86_csd);
 
 /*
  * XNU is not built with -fcf-protection: _vstart begins with "push %rbp",
@@ -310,58 +306,44 @@ EXPORT_SYMBOL(fki_x86_swap_user_state);
 
 /* ---- Letting Linux run while XNU is parked -------------------------------- */
 
-static void x86_kick_fn(void *data)
-{
-	int cpu = (unsigned long)data;
-
-	if (cpu >= 0 && cpu < NR_CPUS && x86_wake_word[cpu])
-		complete(&x86_wake[cpu]);
-}
-
-void fki_x86_kick_cpu(int cpu)
-{
-	if (cpu < 0 || cpu >= nr_cpu_ids)
-		return;
-	if (x86_wake_word[cpu])
-		complete(&x86_wake[cpu]);
-	/* smp_call_function_single_async is safe from IRQ-off context. */
-	smp_call_function_single_async(cpu, this_cpu_ptr(&x86_csd));
-}
-EXPORT_SYMBOL(fki_x86_kick_cpu);
-
 /*
- * These helpers run from the Linux world after fki_x86_leave() has already
- * restored Linux's IRQ and preemption state.  The old version called
- * preempt_enable() here, driving preempt_count negative while sleeping; with
- * panic_on_warn that makes wait/schedule unreliable and can corrupt the host
- * scheduler.  The upcall's fki_x86_enter() re-disables both on return.
+ * The gate has already restored Linux's system state on entry here.
+ * Never enable real interrupts on a foreign stack, adjust preempt_count,
+ * program the guest's LAPIC or dereference a guest wake pointer. Invalid
+ * contexts abort the hosted run instead of trying to sleep atomically.
  */
-void fki_x86_idle_until(fki_u64 counter_deadline, fki_u64 max_ns,
-    const volatile unsigned int *wake)
+static bool fki_x86_sleepable_context(void)
 {
-	int cpu;
-
-	might_sleep();
-	cpu = smp_processor_id();
-	x86_wake_word[cpu] = wake;
-	if (wake && *wake) {
-		x86_wake_word[cpu] = NULL;
-		return;
-	}
-	reinit_completion(&x86_wake[cpu]);
-
-	/* TODO(stage 3): arm an hrtimer at counter_deadline; for now the host
-	 * wakes us from its own timer or from fki_x86_kick_cpu(). */
-	wait_for_completion_timeout(&x86_wake[cpu],
-	    usecs_to_jiffies(max_ns / NSEC_PER_USEC));
-	(void)counter_deadline;
-	x86_wake_word[cpu] = NULL;
+	return in_task() && !in_atomic() && !irqs_disabled();
 }
-EXPORT_SYMBOL(fki_x86_idle_until);
 
-void fki_x86_yield(void)
+int fki_x86_idle_ns(fki_u64 relative_ns)
 {
+	ktime_t delay;
+
+	if (!fki_x86_sleepable_context())
+		return -EWOULDBLOCK;
+	if (!relative_ns)
+		return 0;
+	/* Clamp BEFORE conversion to signed ktime_t. Guest absolute time
+	 * has a different epoch from Linux's monotonic clock. Only this
+	 * bounded relative duration crosses worlds. */
+	delay = ns_to_ktime(min_t(fki_u64, relative_ns, LINUX64_IDLE_MAX_NS));
+	set_current_state(TASK_UNINTERRUPTIBLE);
+	schedule_hrtimeout_range(&delay, 0, HRTIMER_MODE_REL);
+	__set_current_state(TASK_RUNNING);
+	/* An early wake isn't a fabricated timer interrupt. The guest
+	 * rechecks its own absolute deadline at a safe polling boundary. */
+	return 0;
+}
+EXPORT_SYMBOL(fki_x86_idle_ns);
+
+int fki_x86_yield(void)
+{
+	if (!fki_x86_sleepable_context())
+		return -EWOULDBLOCK;
 	cond_resched();
+	return 0;
 }
 EXPORT_SYMBOL(fki_x86_yield);
 
@@ -1161,13 +1143,8 @@ static const struct proc_ops fki_live_ops = {
 
 static int __init fki_x86_init(void)
 {
-	int cpu, logger_cpu;
+	int logger_cpu;
 
-	for_each_possible_cpu(cpu) {
-		init_completion(&x86_wake[cpu]);
-		INIT_CSD(&per_cpu(x86_csd, cpu), x86_kick_fn,
-		    (void *)(unsigned long)cpu);
-	}
 	fki_hostcall_init();
 	fki_debug_init();
 	/* The file is append-only, so tag each run with the build that wrote it. */

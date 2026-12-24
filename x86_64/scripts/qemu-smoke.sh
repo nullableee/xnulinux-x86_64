@@ -230,7 +230,7 @@ fi
 echo "PASS: FKI initialized; XNU loader rejected absent firmware before execution. See $log"
 
 if [[ $world != none ]]; then
-    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
+    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'site tag done a1=0x585304' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
         grep -Fq -- "$marker" "$log" ||
             { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
     done
@@ -242,6 +242,10 @@ if [[ $world != none ]]; then
     fi
     if ! grep -Ea '^xnu log: XNUSMOKE LOG OK[[:space:]]*$' "$log" >/dev/null; then
         echo "FAIL: exact scalar LOG_WORD roundtrip missing. See $log" >&2; exit 1
+    fi
+    if ! grep -Ea '^upcall#[0-9]+ call=810 ret=0x[0-9a-f]+ a1=0xf4240 a2=0x0[[:space:]]*$' "$log" >/dev/null ||
+       ! grep -Ea '^upcall#[0-9]+ call=811 ret=0x[0-9a-f]+ a1=0x1 a2=0x0[[:space:]]*$' "$log" >/dev/null; then
+        echo "FAIL: cooperative scalar IDLE/PREEMPTED roundtrips missing. See $log" >&2; exit 1
     fi
     if [[ $world == return ]]; then
         for marker in 'xnu86: vstart returned 0' 'XNUSMOKE:WORLD_RETURN_OK'; do
@@ -262,6 +266,7 @@ if [[ $world != none ]]; then
         echo "FAIL: foreign register corruption. See $log" >&2; exit 1
     fi
     echo "PASS: synthetic foreign entry, both SITE_TAGs, scalar LOG_WORD/flush and $world verified (no Apple code)."
+    echo "PASS: scalar IDLE and PREEMPTED returned with guest CR3, stack and callee-saved registers intact."
     if (( private_stack )); then
         echo 'PASS: private guest high stack survived the hook round trips.'
     fi

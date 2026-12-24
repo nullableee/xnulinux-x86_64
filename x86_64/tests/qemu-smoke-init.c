@@ -187,8 +187,8 @@ int main(void)
         }
         puts(abort_expected ? "XNUSMOKE:WORLD_ABORT_ECANCELED" :
                              "XNUSMOKE:WORLD_RETURN_OK");
-        /* Logger is asynchronous. Require both completed tags and the
-         * reconstructed scalar LOG_WORD line; relay evidence to serial. */
+        /* Logger is asynchronous. Require completed world/cooperative
+         * tags and the reconstructed scalar line; relay evidence. */
         static char trace[64*1024];
         int ready = 0;
         for (unsigned int attempt = 0; attempt < 50 && !ready; ++attempt) {
@@ -199,6 +199,7 @@ int main(void)
                 trace[n] = '\0';
                 ready = strstr(trace, "site tag done a1=0x585301\n") &&
                         strstr(trace, "site tag done a1=0x585302\n") &&
+                        strstr(trace, "site tag done a1=0x585304\n") &&
                         strstr(trace, "\nxnu log: XNUSMOKE LOG OK\n");
                 if (private_stack)
                     ready = ready && strstr(trace, "site tag done a1=0x585300\n") &&

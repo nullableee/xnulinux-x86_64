@@ -12,7 +12,35 @@
 гостевой serial-лог. `kprintf_probe=1` отклоняется ещё до входа в ядро.
 Подробности: [методика проверки](resume-2026-12-24.md).
 
-## Текущая сборка 0021: типизированные аллокаторы, вход в machine_init
+## Текущая сборка 0022–0023: программный BSP и cooperative timer
+
+0022 инициализирует единственный реально предоставленный BSP без native
+LAPIC/SIPI/NMI/real-mode trampoline; queues/prewarm и программная SMP
+часть продолжают обычный путь. Таймерная модель хранит абсолютные
+дедлайны в госте вместо физической LAPIC настройки. 0023 согласует
+виртуальный IF get/set, обслуживает реальные pending TLB/CALL и due
+`timer_intr(FALSE,0)` на проверяемых границах, без NULL аппаратного
+interrupt frame, рекурсивных синхронных IPI мира и ложных CPU START/HALT.
+Linux host IDLE принимает относительные наносекунды (a2=0), проверяет
+контекст и ждёт максимум 1с через hrtimer; PREEMPTED добровольно уступает
+CPU. Нет утверждения об асинхронном IRQ, SMP или userland preemption.
+
+Тесты hosted BSP timer, local IPI, cooperative events, scalar host waits и
+world cleanup PASS; staged image SHA256
+`d159606dc2e95456802051804750b6d22a7211cedf2253e91945f30d51334840`.
+Два QEMU private-stack abort/return теста проверили действительные
+IDLE, PREEMPTED и сохранность guest CR3/RSP/GPR, точные маркеры и unload.
+Журналы `~/w/build/xnulinux-smoke-20261224/real-xnu/events-synthetic-1637Z/`.
+Реальный GDB hardware break `clock_config` (0xffffff8000350eb0) PASS;
+серийный лог `Scheduler: Default of dualq`, 10ms quantum, BANK initialized,
+630 upcalls. VM выключена QMP не продолжая GDB. Доказательство:
+`~/w/build/xnulinux-smoke-20261224/real-xnu/linux-native-clock-config-1637Z/`.
+Следующее — корректная обработка аппаратных PAT/MTRR под владением Linux
+(0024), низкоуровневый переход к `kernel_bootstrap_thread`, реальная работа
+планировщика/таймера. До физического хоста также обязательны согласованное
+состояние CS/SS/LDTR/TR, XCR0/XSAVE и безопасная доставка NMI/IRQ.
+
+## Сборка 0021: типизированные аллокаторы, вход в machine_init
 
 Фактический standalone MH_EXECUTE (без prelinked kexts, imports или fileset)
 имеет 1482 фиксированных `__kalloc_type` views по 64 байта и 495

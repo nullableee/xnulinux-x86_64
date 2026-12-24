@@ -1,0 +1,293 @@
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -370,6 +370,11 @@
+ {
+ 	unsigned long flags;
+ 
++	/* The Linux CPU's physical IF never describes XNU's software state. */
++	if (linux64_hook) {
++		return linux64_vint[linux64_cpu_slot()] != 0;
++	}
++
+ 	__asm__ volatile ("pushf; pop	%0":  "=r" (flags));
+ 	return (flags & EFL_IF) != 0;
+ }
+@@ -397,34 +402,47 @@
+ 		unsigned int slot = linux64_cpu_slot();
+ 		boolean_t was = linux64_vint[slot] ? TRUE : FALSE;
+ 
+-		if (enable && !was) {
+-			thread_t thread = current_thread();
+-			cpu_data_t *cdp = current_cpu_datap();
+-			static uint64_t linux64_last_kyield[LINUX64_X86_CPU_SLOTS];
+-
+-			if (cdp->cpu_int_state == NULL) {
++		if (!enable) {
++			linux64_vint[slot] = 0;
++			return was;
++		}
++		if (was) {
++			return was;
++		}
++
++		/* Cooperative safe point: no real interrupt or interrupt frame is
++		 * claimed. Poll while virtual interrupts remain disabled and only
++		 * when the running BSP is not in an exception or preempt-off region.
++		 * Host yielding is rate limited independently of due-event polling. */
++		cpu_data_t *cdp = current_cpu_datap();
++		int level = get_preemption_level();
++		/* idle_thread() explicitly holds one preemption reference while
++		 * calling machine_idle(). Only THAT context may poll at level 1;
++		 * never run callbacks under another thread's preemption guard. */
++		boolean_t idle_boundary = level == 1 && cdp->cpu_processor != NULL &&
++		    cdp->cpu_active_thread == cdp->cpu_processor->idle_thread;
++		static uint64_t linux64_last_kyield[LINUX64_X86_CPU_SLOTS];
++		if (cdp->cpu_running && cdp->cpu_active_thread != NULL &&
++		    cdp->cpu_int_state == NULL && get_interrupt_level() == 0 &&
++		    (level == 0 || idle_boundary)) {
++			if (level == 0) {
+ 				uint64_t now = mach_absolute_time();
+-				if (now - linux64_last_kyield[slot] > 48000) {
++				if (now < linux64_last_kyield[slot] ||
++				    now - linux64_last_kyield[slot] > 48000) {
+ 					linux64_last_kyield[slot] = now;
+-					if (get_preemption_level() == 0) {
+-						linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
+-					}
+-					if (cdp->lcpu.rtcPop != 0 && cdp->lcpu.rtcPop != UINT64_MAX &&
+-					    mach_absolute_time() >= cdp->lcpu.rtcPop) {
+-						linux64_x86_timer();
+-					}
++					linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
+ 				}
+-				linux64_ipi_take();
+ 			}
+-			if (get_preemption_level() == 0) {
++			linux64_x86_timer();
++			linux64_ipi_take();
++			/* The idle loop handles AST scheduling on its own. */
++			if (level == 0) {
+ 				while (current_cpu_datap()->cpu_pending_ast & AST_URGENT) {
+ 					ast_taken_kernel();
+ 				}
+ 			}
+-			linux64_vint[linux64_cpu_slot()] = 1;
+-		} else if (!enable) {
+-			linux64_vint[slot] = 0;
+-		}
++		}
++		linux64_vint[slot] = 1;
+ 		return was;
+ 	}
+ 
+@@ -1306,6 +1324,24 @@
+ 
+ 	assert(get_preemption_level() == 0);
+ 
++	if (linux64_hook) {
++		/* Preemption re-enable is another cooperative boundary. Use the
++		 * virtual flag rather than issuing the native T_PREEMPT interrupt. */
++		unsigned int slot = linux64_cpu_slot();
++		cpu_data_t *cdp = current_cpu_datap();
++		if (linux64_vint[slot] && cdp->cpu_running &&
++		    cdp->cpu_active_thread != NULL && cdp->cpu_int_state == NULL &&
++		    get_interrupt_level() == 0 &&
++		    ((cdp->cpu_pending_ast & AST_URGENT) ||
++		    linux64_ipi_pending[slot] || cdp->cpu_signals ||
++		    (cdp->lcpu.rtcPop != 0 && cdp->lcpu.rtcPop != UINT64_MAX &&
++		    mach_absolute_time() >= cdp->lcpu.rtcPop))) {
++			(void) ml_set_interrupts_enabled(FALSE);
++			(void) ml_set_interrupts_enabled(TRUE);
++		}
++		return;
++	}
++
+ 	if (__improbable(*ast_pending() & AST_URGENT)) {
+ 		/*
+ 		 * can handle interrupts and preemptions
+diff --git a/osfmk/i386/linux64_x86.c b/osfmk/i386/linux64_x86.c
+--- a/osfmk/i386/linux64_x86.c
++++ b/osfmk/i386/linux64_x86.c
+@@ -68,42 +68,116 @@
+ 	return off;
+ }
+ 
+-/* A CPU this kernel wants to interrupt: the host sets its pending-IPI word. */
++/* Only the BSP is enterable. A local wake hint cannot interrupt the
++ * sole running world; other CPU targets are unsupported. */
+ void
+ linux64_cpu_signal(unsigned int cpu)
+ {
+-	linux64_call2(LINUX64_CALL_IPI, (unsigned long)cpu, 0);
+-}
+-
+-/* Called by the machine layer where XNU re-enables interrupts. */
++	if (cpu != linux64_x86_apic_id()) {
++		panic("Linux64 remote CPU wake not supported: %u", cpu);
++	}
++}
++
++/* Cooperative callbacks run on a kernel thread's live stack, not an IRQ
++ * stack. Keep virtual interrupts disabled and preemption blocked during
++ * delivery; never create a saved-state frame or enter recursively. */
++static unsigned int linux64_poll_active[LINUX64_X86_CPU_SLOTS];
++
++static boolean_t
++linux64_poll_enter(unsigned int slot)
++{
++	cpu_data_t *cdp = current_cpu_datap();
++	int level = get_preemption_level();
++	boolean_t idle_boundary = level == 1 && cdp->cpu_processor != NULL &&
++	    cdp->cpu_active_thread == cdp->cpu_processor->idle_thread;
++
++	if (linux64_vint[slot] || linux64_poll_active[slot] ||
++	    !cdp->cpu_running || cdp->cpu_active_thread == NULL ||
++	    cdp->cpu_int_state != NULL || get_interrupt_level() != 0 ||
++	    (level != 0 && !idle_boundary)) {
++		return FALSE;
++	}
++	/* Also record the expected hold count for balanced callback exit. */
++	linux64_poll_active[slot] = (unsigned int)level + 1U;
++	mp_disable_preemption();
++	return TRUE;
++}
++
++static void
++linux64_poll_leave(unsigned int slot)
++{
++	/* The caller owns the disabled→enabled virtual-IF transition. */
++	linux64_vint[slot] = 0;
++	assert(get_preemption_level() == (int)linux64_poll_active[slot]);
++	mp_enable_preemption_no_check();
++	linux64_poll_active[slot] = 0;
++}
++
++/* Poll only actual local pending events supported by cpu_signal_handler's
++ * NULL-state polling path. In particular do not send a synchronous IPI to
++ * ourselves: the waiter would never reach this poll. */
+ void
+ linux64_ipi_take(void)
+ {
+ 	unsigned int slot = linux64_cpu_slot();
+-
+-	if (__sync_fetch_and_and(&linux64_ipi_pending[slot], 0)) {
+-		/* XNU's IPI handler uses no saved-state pointer on the polling path. */
+-		i386_signal_cpu(cpu_number(), MP_CALL, SYNC);
+-		cpu_signal_handler(NULL);
+-	}
+-}
+-
+-/* Called by the x86 IRQ glue when the host delivered a device interrupt. */
++	cpu_data_t *cdp = current_cpu_datap();
++	unsigned int allowed = (1U << MP_TLB_FLUSH) | (1U << MP_CALL);
++
++	if ((!linux64_ipi_pending[slot] && !cdp->cpu_signals) ||
++	    !linux64_poll_enter(slot)) {
++		return;
++	}
++	(void)__atomic_exchange_n(&linux64_ipi_pending[slot], 0, __ATOMIC_ACQ_REL);
++	/* The stock NULL-state handler consumes one event at a time. Bound
++	 * requeued local work to avoid monopolizing a cooperative boundary. */
++	for (unsigned int i = 0; i < 16; i++) {
++		unsigned int signals = __atomic_load_n(&cdp->cpu_signals, __ATOMIC_ACQUIRE);
++		if (signals == 0) {
++			break;
++		}
++		if ((signals & ~allowed) != 0) {
++			panic("Linux64 unsupported local CPU signals: 0x%x", signals);
++		}
++		linux64_count(LINUX64_CTR_IPI);
++		(void)cpu_signal_handler(NULL);
++	}
++	if (cdp->cpu_signals != 0) {
++		__atomic_store_n(&linux64_ipi_pending[slot], 1, __ATOMIC_RELEASE);
++	}
++	linux64_poll_leave(slot);
++}
++
++/* Legacy entry point: only poll already-pending software work. There is
++ * no asynchronous hosted x86 interrupt injection yet. */
+ void
+ linux64_x86_ipi(void)
+ {
+-	linux64_count(LINUX64_CTR_IPI);
+ 	linux64_ipi_take();
+ }
+ 
+-/* Host timer injection: same path as rtclock's LAPIC timer interrupt. */
++/* Expire a due software deadline using XNU's generic timer path. No
++ * interrupted PC exists at a cooperative boundary (trace PC is zero), and
++ * rtclock_intr(NULL) is invalid because it dereferences the saved state. */
+ void
+ linux64_x86_timer(void)
+ {
+-	extern int rtclock_intr(x86_saved_state_t *regs);
+-
+-	linux64_count(LINUX64_CTR_RTCLOCK);
+-	(void)rtclock_intr(NULL);
++	extern boolean_t is_clock_configured;
++	extern uint64_t mach_absolute_time(void);
++	extern void timer_intr(int user_mode, uint64_t rip);
++	unsigned int slot = linux64_cpu_slot();
++	cpu_data_t *cdp = current_cpu_datap();
++	uint64_t deadline = cdp->lcpu.rtcPop;
++
++	if (!is_clock_configured || cdp->cpu_processor == NULL ||
++	    deadline == 0 || deadline == UINT64_MAX ||
++	    !linux64_poll_enter(slot)) {
++		return;
++	}
++	if (mach_absolute_time() >= deadline) {
++		linux64_count(LINUX64_CTR_RTCLOCK);
++		timer_intr(FALSE, 0);
++	}
++	linux64_poll_leave(slot);
+ }
+ 
+ static void
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -115,14 +115,17 @@
+ 	boolean_t do_process_pending_timers = FALSE;
+ 
+ 	/*
+-	 * LINUX64 (xnulinux): hosted, the CPU kext never loads and no LAPIC timer
+-	 * runs. Yield to the host until XNU's next deadline (or 1 ms), then feed
+-	 * back the due timer and any IPI as if the LAPIC had interrupted us.
++	 * Hosted idle is a cooperative Linux sleep, not a LAPIC interrupt.
++	 * Pass a bounded relative duration by value; never expose a guest
++	 * pending-word pointer to the host. A zero duration permits immediate
++	 * local work. Return with virtual interrupts enabled through the same
++	 * safe-point path as all other virtual-IF enables.
+ 	 */
+ 	if (linux64_hook) {
+ 		uint64_t deadline = my_cpu->lcpu.rtcPop;
+ 		uint64_t ns = NSEC_PER_MSEC;
+ 
++		(void) ml_set_interrupts_enabled(FALSE);
+ 		linux64_count(LINUX64_CTR_MACHINE_IDLE);
+ 		ctime = mach_absolute_time();
+ 		if (deadline != 0 && deadline != UINT64_MAX) {
+@@ -132,14 +135,12 @@
+ 				absolutetime_to_nanoseconds(deadline - ctime, &ns);
+ 			}
+ 		}
+-		linux64_call2(LINUX64_CALL_IDLE, ns,
+-		    (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]);
+-		if (my_cpu->lcpu.rtcPop != 0 && my_cpu->lcpu.rtcPop != UINT64_MAX &&
+-		    mach_absolute_time() >= my_cpu->lcpu.rtcPop) {
+-			linux64_x86_timer();
+-		}
+-		linux64_ipi_take();
+-		linux64_vint[linux64_cpu_slot()] = 1;
++		if (my_cpu->cpu_signals || linux64_ipi_pending[linux64_cpu_slot()]) {
++			ns = 0;
++		}
++		ns = MIN(ns, (uint64_t)NSEC_PER_SEC);
++		linux64_call2(LINUX64_CALL_IDLE, ns, 0);
++		(void) ml_set_interrupts_enabled(TRUE);
+ 		return;
+ 	}
+ 
