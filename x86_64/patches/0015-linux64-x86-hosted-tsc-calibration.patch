@@ -1,0 +1,79 @@
+diff --git a/osfmk/i386/tsc.c b/osfmk/i386/tsc.c
+--- a/osfmk/i386/tsc.c
++++ b/osfmk/i386/tsc.c
+@@ -62,6 +62,7 @@
+ #include <machine/commpage.h>
+ #include <sys/kdebug.h>
+ #include <pexpert/device_tree.h>
++#include <linux64/linux64_x86_64.h>
+ 
+ uint64_t        busFCvtt2n = 0;
+ uint64_t        busFCvtn2t = 0;
+@@ -132,6 +133,55 @@
+ }
+ 
+ /*
++ * In the hosted world the host delivers timer events and calibrates the TSC.
++ * There is no independent, guest-owned hardware bus timer. Express the
++ * compatibility bus conversions in the same virtual tick domain as TSC,
++ * as the native equal-frequency path does; do not infer a physical bus
++ * ratio from Apple-specific MSRs or invent an FSB clock.
++ */
++static boolean_t
++linux64_tsc_calibrate(uint64_t hz)
++{
++	if (hz < Mega || hz > 100 * Giga) {
++		return FALSE;
++	}
++
++	/* Q32 nanoseconds per tick and its reciprocal, exactly as in the
++	 * native equal-frequency path. Both divisors are nonzero in range. */
++	uint64_t t2n = ((1 * Giga) << 32) / hz;
++	uint64_t n2t = 0xFFFFFFFFFFFFFFFFULL / t2n;
++
++	tscFreq = busFreq = hz;
++	tscFCvtt2n = busFCvtt2n = t2n;
++	tscFCvtn2t = busFCvtn2t = n2t;
++	tscGranularity = bus2tsc = 1;
++	return TRUE;
++}
++
++static void
++linux64_tsc_init(void)
++{
++	DTEntry entry;
++	const void *value;
++	unsigned int size;
++	uint64_t hz;
++
++	/* Host publishes its calibrated TSC frequency in exact little-endian
++	 * Hz, not a nominal CPU frequency. DT property storage may be only
++	 * 32-bit aligned. Missing/malformed data is a boot error, not a cue
++	 * to try native MSRs on a non-native CPU. */
++	if (SecureDTLookupEntry(0, "/efi/platform", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "Linux64TSCFrequency", &value, &size) != kSuccess ||
++	    size != sizeof(hz) || value == NULL) {
++		panic("tsc_init: missing or malformed Linux64TSCFrequency");
++	}
++	__builtin_memcpy(&hz, value, sizeof(hz));
++	if (!linux64_tsc_calibrate(hz)) {
++		panic("tsc_init: Linux64TSCFrequency out of range");
++	}
++}
++
++/*
+  * Initialize the various conversion factors needed by code referencing
+  * the TSC.
+  */
+@@ -139,6 +189,11 @@
+ tsc_init(void)
+ {
+ 	boolean_t       N_by_2_bus_ratio = FALSE;
++
++	if (linux64_hook) {
++		linux64_tsc_init();
++		return;
++	}
+ 
+ 	if (cpuid_vmm_present()) {
+ 		kprintf("VMM vendor %s TSC frequency %u KHz bus frequency %u KHz\n",

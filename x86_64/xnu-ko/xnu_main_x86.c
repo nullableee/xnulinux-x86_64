@@ -26,6 +26,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/delay.h>
 #include <linux/random.h>
+#include <asm/tsc.h>
 
 MODULE_LICENSE("Proprietary");
 MODULE_DESCRIPTION("XNU x86_64 host loader (APSL-2.0)");
@@ -594,7 +595,8 @@ static int build_efi_map(u64_t total, u64_t pa_min)
  * PE_init_platform() needs /chosen:random-seed for early_random_init():
  * PE_get_random_seed() panics with "no random seed" if the property is
  * missing. The 64-byte seed matches BOOTLOADER_ENTROPY_REQUEST_SIZE on
- * x86_64.
+ * x86_64. Hosted tsc_init() also consumes Linux's calibrated TSC
+ * frequency (Hz) from /efi/platform:Linux64TSCFrequency.
  *
  * Layout (pexpert/pexpert/device_tree.h):
  *   DeviceTreeNode { nProperties, nChildren }
@@ -619,12 +621,61 @@ struct linux64_dt_chosen {
 	struct linux64_dt_seed_prop seed;
 };
 
+/* Device-tree property values are rounded to four bytes, not eight.
+ * Keep node names their actual padded widths and the frequency value
+ * byte-addressable: a uint64_t member could add unwanted padding. */
+struct linux64_dt_efi_name_prop {
+	char name[32];
+	u32_t length;
+	unsigned char value[4]; /* "efi\0" */
+};
+
+struct linux64_dt_platform_name_prop {
+	char name[32];
+	u32_t length;
+	unsigned char value[12]; /* "platform\0" + padding */
+};
+
+struct linux64_dt_frequency_prop {
+	char name[32];
+	u32_t length;
+	unsigned char value[8]; /* little-endian uint64_t Hz */
+};
+
+struct linux64_dt_platform {
+	u32_t n_properties;
+	u32_t n_children;
+	struct linux64_dt_platform_name_prop name;
+	struct linux64_dt_frequency_prop frequency;
+};
+
+struct linux64_dt_efi {
+	u32_t n_properties;
+	u32_t n_children;
+	struct linux64_dt_efi_name_prop name;
+	struct linux64_dt_platform platform;
+};
+
 struct linux64_dt_root {
 	u32_t n_properties;
 	u32_t n_children;
 	struct linux64_dt_name_prop name;
 	struct linux64_dt_chosen chosen;
+	struct linux64_dt_efi efi;
 };
+
+/* The SecureDT walker advances by 8-byte node headers and the 36-byte
+ * property headers plus their four-byte-rounded value lengths. */
+_Static_assert(offsetof(struct linux64_dt_root, chosen) == 52,
+    "root/chosen DT layout");
+_Static_assert(offsetof(struct linux64_dt_root, efi) == 204,
+    "chosen/efi DT layout");
+_Static_assert(offsetof(struct linux64_dt_root, efi.platform) == 252,
+    "efi/platform DT layout");
+_Static_assert(offsetof(struct linux64_dt_root, efi.platform.frequency.value) == 344,
+    "TSC frequency DT layout");
+_Static_assert(sizeof(struct linux64_dt_root) == 352,
+    "flattened device tree size");
 
 #define LINUX64_DT_SIZE sizeof(struct linux64_dt_root)
 
@@ -632,14 +683,28 @@ static int build_device_tree(u64_t pa_min)
 {
 	struct linux64_dt_root *dt;
 	struct linux64_dt_chosen *chosen;
+	struct linux64_dt_efi *efi;
+	struct linux64_dt_platform *platform;
+	unsigned int khz = READ_ONCE(tsc_khz);
+	u64_t hz = (u64_t)khz * 1000ULL;
+	__le64 hz_le = cpu_to_le64(hz);
+
+	/* Never estimate the TSC from CPU frequency, a fabricated FSB,
+	 * or an arbitrary model's MSRs. The Linux clock calibration is
+	 * authoritative in the shared hardware/virtual TSC domain. */
+	if (hz < 1000000ULL || hz > 100000000000ULL) {
+		pr_err("xnu86: unusable Linux calibrated TSC frequency (%u kHz)\n", khz);
+		return -EINVAL;
+	}
 
 	if (shared_alloc_above(pa_min, LINUX64_DT_SIZE,
 	    &mem.dt, &dt_backing))
 		return -ENOMEM;
 	dt = mem.dt.va;
+	memset(dt, 0, LINUX64_DT_SIZE);
 
 	dt->n_properties = 1;
-	dt->n_children = 1;
+	dt->n_children = 2;
 	memcpy(dt->name.name, "name", sizeof("name"));
 	dt->name.length = sizeof("root"); /* includes the NUL */
 	memcpy(dt->name.value, "root", sizeof("root"));
@@ -653,6 +718,26 @@ static int build_device_tree(u64_t pa_min)
 	memcpy(chosen->seed.name, "random-seed", sizeof("random-seed"));
 	chosen->seed.length = sizeof(chosen->seed.value);
 	get_random_bytes(chosen->seed.value, chosen->seed.length);
+
+	efi = &dt->efi;
+	efi->n_properties = 1;
+	efi->n_children = 1;
+	memcpy(efi->name.name, "name", sizeof("name"));
+	efi->name.length = sizeof("efi");
+	memcpy(efi->name.value, "efi", sizeof("efi"));
+
+	platform = &efi->platform;
+	platform->n_properties = 2;
+	platform->n_children = 0;
+	memcpy(platform->name.name, "name", sizeof("name"));
+	platform->name.length = sizeof("platform");
+	memcpy(platform->name.value, "platform", sizeof("platform"));
+	memcpy(platform->frequency.name, "Linux64TSCFrequency",
+	    sizeof("Linux64TSCFrequency"));
+	platform->frequency.length = sizeof(hz_le);
+	memcpy(platform->frequency.value, &hz_le, sizeof(hz_le));
+	pr_info("xnu86: hosted TSC frequency %llu Hz (Linux calibrated %u kHz)\n",
+	    (unsigned long long)hz, khz);
 
 	return 0;
 }
