@@ -1,0 +1,32 @@
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -885,6 +885,10 @@
+ }
+ 
+ #if DEVELOPMENT
++/* Debugger-only witness for the opt-in fixture, not a boot decision.
++ * The console may not drain before an external stop at vfs_mountroot. */
++volatile uint32_t linux64_smoke_ramdisk_verified = 0;
++
+ /* Explicit isolated smoke fixture ONLY. The host checks a generated 64KiB
+  * pattern before presenting it; this test independently reads its first and
+  * last sectors through actual bdevvp/specfs/buffer-cache strategy and checks
+@@ -937,6 +941,8 @@
+ 	if (error || close_error) {
+ 		panic("LINUX64 smoke disk: native sector proof failed (%d, %d)", error, close_error);
+ 	}
++	/* Both native sector comparisons and all cleanup have succeeded. */
++	linux64_smoke_ramdisk_verified = 1;
+ 	printf("LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)\n");
+ }
+ #endif
+@@ -949,6 +955,8 @@
+ 	dev_t dev;
+ #if DEVELOPMENT
+ 	boolean_t smoke;
++
++	linux64_smoke_ramdisk_verified = 0;
+ #endif
+ 
+ 	if (!linux64_hook) {

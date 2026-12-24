@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: APSL-2.0
-"""Compile actual 0031 guest mailbox and memory-device code in userspace.
+"""Compile actual 0031/0035 guest mailbox and memory-device code in userspace.
 Replay patch hunks against the supplied XNU checkout in memory. The host
 reply is a deterministic synthetic 64 KiB pattern, with two guarded aliases
 and inaccessible guest address during the mock world switch. Test actual
@@ -20,6 +20,7 @@ parser.add_argument("--source-root",type=Path,
     default=Path(os.environ.get("XNU_SOURCE_ROOT",str(Path.home()/"w/build/xnulinux-linux-cross/source"))))
 args=parser.parse_args()
 patch=next((root/"patches").glob("0031-*.patch")).read_text()
+witness_patch=(root/"patches/0035-linux64-x86-ramdisk-smoke-witness.patch").read_text()
 old=(root/"patches/0027-linux64-x86-bounded-host-replies.patch").read_text()
 def added_text(t):
     return "\n".join(l[1:] for l in t.splitlines() if l.startswith("+") and not l.startswith("+++"))
@@ -31,27 +32,28 @@ machine,n=re.subn(r"struct linux64_reply_page linux64_rng_bounce\n\s*__attribute
     '#define linux64_rng_bounce (*(struct linux64_reply_page *)guest_page)',machine)
 assert n==1
 
-def patch_part(path):
-    return patch.split(f"diff --git a/{path} b/{path}\n",1)[1].split("\ndiff --git ",1)[0]
+def patch_part(path,doc=patch):
+    return doc.split(f"diff --git a/{path} b/{path}\n",1)[1].split("\ndiff --git ",1)[0]
 
 machine += "\n"+added_text(patch_part("osfmk/i386/linux64_x86.c"))
 
 def replay(path):
     source=(args.source_root/path).read_text()
-    part=patch_part(path)
-    cursor=0
-    for hunk in re.split(r"^@@ .*? @@.*\n",part,flags=re.M)[1:]:
-        lines=hunk.splitlines(keepends=True)
-        before="".join(l[1:] for l in lines if l.startswith((" ","-")))
-        after="".join(l[1:] for l in lines if l.startswith((" ","+")))
-        # The last patch part may lack a trailing newline introduced by split.
-        if not before.endswith("\n"):
-            before+="\n";after+="\n"
-        at=source.index(before,cursor)
-        source=source[:at]+after+source[at+len(before):];cursor=at+len(after)
+    for doc in ((patch,witness_patch) if path=="bsd/dev/memdev.c" else (patch,)):
+        part=patch_part(path,doc);cursor=0
+        for hunk in re.split(r"^@@ .*? @@.*\n",part,flags=re.M)[1:]:
+            lines=hunk.splitlines(keepends=True)
+            before="".join(l[1:] for l in lines if l.startswith((" ","-")))
+            after="".join(l[1:] for l in lines if l.startswith((" ","+")))
+            # The last patch part may lack a trailing newline introduced by split.
+            if not before.endswith("\n"):
+                before+="\n";after+="\n"
+            at=source.index(before,cursor)
+            source=source[:at]+after+source[at+len(before):];cursor=at+len(after)
     return source
 
 memdev=replay("bsd/dev/memdev.c")
+witness=re.search(r"(?m)^volatile uint32_t linux64_smoke_ramdisk_verified = 0;$",memdev).group(0)
 # Keep all changed routines and unchanged native paths from the actual patched file.
 def function(name):
     m=re.search(r"(?m)^(?:static\s+)?(?:int|void|dev_t)\s*\n"+re.escape(name)+r"\(",memdev)
@@ -198,6 +200,7 @@ static void bcopy_phys(addr64_t a,addr64_t b,unsigned int n){(void)a;(void)b;(vo
 static void mapping_set_mod(ppnum_t pp){(void)pp;native_phys_ops++;abort();}
 static __unused int PE_parse_boot_argn(const char *name,void *arg,int size){assert(!strcmp(name,"linux64-smoke-ramdisk")&&!arg&&!size);return smoke_arg;}
 #if DEVELOPMENT
+/* WITNESS_DECL */
 struct vnode_fixture {dev_t dev;bool live;};
 typedef struct vnode_fixture *vnode_t;
 typedef struct buf *buf_t;
@@ -210,16 +213,16 @@ static bool proof_live,proof_invalid;
 static unsigned int proof_opens,proof_reads,proof_invalidates,proof_releases,proof_closes;
 static enum { PROOF_GOOD,PROOF_OPEN_FAIL,PROOF_BAD_BYTES,PROOF_SHORT,PROOF_BAD_COUNT,PROOF_NO_DATA,PROOF_NULL_BUF,PROOF_CLOSE_FAIL } proof_mode;
 static int bdevvp(dev_t dev,vnode_t *vp) {
-    assert(!proof_vnode.live&&!proof_live);proof_opens++;
+    assert(!proof_vnode.live&&!proof_live&&!linux64_smoke_ramdisk_verified);proof_opens++;
     if(proof_mode==PROOF_OPEN_FAIL){*vp=NULLVP;return EIO;}
     assert(!mdevopen(dev,FREAD,0,NULL));proof_vnode=(struct vnode_fixture){dev,true};*vp=&proof_vnode;return 0;
 }
 static int buf_meta_bread(vnode_t vp,daddr64_t sector,int n,void *cred,buf_t *bp) {
-    assert(vp==&proof_vnode&&vp->live&&!cred&&n==DEV_BSIZE&&!proof_live&&!proof_invalid);
+    assert(vp==&proof_vnode&&vp->live&&!cred&&n==DEV_BSIZE&&!proof_live&&!proof_invalid&&!linux64_smoke_ramdisk_verified);
     assert((proof_reads==0&&sector==0)||(proof_reads==1&&sector==127));proof_reads++;
     if(proof_mode==PROOF_NULL_BUF){*bp=NULL;return 0;}
     proof_buf=(struct buf){.dev=vp->dev,.blkno=sector,.count=DEV_BSIZE,.flags=B_READ,.dst=proof_data};proof_live=true;
-    mdevstrategy(&proof_buf);assert(proof_buf.done==1);*bp=&proof_buf;
+    mdevstrategy(&proof_buf);assert(proof_buf.done==1&&!linux64_smoke_ramdisk_verified);*bp=&proof_buf;
     if(proof_mode==PROOF_BAD_BYTES)proof_data[DEV_BSIZE-1]^=1;
     if(proof_mode==PROOF_SHORT)proof_buf.resid=1;
     if(proof_mode==PROOF_BAD_COUNT)proof_buf.count--;
@@ -229,17 +232,24 @@ static int buf_meta_bread(vnode_t vp,daddr64_t sector,int n,void *cred,buf_t *bp
 static uint32_t buf_resid(buf_t bp){return bp->resid;}
 static int buf_error(buf_t bp){return bp->error;}
 static uintptr_t buf_dataptr(buf_t bp){return (uintptr_t)bp->dst;}
-static void buf_markinvalid(buf_t bp){assert(bp==&proof_buf&&proof_live&&!proof_invalid);proof_invalid=true;proof_invalidates++;}
-static void buf_brelse(buf_t bp){assert(bp==&proof_buf&&proof_live&&proof_invalid);proof_live=proof_invalid=false;proof_releases++;}
+static void buf_markinvalid(buf_t bp){assert(bp==&proof_buf&&proof_live&&!proof_invalid&&!linux64_smoke_ramdisk_verified);proof_invalid=true;proof_invalidates++;}
+static void buf_brelse(buf_t bp){assert(bp==&proof_buf&&proof_live&&proof_invalid&&!linux64_smoke_ramdisk_verified);proof_live=proof_invalid=false;proof_releases++;}
 static void *vfs_context_kernel(void){return &proof_vnode;}
-static int vnode_close(vnode_t vp,int flags,void *ctx){assert(vp==&proof_vnode&&vp->live&&!proof_live&&flags==FREAD&&ctx==vp);vp->live=false;proof_closes++;return proof_mode==PROOF_CLOSE_FAIL?EIO:0;}
+static int vnode_close(vnode_t vp,int flags,void *ctx){assert(vp==&proof_vnode&&vp->live&&!proof_live&&flags==FREAD&&ctx==vp&&!linux64_smoke_ramdisk_verified);vp->live=false;proof_closes++;return proof_mode==PROOF_CLOSE_FAIL?EIO:0;}
 #endif
 /* Native source printf has Darwin's uint64_t formatting convention, not
  * the Linux fixture ABI. Suppress fixture boot chatter, not return codes. */
-static int test_log(const char *fmt,...){if(!strcmp(fmt,"LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)\n"))proof_passes++;return 0;}
+static int test_log(const char *fmt,...){if(!strcmp(fmt,"LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)\n")) {
+#if DEVELOPMENT
+    assert(linux64_smoke_ramdisk_verified==1&&proof_reads==2&&proof_invalidates==2&&proof_releases==2&&proof_closes==1&&!proof_vnode.live&&!proof_live);
+#else
+    abort();
+#endif
+    proof_passes++;
+}return 0;}
 #define printf test_log
 '''
-source=preamble+"\n"+machine+"\n"+memdefs+"\n"+functions+r'''
+source=preamble.replace("/* WITNESS_DECL */",witness)+"\n"+machine+"\n"+memdefs+"\n"+functions+r'''
 #undef printf
 static unsigned char expected_byte(uint64_t n){return (unsigned char)((n*37u+(n>>9)*11u+0x5au)&255u);}
 static int allzero(const void *p,size_t n){const unsigned char *q=p;while(n--)if(*q++)return 0;return 1;}
@@ -286,7 +296,7 @@ static void reset(unsigned int vif) {
     uiomoves=uiomove_fail_at=uiomove_partial=map_fail=unmap_fail=devfs_attempts=devfs_fail_at=devfs_removes=devfs_active=bdev_fail=cdev_fail=0;
     native_moves=native_phys_ops=0;smoke_arg=false;proof_passes=0;
 #if DEVELOPMENT
-    proof_vnode.live=proof_live=proof_invalid=false;proof_opens=proof_reads=proof_invalidates=proof_releases=proof_closes=0;proof_mode=PROOF_GOOD;
+    linux64_smoke_ramdisk_verified=0;proof_vnode.live=proof_live=proof_invalid=false;proof_opens=proof_reads=proof_invalidates=proof_releases=proof_closes=0;proof_mode=PROOF_GOOD;
 #endif
 }
 static void clean(void){assert(!linux64_reply_busy&&linux64_vint[0]==prior&&allzero(host_page,PG));}
@@ -375,17 +385,22 @@ int main(void) {
     // first and last sectors; all opened/returned native objects are closed
     // or invalidated/released even when the proof detects failure.
 #if DEVELOPMENT
-    reset(1);smoke_arg=true;d=make_disk();assert(proof_passes==1&&proof_opens==1&&proof_reads==2&&proof_invalidates==2&&proof_releases==2&&proof_closes==1);
+    reset(1);linux64_smoke_ramdisk_verified=1;d=make_disk();assert(!linux64_smoke_ramdisk_verified&&!proof_passes); // default discovery clears stale evidence
+    reset(1);linux64_smoke_ramdisk_verified=1;linux64_hook=0;assert(mdevadd_host()==(dev_t)-1&&!linux64_smoke_ramdisk_verified&&!calls);
+    reset(1);linux64_smoke_ramdisk_verified=1;smoke_arg=true;d=make_disk();assert(linux64_smoke_ramdisk_verified==1&&proof_passes==1&&proof_opens==1&&proof_reads==2&&proof_invalidates==2&&proof_releases==2&&proof_closes==1);
     assert(reads==2&&recorded_off[0]==0&&recorded_off[1]==DISK_BYTES-512&&recorded_len[0]==512&&recorded_len[1]==512);
     for(int pm=PROOF_OPEN_FAIL;pm<=PROOF_CLOSE_FAIL;pm++) {
-        reset(1);smoke_arg=true;proof_mode=pm;PANICS(mdevadd_host());assert(!proof_passes&&!proof_vnode.live&&!proof_live);
+        reset(1);linux64_smoke_ramdisk_verified=1;smoke_arg=true;proof_mode=pm;PANICS(mdevadd_host());assert(!linux64_smoke_ramdisk_verified&&!proof_passes&&!proof_vnode.live&&!proof_live);
         if(pm==PROOF_OPEN_FAIL)assert(!proof_reads&&!proof_closes);
         else if(pm==PROOF_NULL_BUF)assert(proof_reads==1&&!proof_invalidates&&!proof_releases&&proof_closes==1);
         else if(pm==PROOF_CLOSE_FAIL)assert(proof_reads==2&&proof_invalidates==2&&proof_releases==2&&proof_closes==1);
         else assert(proof_reads==1&&proof_invalidates==1&&proof_releases==1&&proof_closes==1);
     }
-    reset(1);smoke_arg=true;mode=FORCE_EINVAL;bad_on_call=3;PANICS(mdevadd_host());assert(proof_reads==2&&proof_invalidates==2&&proof_releases==2&&proof_closes==1&&!proof_passes);
-    reset(1);smoke_arg=true;media_size=0;PANICS(mdevadd_host());assert(!devfs_active&&!proof_opens&&!proof_passes);
+    reset(1);linux64_smoke_ramdisk_verified=1;smoke_arg=true;mode=FORCE_EINVAL;bad_on_call=3;PANICS(mdevadd_host());assert(proof_reads==2&&proof_invalidates==2&&proof_releases==2&&proof_closes==1&&!proof_passes&&!linux64_smoke_ramdisk_verified);
+    reset(1);linux64_smoke_ramdisk_verified=1;smoke_arg=true;media_size=0;PANICS(mdevadd_host());assert(!devfs_active&&!proof_opens&&!proof_passes&&!linux64_smoke_ramdisk_verified);
+    reset(1);linux64_smoke_ramdisk_verified=1;smoke_arg=true;devfs_fail_at=2;PANICS(mdevadd_host());assert(!devfs_active&&!proof_opens&&!proof_passes&&!linux64_smoke_ramdisk_verified);
+    reset(1);linux64_smoke_ramdisk_verified=1;smoke_arg=true;media_size=DISK_BYTES-1;PANICS(mdevadd_host());assert(!devfs_active&&!proof_opens&&!proof_passes&&!linux64_smoke_ramdisk_verified);
+    reset(1);linux64_smoke_ramdisk_verified=1;smoke_arg=true;media_size=DISK_BYTES/2;PANICS(mdevadd_host());assert(!proof_opens&&!proof_passes&&!linux64_smoke_ramdisk_verified);
 #endif
     // Native virtual RAM device behavior retained; it neither calls the
     // hosted mailbox nor gets read-only flags or fake memory reporting.
@@ -398,7 +413,7 @@ int main(void) {
     b=newbuf(d,0,512,B_READ);mdevstrategy(&b);assert(!b.error&&!b.resid&&b.done==1&&b.mapped==1&&b.unmapped==1&&!calls);
     memset(destination,0x36,512);b=newbuf(d,0,512,0);mdevstrategy(&b);assert(!b.error&&!b.resid&&b.done==1&&!memcmp(destination,native_ram,512)&&!calls&&!native_phys_ops);
     mdevremoveall();assert(!devfs_active&&!mdev[0].mdFlags);
-    puts("PASS: guest read-only 994/995 mailbox and cleanup, honest md device registration/ioctls, exact BSD raw/strategy residual/error/EOF, native RAM unaffected");return 0;
+    puts("PASS: guest read-only 994/995 mailbox and DEVELOPMENT witness cleanup, honest md device registration/ioctls, exact BSD raw/strategy residual/error/EOF, native RAM unaffected");return 0;
 }
 '''
 with tempfile.TemporaryDirectory(prefix="xnu-guest-ramdisk-") as temp:
@@ -409,3 +424,5 @@ with tempfile.TemporaryDirectory(prefix="xnu-guest-ramdisk-") as temp:
         subprocess.run([os.environ.get("CC","cc"),"-std=gnu11",f"-DDEVELOPMENT={development}","-O2","-Wall","-Wextra","-Werror","-Wno-sign-compare","-fsanitize=undefined",
             "-I",str(root/"include"),str(c),"-o",str(b)],check=True)
         subprocess.run([str(b)],check=True)
+        symbols=subprocess.check_output([os.environ.get("NM","nm"),"-g",str(b)],text=True)
+        assert bool(re.search(r"(?m)\blinux64_smoke_ramdisk_verified$",symbols))==bool(development), "witness must be DEVELOPMENT-only"

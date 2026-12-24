@@ -1,0 +1,248 @@
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -473,6 +473,132 @@
+ LCK_GRP_DECLARE(pmap_lck_grp, "pmap");
+ LCK_ATTR_DECLARE(pmap_lck_rw_attr, 0, LCK_ATTR_DEBUG | LCK_ATTR_RW_NO_SLEEP);
+ 
++/* macOS claims 128 GiB for zone VA alone, plus IOKit, compressor, IPC,
++ * and randomized pointer/data submaps. Keep a conservative supported
++ * minimum after bootstrap allocations instead of letting unsigned claim
++ * arithmetic underflow on an unexpectedly low bridge address. */
++#define LINUX64_MIN_ALLOCATOR_VA (256ULL * GB)
++
++/* The host map was checked when constructing Idle_PML4 and then by the
++ * host's live CR3 verifier; its actual mapped page addresses, not a Linux
++ * module-address guess, determine the native guest allocator ceiling.
++ * The remaining VA interval is still assigned by native kmem, with the
++ * same randomization. No page-table entry is changed or unmapped here. */
++static boolean_t
++linux64_kernel_va_limit(const linux64_host_map_t *map, vm_offset_t start,
++    vm_offset_t native_end, uint64_t ram_base, uint64_t kc_base,
++    uint64_t ram_end, vm_offset_t *out)
++{
++	const uint64_t static_size = (uint64_t)NKPT * PTE_PER_PAGE * PAGE_SIZE;
++	vm_offset_t limit;
++	unsigned int i, j;
++
++	if (map == NULL || out == NULL || map->count == 0 ||
++	    map->count > LINUX64_HOST_MAP_MAX || map->pad != 0 ||
++	    ram_base == 0 || ram_base >= kc_base || kc_base >= ram_end ||
++	    ((ram_base | ram_end) & I386_LPGMASK) != 0 ||
++	    ((kc_base | start) & PAGE_MASK) != 0 || ram_end > static_size ||
++	    start < KERNEL_BASE || start - KERNEL_BASE < kc_base ||
++	    start - KERNEL_BASE >= ram_end || native_end > VM_MAX_KERNEL_ADDRESS) {
++		return FALSE;
++	}
++	/* vm_page_bootstrap() truncates the native inclusive end before
++	 * handing kmem_init an exclusive, page-aligned upper limit. Use
++	 * that same convention even if no in-domain bridge is present. */
++	limit = trunc_page(native_end);
++	for (i = 0; i < map->count; i++) {
++		uint64_t va = map->va[i];
++		uint64_t pa = map->pa[i];
++
++		if (va < 0xffff800000000000ULL || va > UINT64_MAX - PAGE_SIZE ||
++		    (va & PAGE_MASK) != 0 || pa == 0 || (pa & ~PG_FRAME) != 0) {
++			return FALSE;
++		}
++		for (j = 0; j < i; j++) {
++			if (map->va[j] == va) {
++				return FALSE;
++			}
++		}
++		/* The only host-map entries within the owned arena can be
++		 * already-validated reserved metadata identities. They are
++		 * below virtual_avail, not allocatable guest space. */
++		if (pa >= ram_base && pa < ram_end) {
++			if (pa >= kc_base || va != KERNEL_BASE + pa || va >= start) {
++				return FALSE;
++			}
++			continue;
++		}
++		if (va >= KERNEL_BASE && va - KERNEL_BASE < static_size) {
++			return FALSE;
++		}
++		/* Linux vmalloc and other high canonical mappings may lie
++		 * outside the XNU allocation domain; no cap is needed there. */
++		if (va < VM_MIN_KERNEL_AND_KEXT_ADDRESS) {
++			continue;
++		}
++		/* Never silently leave an external page in the initial
++		 * reserved map: kext basement creation can overwrite there. */
++		if (va < start) {
++			return FALSE;
++		}
++		if (va < limit) {
++			/* Leave the entire containing 2 MiB region above the
++			 * cap, so no guest large-page mapping crosses a bridge. */
++			limit = va & ~I386_LPGMASK;
++		}
++	}
++	if (limit <= start || limit - start < LINUX64_MIN_ALLOCATOR_VA) {
++		return FALSE;
++	}
++	*out = limit;
++	return TRUE;
++}
++
++static vm_offset_t
++linux64_hosted_virtual_end(const boot_args *args, vm_offset_t start,
++    vm_offset_t native_end)
++{
++	const kernel_segment_command_t *hib;
++	uint64_t textva = (uintptr_t)&_mh_execute_header;
++	uint64_t ram_base, ram_end, delta, kc_base;
++	vm_offset_t limit;
++
++	/* Reconstruct precisely the owned arena and HIB physical base from
++	 * the loader's 0019 contract, without dereferencing any host-map PA.
++	 * kaddr is TEXT, not the beginning of the copied image. */
++	if (args == NULL || args->efiMode != kBootArgsEfiMode64 ||
++	    args->PhysicalMemorySize == 0 || args->bootMemSize < 8 * MB ||
++	    args->bootMemStart > UINT64_MAX - args->bootMemSize ||
++	    ((args->bootMemStart | args->bootMemSize) & PAGE_MASK) != 0 ||
++	    args->ksize == 0 ||
++	    round_page_64((uint64_t)args->kaddr + args->ksize) != args->bootMemStart ||
++	    start < KERNEL_BASE || start - KERNEL_BASE < args->bootMemStart ||
++	    start - KERNEL_BASE - args->bootMemStart > 8 * MB) {
++		panic("Invalid Linux64 allocator bootstrap RAM");
++	}
++	ram_end = args->bootMemStart + args->bootMemSize;
++	if (args->PhysicalMemorySize > ram_end) {
++		panic("Invalid Linux64 allocator arena size");
++	}
++	ram_base = ram_end - args->PhysicalMemorySize;
++	hib = getsegbynamefromheader(&_mh_execute_header, "__HIB");
++	if (hib == NULL || hib->vmaddr < KERNEL_BASE || hib->vmaddr >= textva ||
++	    hib->vmsize == 0 || ((hib->vmaddr | textva | args->kaddr) & PAGE_MASK) != 0) {
++		panic("Invalid Linux64 allocator HIB");
++	}
++	delta = textva - hib->vmaddr;
++	if (hib->vmsize > delta || args->kaddr < delta) {
++		panic("Invalid Linux64 allocator image offset");
++	}
++	kc_base = args->kaddr - delta;
++	if (kc_base >= args->bootMemStart ||
++	    !linux64_kernel_va_limit(&args->host_map, start, native_end,
++	    ram_base, kc_base, ram_end, &limit)) {
++		panic("Linux64 host mappings leave no safe kernel allocator range");
++	}
++	return limit;
++}
++
+ /*
+  *	Bootstrap the system enough to run with virtual memory.
+  *	Map the kernel's code and data, and allocate the system page table.
+@@ -517,6 +643,16 @@
+ 
+ 	virtual_avail = (vm_offset_t)(VM_MIN_KERNEL_ADDRESS) + (vm_offset_t)first_avail;
+ 	virtual_end = (vm_offset_t)(VM_MAX_KERNEL_ADDRESS);
++	if (linux64_hook) {
++		/* vm_last_addr and VM_MAX_KERNEL_ADDRESS describe the native
++		 * canonical architecture, not the allocatable portion. Preserve
++		 * them (native EFI32 also changes only virtual_end). The early
++		 * allocator and kmem_init consume this separate exclusive cap. */
++		virtual_end = linux64_hosted_virtual_end(PE_state.bootArgs,
++		    virtual_avail, virtual_end);
++		printf("LINUX64: kernel allocator range [0x%lx,0x%lx) excludes host mappings\n",
++		    (unsigned long)virtual_avail, (unsigned long)virtual_end);
++	}
+ 
+ 	if (!PE_parse_boot_argn("npvhash", &npvhashmask, sizeof(npvhashmask))) {
+ 		npvhashmask = ((NPVHASHBUCKETS) << pmap_scale_shift()) - 1;
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -113,6 +113,7 @@
+ 
+ #if defined (__x86_64__)
+ #include <i386/misc_protos.h>
++#include <linux64/linux64_x86_64.h>
+ #endif
+ 
+ #if CONFIG_SPTM
+@@ -2461,11 +2462,27 @@
+ 	 * address if the size is big enough to back with at least 1 large page.
+ 	 */
+ #if defined(__x86_64__)
++	/* Preserve the hosted pmap_bootstrap allocator ceiling even during
++	 * early steals, before kernel_map exists. Check before alignment so
++	 * alignment cannot wrap, and again for the exact aligned extent.
++	 * Reserve the same 256 GiB headroom for the subsequent native claims. */
++	if (linux64_hook && (virtual_space_start >= virtual_space_end ||
++	    virtual_space_end - virtual_space_start < 256ULL * GB ||
++	    size > virtual_space_end - virtual_space_start - 256ULL * GB)) {
++		panic("Linux64 early steal exceeds safe allocator range");
++	}
+ 	if (size >= I386_LPGBYTES) {
+ 		virtual_space_start = ((virtual_space_start + I386_LPGMASK) & ~I386_LPGMASK);
+ 	}
+ #endif
+ 	virtual_space_start = (virtual_space_start + (alignment - 1)) & ~(alignment - 1);
++#if defined(__x86_64__)
++	if (linux64_hook && (virtual_space_start >= virtual_space_end ||
++	    virtual_space_end - virtual_space_start < 256ULL * GB ||
++	    size > virtual_space_end - virtual_space_start - 256ULL * GB)) {
++		panic("Linux64 aligned early steal exceeds safe allocator range");
++	}
++#endif
+ 	addr = virtual_space_start;
+ 	virtual_space_start += size;
+ 
+diff --git a/osfmk/i386/io_map.c b/osfmk/i386/io_map.c
+--- a/osfmk/i386/io_map.c
++++ b/osfmk/i386/io_map.c
+@@ -60,9 +60,11 @@
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_map_xnu.h>
+ #include <i386/pmap.h>
++#include <kern/debug.h>
++#include <linux64/linux64_x86_64.h>
+ #include <san/kasan.h>
+ 
+-extern vm_offset_t virtual_avail;
++extern vm_offset_t virtual_avail, virtual_end;
+ 
+ /*
+  * Allocate and map memory for devices that may need to be mapped before
+@@ -77,9 +79,15 @@
+ 	bool                    unmappable)
+ {
+ 	vm_offset_t start_offset = phys_addr - trunc_page(phys_addr);
+-	vm_offset_t alloc_size   = round_page(size + start_offset);
++	vm_offset_t alloc_size;
+ 	vm_offset_t start;
+ 
++	if (linux64_hook && startup_phase < STARTUP_SUB_KMEM &&
++	    (size == 0 || size > UINT64_MAX - start_offset ||
++	    size + start_offset > UINT64_MAX - PAGE_MASK)) {
++		panic("Linux64 early IO mapping size overflow");
++	}
++	alloc_size = round_page(size + start_offset);
+ 	phys_addr = trunc_page(phys_addr);
+ 
+ 	if (startup_phase < STARTUP_SUB_KMEM) {
+@@ -87,7 +95,21 @@
+ 		 * VM is not initialized.  Grab memory.
+ 		 */
+ 		start = virtual_avail;
+-		virtual_avail += round_page(size);
++		if (linux64_hook) {
++			/* Reserve the entire mapped span (including a possible
++			 * physical start offset), not just the requested size.
++			 * Protect the hosted exclusive cap and the same headroom
++			 * as the pmap_bootstrap and early steal checks. */
++			if ((start & PAGE_MASK) != 0 || alloc_size == 0 ||
++			    start >= virtual_end || virtual_end - start < 256ULL * GB ||
++			    alloc_size > virtual_end - start - 256ULL * GB ||
++			    alloc_size > UINT64_MAX - phys_addr) {
++				panic("Linux64 early IO mapping exceeds safe allocator range");
++			}
++			virtual_avail += alloc_size;
++		} else {
++			virtual_avail += round_page(size);
++		}
+ 
+ 		pmap_map_bd(start, phys_addr, phys_addr + alloc_size, prot, flags);
+ #if KASAN

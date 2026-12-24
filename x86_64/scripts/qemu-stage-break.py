@@ -27,6 +27,7 @@ MARKERS = {
     "XNUSTAGE:EXPECTATION_FAILED": False,
 }
 RAMDISK_SYMBOL = "_vfs_mountroot"
+RAMDISK_WITNESS = "_linux64_smoke_ramdisk_verified"
 RAMDISK_FILE = "lib/firmware/xnulinux-smoke-ramdisk.bin"
 RAMDISK_MARKER = "xnulinux-smoke-ramdisk"
 RAMDISK_ENTRIES = {"dev", "proc", "sys", "home", "home/spotlight", "dev/console", "init",
@@ -35,7 +36,7 @@ RAMDISK_ENTRIES = {"dev", "proc", "sys", "home", "home/spotlight", "dev/console"
 SECTOR_PROOF = "xnu log: LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)"
 ROOT_SELECTION = re.compile(r"^xnu log: BSD root: md0, major ([0-9]{1,3}), minor 0$")
 RAMDISK_FAILURE = re.compile(r"(?i)(?:\bLINUX64: unhandled\b|\bxnu(?::| log:)\s*panic:|"
-    r"Kernel panic - not syncing:|LINUX64 smoke disk: .*failed|bounded (?:AES|RANDOM|WALLCLOCK|RAMDISK) rejected|"
+    r"Kernel panic - not syncing:|LINUX64 smoke disk:|bounded (?:AES|RANDOM|WALLCLOCK|RAMDISK) rejected|"
     r"real_file_relay_capped|XNUSMOKE:REAL_LOAD_RETURN|xnu86: vstart returned\s+(?:-|[1-9])|"
     r"setconf: IOFindBSDRoot returned an error|Still waiting for root device|\bTriple fault\b)")
 
@@ -100,6 +101,22 @@ def select_stage_mode(ramdisk_fixture, symbol):
     return "--real", symbol or "_i386_vm_init"
 
 
+def validate_ramdisk_addresses(ramdisk):
+    require(len(ramdisk)==4,"missing guest ramdisk observation addresses")
+    dev,vnode,rootdevice,verified=ramdisk
+    spans=sorted(((dev,4),(vnode,8),(rootdevice,4),(verified,4)))
+    require(all(BASE<=a<=END-w and a%w==0 for a,w in spans) and
+            all(a+w<=b for (a,w),(b,_) in zip(spans,spans[1:])),
+            "invalid guest ramdisk observation addresses")
+    return ramdisk
+
+
+def resolve_ramdisk_addresses(symbols):
+    return validate_ramdisk_addresses((parse_read("_rootdev",symbols,4)[1],
+        parse_read("_rootvnode",symbols,8)[1],parse_read("_rootdevice",symbols,4)[1],
+        parse_read(RAMDISK_WITNESS,symbols,4)[1]))
+
+
 def check_ramdisk_initramfs(path, expected):
     """Check exact names and original generated read-only bytes; no host
     disk path, extraction or block-device access. Re-hash archived XNU."""
@@ -152,31 +169,64 @@ def check_ramdisk_initramfs(path, expected):
             pad()
 
 
+DISK_UPCALL = re.compile(r"^\[\s*[0-9]+\.[0-9]{6}\]\[\s*T[0-9]+\] upcall: call=(99[45]) a1=0x([0-9a-f]+) a2=0x([0-9a-f]+) preempt=0x0 nmi=0 irqoff=0$")
+
+
 def ramdisk_stage_evidence(serial_text, debugger_text):
-    """Fail closed if any sector proof/root selection evidence is absent.
-    A successful result explicitly means the root device is selected but
-    vfs_mountroot has not executed; asynchronous missing logs are incomplete,
-    never grounds to resume the mount."""
+    """Require the real fixture, synchronous scalar reads, and stopped guest
+    completion witness. The guest log ring may not drain before an all-stop
+    hardware breakpoint, so native text is corroboration only. Never resume
+    the mount or accept human-readable text instead of the direct witness.
+    """
     lines=serial_text.splitlines()
     require(not any(RAMDISK_FAILURE.search(line) or re.search(r"\bdropped=[1-9][0-9]*\s*$",line) for line in lines),
             "guest failure, contradictory root state or dropped trace in ramdisk stage")
     begin=[i for i,line in enumerate(lines) if line=="XNUSMOKE:REAL_DISK_FIXTURE_BEGIN"]
-    proof=[i for i,line in enumerate(lines) if line==SECTOR_PROOF]
-    roots=[(i,ROOT_SELECTION.fullmatch(line)) for i,line in enumerate(lines) if ROOT_SELECTION.fullmatch(line)]
-    require(len(begin)==len(proof)==len(roots)==1 and begin[0] < proof[0] < roots[0][0],
-            "missing/duplicate/out-of-order fixture, sector proof or native md0 selection marker")
-    major=int(roots[0][1].group(1))
-    require(0 < major < 255, "invalid native md0 device major")
-    any_roots=[line for line in lines if line.startswith("xnu log: BSD root:")]
-    require(len(any_roots)==1, "contradictory alternative BSD root selection")
-    # These are explicit numeric observations emitted at the proven hardware
-    # breakpoint, not a string inferred from mutable log text alone.
-    devs=re.findall(r"^XNUSTAGE:RAMDISK_ROOTDEV 0x([0-9a-fA-F]{8})$",debugger_text,re.M)
-    vnodes=re.findall(r"^XNUSTAGE:RAMDISK_ROOTVNODE 0x([0-9a-fA-F]{16})$",debugger_text,re.M)
-    require(len(devs)==len(vnodes)==1 and int(devs[0],16)==major<<24 and int(vnodes[0],16)==0,
-            "guest rootdev/rootvnode observation contradicts native md0 selection/pre-mount state")
-    return {"sector_proof_bytes":1024,"root":"md0","major":major,"minor":0,
-            "rootdev":int(devs[0],16),"rootvnode":0,"before_mount":True}
+    require(len(begin)==1,"missing/duplicate fixture begin marker")
+    calls=[]
+    for i,line in enumerate(lines):
+        if re.search(r"\bupcall: call=99[45](?:\s|$)",line) and line.startswith("["):
+            match=DISK_UPCALL.fullmatch(line)
+            require(match is not None,"malformed host RAMDISK scalar trace")
+            calls.append((i,int(match[1]),int(match[2],16),int(match[3],16)))
+    require([call[1:] for call in calls]==[(995,8,0),(994,0,512),(994,65024,512)] and begin[0]<calls[0][0],
+            "missing, malformed, duplicate or out-of-order host size/first/last sector reads")
+
+    def observation(name,width):
+        values=[]
+        for line in debugger_text.splitlines():
+            # A malformed or duplicate printed observation is not a valid
+            # witness, even if a separate exact line claims success.
+            if re.match(re.escape(name)+r"(?:\s|$)",line):
+                match=re.fullmatch(re.escape(name)+rf" 0x([0-9a-fA-F]{{{width}}})",line)
+                require(match is not None,"malformed debugger observation: "+name)
+                values.append(int(match[1],16))
+        require(len(values)==1,"missing/duplicate debugger observation: "+name)
+        return values[0]
+
+    markers=[line.strip() for line in debugger_text.splitlines() if line.strip() in MARKERS]
+    require(markers==["XNUSTAGE:BREAKPOINT_REACHED"],"missing or contradictory stopped-breakpoint verdict")
+    verified=observation("XNUSTAGE:RAMDISK_VERIFIED",8)
+    rootdevice=observation("XNUSTAGE:RAMDISK_ROOTDEVICE",8)
+    rootdev=observation("XNUSTAGE:RAMDISK_ROOTDEV",8)
+    rootvnode=observation("XNUSTAGE:RAMDISK_ROOTVNODE",16)
+    major=rootdev>>24
+    require(verified==1 and rootdevice==0x0030646d and 0<major<255 and rootdev&0xffffff==0 and rootvnode==0,
+            "native sector-comparison witness or md0 pre-mount root state not proven")
+
+    proof=[i for i,line in enumerate(lines) if line.startswith("xnu log: LINUX64: native md0 read-only first/last sector proof")]
+    require(len(proof)<=1 and (not proof or (lines[proof[0]]==SECTOR_PROOF and proof[0]>calls[-1][0])),
+            "contradictory/duplicate/out-of-order native sector proof log")
+    roots=[i for i,line in enumerate(lines) if line.startswith("xnu log: BSD root:")]
+    require(len(roots)<=1,"contradictory/duplicate BSD root log")
+    if roots:
+        match=ROOT_SELECTION.fullmatch(lines[roots[0]])
+        require(match is not None and int(match[1])==major and roots[0]>(proof[0] if proof else calls[-1][0]),
+                "native root log contradicts stopped md0 state or sector order")
+    return {"sector_proof_bytes":1024,"proof_symbol":RAMDISK_WITNESS,"proof_value":verified,
+            "host_reads":[{"offset":call[2],"length":call[3]} for call in calls[1:]],
+            "sector_log_seen":bool(proof),"root_log_seen":bool(roots),"root":"md0","major":major,"minor":0,
+            "rootdev":rootdev,"rootvnode":rootvnode,"before_mount":True}
 
 
 def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None):
@@ -195,10 +245,12 @@ def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None):
         lines += [f"  x/wx 0x{a:x}", f"  if *(unsigned int*)0x{a:x} != {v}",
                   "    set $xnustage_ok = 0", "  end"]
     if ramdisk is not None:
-        dev, vnode = ramdisk
-        require(BASE <= dev <= END-4 and dev%4==0 and BASE<=vnode<=END-8 and vnode%8==0,
-                "invalid guest ramdisk observation addresses")
+        dev, vnode, rootdevice, verified = validate_ramdisk_addresses(ramdisk)
         lines += ["  if $cs != 8", "    set $xnustage_ok = 0", "  end",
+                  f"  if *(unsigned int*)0x{verified:x} != 1", "    set $xnustage_ok = 0", "  end",
+                  f"  if *(unsigned int*)0x{rootdevice:x} != 0x0030646d", "    set $xnustage_ok = 0", "  end",
+                  f'  printf "XNUSTAGE:RAMDISK_VERIFIED 0x%08x\\n", *(unsigned int*)0x{verified:x}',
+                  f'  printf "XNUSTAGE:RAMDISK_ROOTDEVICE 0x%08x\\n", *(unsigned int*)0x{rootdevice:x}',
                   f'  printf "XNUSTAGE:RAMDISK_ROOTDEV 0x%08x\\n", *(unsigned int*)0x{dev:x}',
                   f'  printf "XNUSTAGE:RAMDISK_ROOTVNODE 0x%016llx\\n", *(unsigned long long*)0x{vnode:x}']
     lines += ["  if $xnustage_ok", r"    echo \nXNUSTAGE:BREAKPOINT_REACHED\n",
@@ -367,10 +419,11 @@ def main():
     ramdisk = None
     if opts.ramdisk_fixture:
         expectations.append(parse_expect("_rootdevice=0x0030646d", symbols)) # "md0\0" little-endian
-        ramdisk=(parse_read("_rootdev",symbols,4)[1],parse_read("_rootvnode",symbols,8)[1])
+        expectations.append(parse_expect(RAMDISK_WITNESS+"=1",symbols))
+        ramdisk=resolve_ramdisk_addresses(symbols)
     reads = ([parse_read(spec, symbols, 4) for spec in opts.read_u32] +
              [parse_read(spec, symbols, 8) for spec in opts.read_u64])
-    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) + (12 if ramdisk else 0) <= 4096,
+    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) + (20 if ramdisk else 0) <= 4096,
             "guest observation exceeds 4096 total bytes")
     print(f"Breakpoint: {opts.symbol}=0x{addr:x}", flush=True)
     for spec, a, width, count in reads:

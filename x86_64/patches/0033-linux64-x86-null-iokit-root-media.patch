@@ -1,0 +1,89 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -68,6 +68,9 @@
+ #include <string.h>
+ 
+ #include <machine/pal_routines.h>
++#if defined(__x86_64__)
++#include <linux64/linux64.h>
++#endif
+ 
+ #define LOG kprintf
+ //#define LOG IOLog
+@@ -5396,7 +5399,13 @@
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++#if defined(__x86_64__)
++	// A hosted non-IOKit root (such as md0) need not have loaded IOMedia.
++	const bool hostedNullParent = linux64_hook && !parent;
++	assert(iomediaClass || hostedNullParent);
++#else
+ 	assert(iomediaClass);
++#endif
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+@@ -5408,6 +5417,16 @@
+ 	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
+ 
+ 	if (wasHiding) {
++#if defined(__x86_64__)
++		if (hostedNullParent && !iomediaClass) {
++			// Recheck after unhiding under the notification lock. A class
++			// registered later will see the normal (unhidden) match state.
++			iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++			if (!iomediaClass) {
++				return;
++			}
++		}
++#endif
+ 		iomediaClass->applyToInstances(publishHiddenMediaApplier, &ctx);
+ 	}
+ 	if (ctx.services) {
+@@ -5448,14 +5467,22 @@
+ 	const OSMetaClass * ioblockstoragedriverClass;
+ 	bool unhide;
+ 
+-	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
+-	assert(ioblockstoragedriverClass);
+-
+-	while (root) {
+-		if (root->metaCast(ioblockstoragedriverClass)) {
+-			break;
+-		}
+-		root = root->getProvider();
++#if defined(__x86_64__)
++	// With an actual non-IOKit root there is no provider chain to inspect.
++	const bool hostedNullRoot = linux64_hook && !root;
++#else
++	const bool hostedNullRoot = false;
++#endif
++	if (!hostedNullRoot) {
++		ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
++		assert(ioblockstoragedriverClass);
++
++		while (root) {
++			if (root->metaCast(ioblockstoragedriverClass)) {
++				break;
++			}
++			root = root->getProvider();
++		}
+ 	}
+ 
+ 	LOCKWRITENOTIFY();
+@@ -5469,6 +5496,13 @@
+ 		if (root) {
+ 			root->addPMDriverClass(kIOPMDriverClassStorage);
+ 		}
++#if defined(__x86_64__)
++		else if (linux64_hook && !hostedNullRoot) {
++			// A supplied provider chain still requires the native media
++			// classes, even when it did not resolve to a block driver.
++			assert(OSMetaClass::getMetaClassWithName(gIOMediaKey));
++		}
++#endif
+ 		publishHiddenMedia(root);
+ 	}
+ }

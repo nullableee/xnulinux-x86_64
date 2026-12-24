@@ -1,0 +1,36 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5402,6 +5402,9 @@
+ #if defined(__x86_64__)
+ 	// A hosted non-IOKit root (such as md0) need not have loaded IOMedia.
+ 	const bool hostedNullParent = linux64_hook && !parent;
++	if (linux64_hook && parent && !iomediaClass) {
++		panic("linux64: IOMedia class required for non-null media parent");
++	}
+ 	assert(iomediaClass || hostedNullParent);
+ #else
+ 	assert(iomediaClass);
+@@ -5475,6 +5478,11 @@
+ #endif
+ 	if (!hostedNullRoot) {
+ 		ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
++#if defined(__x86_64__)
++		if (linux64_hook && !ioblockstoragedriverClass) {
++			panic("linux64: IOBlockStorageDriver class required for non-null root");
++		}
++#endif
+ 		assert(ioblockstoragedriverClass);
+ 
+ 		while (root) {
+@@ -5500,7 +5508,9 @@
+ 		else if (linux64_hook && !hostedNullRoot) {
+ 			// A supplied provider chain still requires the native media
+ 			// classes, even when it did not resolve to a block driver.
+-			assert(OSMetaClass::getMetaClassWithName(gIOMediaKey));
++			if (!OSMetaClass::getMetaClassWithName(gIOMediaKey)) {
++				panic("linux64: IOMedia class required for non-null root");
++			}
+ 		}
+ #endif
+ 		publishHiddenMedia(root);

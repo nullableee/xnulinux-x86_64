@@ -523,6 +523,25 @@ randomized IOKit pageable map `[0xfffffffeffffe000,0xffffffffffffe000)`
 allocator до рандомизации, не ослаблять проверку. Ни root mount,
 ни userland ещё не доказаны.
 
+## Проверенный этап 24 декабря 2026, 18:17 UTC
+
+0032 вычисляет границу native kernel allocator по подтверждённым
+host-map VA; исключаются мосты Linux, native архитектурные пределы
+не изменены. 36,864 randomized native claim layouts и ограничения
+ранних выделений прошли независимые тесты. 0033/0034 сохраняют штатные
+переходы IOKit для настоящего null root media и обязательную проверку
+классов для ненулевого root даже без assertions. 0035 добавляет
+DEVELOPMENT-only witness, равный 1 исключительно после обоих
+реальных sector checks и успешного cleanup. Kernel SHA256
+`fcf5015d2b6bb7dd3d6c4cc1d6362aedc1398acf6ccbf712b08625ac3100d926`:
+реальные `995`, `994(offset0,512)`, `994(offset0xfe00,512)`; точка
+`_vfs_mountroot` достигнута аппаратным breakpoint. GDB проверил
+`_linux64_smoke_ramdisk_verified=1`, `rootdevice=md0`, `rootdev=0x01000000`,
+`rootvnode=0`, один BSP; QMP подтвердил отсутствие block media,
+изолированная QEMU выключена при all-stop до монтирования.
+Это подтверждённый конец поиска root-device, **не** успешно
+смонтированная ФС и не запуск macOS userland.
+
 ## Что ещё не работает
 
 - Хост-вызовы диска и ramdisk (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`,

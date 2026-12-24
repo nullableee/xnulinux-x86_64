@@ -30,8 +30,11 @@ class StageBreak(unittest.TestCase):
         self.assertEqual(stage.select_stage_mode(True,"_vfs_mountroot"),("--real-ramdisk","_vfs_mountroot"))
         with self.assertRaises(RuntimeError): stage.select_stage_mode(True,"_bsd_init")
         code=stage.gdb_commands(Path("/tmp/example/gdb.sock"),0xffffff8000400000,[],
-                ramdisk=(0xffffff8000500000,0xffffff8000501000))
+                ramdisk=(0xffffff8000500000,0xffffff8000501000,0xffffff8000502000,0xffffff8000503000))
         self.assertIn("if $cs != 8",code)
+        self.assertIn("if *(unsigned int*)0xffffff8000503000 != 1",code)
+        self.assertIn('printf "XNUSTAGE:RAMDISK_VERIFIED 0x%08x\\n", *(unsigned int*)0xffffff8000503000',code)
+        self.assertIn('printf "XNUSTAGE:RAMDISK_ROOTDEVICE 0x%08x\\n", *(unsigned int*)0xffffff8000502000',code)
         self.assertIn('printf "XNUSTAGE:RAMDISK_ROOTDEV 0x%08x\\n", *(unsigned int*)0xffffff8000500000',code)
         self.assertIn('printf "XNUSTAGE:RAMDISK_ROOTVNODE 0x%016llx\\n", *(unsigned long long*)0xffffff8000501000',code)
         self.assertEqual(code.splitlines().count("continue"),1)
@@ -39,24 +42,65 @@ class StageBreak(unittest.TestCase):
         self.assertNotIn("quit",code)
         with self.assertRaises(RuntimeError): stage.gdb_commands(Path("/tmp/example/gdb.sock"),0xffffff8000400000,[],ramdisk=(0,8))
 
+    def test_ramdisk_symbol_geometry(self):
+        vals=(0xffffff8000500000,0xffffff8000501000,0xffffff8000502000,0xffffff8000503000)
+        syms=stage.symbol_map("\n".join(f"{name} B {a:x} 0" for name,a in
+                    zip(("_rootdev","_rootvnode","_rootdevice",stage.RAMDISK_WITNESS),vals)))
+        self.assertEqual(stage.resolve_ramdisk_addresses(syms),vals)
+        for invalid in ({**syms,stage.RAMDISK_WITNESS:[]},
+                        {**syms,stage.RAMDISK_WITNESS:[("B",vals[3]),("B",vals[3]+4)]},
+                        {**syms,stage.RAMDISK_WITNESS:[("T",vals[3])]},
+                        {**syms,stage.RAMDISK_WITNESS:[("B",vals[3]+1)]},
+                        {**syms,stage.RAMDISK_WITNESS:[("B",vals[1]+4)]}):
+            with self.assertRaises(RuntimeError): stage.resolve_ramdisk_addresses(invalid)
+
     def test_ramdisk_pre_mount_verdict(self):
-        log=["XNUSMOKE:REAL_DISK_FIXTURE_BEGIN",stage.SECTOR_PROOF,"xnu log: BSD root: md0, major 27, minor 0"]
-        debug="XNUSTAGE:RAMDISK_ROOTDEV 0x1b000000\nXNUSTAGE:RAMDISK_ROOTVNODE 0x0000000000000000\n"
-        witness=stage.ramdisk_stage_evidence("\n".join(log),debug)
-        self.assertEqual(witness["major"],27)
-        self.assertEqual(witness["rootdev"],0x1b000000)
-        self.assertEqual(witness["sector_proof_bytes"],1024)
-        self.assertTrue(witness["before_mount"])
+        # Actual host trace shape from the 0032+0033 all-stop case, where
+        # guest's asynchronous proof/root messages had not drained yet.
+        log=["XNUSMOKE:REAL_DISK_FIXTURE_BEGIN",
+             "[   63.817812][    T1] upcall: call=995 a1=0x8 a2=0x0 preempt=0x0 nmi=0 irqoff=0",
+             "[   63.822225][    T1] upcall: call=994 a1=0x0 a2=0x200 preempt=0x0 nmi=0 irqoff=0",
+             "[   63.823230][    T1] upcall: call=994 a1=0xfe00 a2=0x200 preempt=0x0 nmi=0 irqoff=0"]
+        direct=["XNUSTAGE:RAMDISK_VERIFIED 0x00000001","XNUSTAGE:RAMDISK_ROOTDEVICE 0x0030646d",
+                "XNUSTAGE:RAMDISK_ROOTDEV 0x01000000","XNUSTAGE:RAMDISK_ROOTVNODE 0x0000000000000000",
+                "XNUSTAGE:BREAKPOINT_REACHED"]
+        debug="\n".join(direct)
+        rootlog="xnu log: BSD root: md0, major 1, minor 0"
+        for optional in ([],[stage.SECTOR_PROOF],[rootlog],[stage.SECTOR_PROOF,rootlog]):
+            witness=stage.ramdisk_stage_evidence("\n".join(log+optional),debug)
+            self.assertEqual(witness["major"],1)
+            self.assertEqual(witness["rootdev"],0x01000000)
+            self.assertEqual(witness["sector_proof_bytes"],1024)
+            self.assertEqual(witness["proof_symbol"],stage.RAMDISK_WITNESS)
+            self.assertEqual(witness["proof_value"],1)
+            self.assertEqual(witness["host_reads"],[{"offset":0,"length":512},{"offset":65024,"length":512}])
+            self.assertEqual(witness["sector_log_seen"],stage.SECTOR_PROOF in optional)
+            self.assertEqual(witness["root_log_seen"],rootlog in optional)
+            self.assertTrue(witness["before_mount"])
         for i in range(len(log)):
-            with self.assertRaises(RuntimeError): stage.ramdisk_stage_evidence("\n".join(log[:i]+log[i+1:]),debug)
-        for changed in (log[::-1], log+[log[1]], log+["xnu log: BSD root: disk0, major 4, minor 0"],
+            with self.assertRaises(RuntimeError): stage.ramdisk_stage_evidence("\n".join(log[:i]+log[i+1:]+[stage.SECTOR_PROOF,rootlog]),debug)
+        for changed in (log[::-1], log+[log[1]], log+[log[2]], log+[log[3]],
+                        log[:2]+[log[3],log[2]],log[:3]+[log[3].replace("0xfe00","0xfd00")],
+                        log[:3]+[log[3].replace("0x200","0x201")],log[:3]+[log[3].replace("nmi=0","nmi=1")],
+                        log[:3]+[log[3].replace("[    T1]","")],log+[stage.SECTOR_PROOF,stage.SECTOR_PROOF],
+                        log+[rootlog,stage.SECTOR_PROOF],log+[rootlog,rootlog],
+                        log+["xnu log: LINUX64: native md0 read-only first/last sector proof FAIL"],
+                        log+["xnu log: BSD root: disk0, major 4, minor 0"],
+                        log+["xnu log: BSD root: md0, major 27, minor 0"],
                         log+["xnu log: panic: LINUX64: unhandled fault"],log+["Kernel panic - not syncing: error"],
                         log+["xnu: bounded RAMDISK rejected (-22)"],log+["XNUSMOKE:REAL_LOAD_RETURN errno=0"],
                         log+["XNUSMOKE:REAL_LIVE phase=24 dropped=1"]):
             with self.assertRaises(RuntimeError): stage.ramdisk_stage_evidence("\n".join(changed),debug)
-        for changed in (debug.replace("1b000000","1b000001"),debug.replace("1b000000","1a000000"),
-                        debug.replace("0000000000000000","ffffff8000100000"),""):
-            with self.assertRaises(RuntimeError): stage.ramdisk_stage_evidence("\n".join(log),changed)
+        # Native serial proof text alone (even when both messages arrived)
+        # is deliberately insufficient: stable direct witness must equal 1.
+        for i in range(len(direct)):
+            with self.assertRaises(RuntimeError): stage.ramdisk_stage_evidence("\n".join(log+[stage.SECTOR_PROOF,rootlog]),"\n".join(direct[:i]+direct[i+1:]))
+        for changed in (debug.replace("0x00000001","0x00000000"),debug.replace("0x00000001","0x00000002"),
+                        debug.replace("0x00000001","0x1"),debug.replace("0x0030646d","0x0031646d"),
+                        debug.replace("0x01000000","0x01000001"),debug.replace("0x01000000","0x00000000"),
+                        debug.replace("0x0000000000000000","0xffffff8000100000"),
+                        debug+"\n"+direct[0],debug+"\nXNUSTAGE:EXPECTATION_FAILED",""):
+            with self.assertRaises(RuntimeError): stage.ramdisk_stage_evidence("\n".join(log+[stage.SECTOR_PROOF,rootlog]),changed)
 
     def test_exact_synthetic_ramdisk_archive(self):
         kernel=b"public dummy kernel"; digest=hashlib.sha256(kernel).hexdigest()
