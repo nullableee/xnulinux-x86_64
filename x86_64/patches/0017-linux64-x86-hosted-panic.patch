@@ -1,0 +1,55 @@
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1266,8 +1266,51 @@
+     uint64_t panic_options_mask, void *panic_data_ptr, unsigned long panic_caller, const char *panic_initiator)
+ {
+ #pragma clang diagnostic pop
+ 
++#if defined(__x86_64__)
++	/*
++	 * A hosted panic must reach Linux before read_lbr(), native debugger
++	 * setup or PE_kputc (which may still be NULL). Like hosted kprintf,
++	 * transfer only bounded scalar bytes while the XNU stack is live.
++	 * The terminal PANIC upcall carries no guest pointer.
++	 *
++	 * This still requires a functional hook gate and stack. If formatting
++	 * itself causes a nested panic, do not recursively format again.
++	 * Normal native panics and Debugger() retain their existing paths.
++	 */
++	if (linux64_hook && panic_format_str != NULL) {
++		static unsigned int formatting;
++		static const char prefix[] = "panic: ";
++		static const char nested[] = "panic: recursive panic while formatting";
++		char buf[EARLY_PANIC_BUFLEN];
++		const char *msg = panic_format_str;
++		unsigned long len;
++
++		if (__atomic_exchange_n(&formatting, 1, __ATOMIC_RELAXED)) {
++			linux64_log_buffer(nested, sizeof(nested) - 1, 1);
++		} else {
++			linux64_log_buffer(NULL, 0, 1);
++			linux64_log_buffer(prefix, sizeof(prefix) - 1, 0);
++			if (panic_args != NULL) {
++				va_list ap;
++				int formatted;
++
++				va_copy(ap, *panic_args);
++				formatted = vsnprintf(buf, sizeof(buf), panic_format_str, ap);
++				va_end(ap);
++				if (formatted >= 0) {
++					msg = buf;
++				}
++			}
++			len = strnlen(msg, sizeof(buf) - 1);
++			linux64_log_buffer(msg, len, 1);
++		}
++		linux64_call2(LINUX64_CALL_PANIC, 0, panic_caller);
++		/* Actual host handler terminates the run instead of resuming XNU. */
++	}
++#endif
++
+ #if defined(__arm64__)
+ 	{
+ 		/* LINUX64 (xnulinux): report the panic to the host (see arm_init.c). */
+ 		if (linux64_hook) {

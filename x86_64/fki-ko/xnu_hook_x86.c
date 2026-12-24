@@ -39,6 +39,7 @@ MODULE_LICENSE("GPL");
 static unsigned long n_fault, n_user_enter, n_panic, n_assert;
 static unsigned long last_kprintf_log, n_upcall_trace;
 static xnu_hook_translate_fn hook_translate;
+static xnu_hook_kernel_tables_fn hook_kernel_tables_verify;
 extern volatile unsigned long fki_x86_hook_stage;
 
 /* Seen by the phase logger even when KPRINTF lines are rate-limited. */
@@ -105,6 +106,13 @@ int xnu_hook_set_translate(xnu_hook_translate_fn fn)
 	return 0;
 }
 EXPORT_SYMBOL(xnu_hook_set_translate);
+
+void xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn)
+{
+	/* Registered for the same synchronous hosted run as hook_translate. */
+	WRITE_ONCE(hook_kernel_tables_verify, fn);
+}
+EXPORT_SYMBOL(xnu_hook_set_kernel_tables_verify);
 
 /* SITE_TAG markers go only to the lock-free ring; the logger thread writes
  * them to xnu-boot.log. No printk() here: the observed hang at tag 0x48 was
@@ -303,8 +311,14 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 
 	case LINUX64_CALL_PANIC:
 		n_panic++;
+		/* Hosted panic text arrives as bounded scalar LOG_WORD calls.
+		 * The terminal notification carries no guest pointer. */
+		if (!a1) {
+			pr_alert("xnu: panic: [scalar message emitted] caller=0x%lx\n", a2);
+			return 1;
+		}
 		pr_alert("xnu: panic: %s\n",
-		    a1 ? (const char *)(uintptr_t)hx(a1) : "(no message)");
+		    (const char *)(uintptr_t)hx(a1));
 		return 1;
 
 	case LINUX64_CALL_FAULT: {
@@ -329,6 +343,18 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		if (n_user_enter == 1)
 			pr_info("xnu: first user entry at 0x%lx\n", a1);
 		return 0;
+
+	case LINUX64_CALL_KERNEL_TABLES: {
+		xnu_hook_kernel_tables_fn verify = READ_ONCE(hook_kernel_tables_verify);
+
+		/* a1 is a raw CR3 value, not a dereferenceable guest pointer.
+		 * The loader owns the only bounded verification view. */
+		if (!verify || a2) {
+			pr_err("xnu: invalid KERNEL_TABLES request\n");
+			return 1;
+		}
+		return verify(a1) ? 1 : 0;
+	}
 
 	case LINUX64_CALL_CPU_START:
 	case LINUX64_CALL_CPU_HALT:

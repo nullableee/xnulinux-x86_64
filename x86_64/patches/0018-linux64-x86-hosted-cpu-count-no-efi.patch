@@ -1,0 +1,134 @@
+diff --git a/osfmk/i386/acpi.c b/osfmk/i386/acpi.c
+--- a/osfmk/i386/acpi.c
++++ b/osfmk/i386/acpi.c
+@@ -64,6 +64,9 @@
+ #include <acpi/Acpi.h>
+ #include <acpi/Acpi_v1.h>
+ #include <pexpert/i386/efi.h>
++#include <pexpert/device_tree.h>
++#include <linux64/linux64_x86_64.h>
++#include <mach/machine.h>
+ 
+ #include <kern/cpu_data.h>
+ #include <kern/machine.h>
+@@ -704,6 +707,32 @@
+ }
+ 
+ /*
++ * The hosted loader publishes the processors for which it can actually
++ * enter an XNU world, not the physical CPUs discovered by Linux. Its
++ * current x86_64 implementation creates only the BSP world. Reject any
++ * different count until there is an implemented hosted AP entry path.
++ */
++static uint32_t
++linux64_hosted_cpu_count(void)
++{
++	DTEntry entry;
++	const void *value;
++	unsigned int size;
++	uint32_t count;
++
++	if (SecureDTLookupEntry(0, "/efi/platform", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "Linux64CPUCount", &value, &size) != kSuccess ||
++	    size != sizeof(count) || value == NULL) {
++		panic("Missing or malformed Linux64CPUCount");
++	}
++	__builtin_memcpy(&count, value, sizeof(count));
++	if (count != 1) {
++		panic("Unsupported Linux64CPUCount (only BSP world is implemented)");
++	}
++	return count;
++}
++
++/*
+  * Returns the count of enabled logical processors present in the ACPI
+  * MADT, or 0 if the MADT could not be located.
+  */
+@@ -715,6 +744,17 @@
+ 	APIC_HEADER *next_apic_entryp;
+ 	uint32_t enabled_cpu_count = 0;
+ 	uint64_t rsdp_physaddr;
++
++	if (linux64_hook) {
++		enabled_cpu_count = linux64_hosted_cpu_count();
++		/* Sole caller is i386_init(), still on the BSP before SMP or
++		 * CPU registration. Publish the hosted CPU ceiling before the
++		 * VM/percpu allocators and later ml_wait_max_cpus() run.
++		 * The caller also sets max_cpus_from_firmware to this count. */
++		max_ncpus = enabled_cpu_count;
++		machine_info.max_cpus = enabled_cpu_count;
++		return enabled_cpu_count;
++	}
+ 
+ 	rsdp_physaddr = efi_get_rsdp_physaddr();
+ 	if (__improbable(rsdp_physaddr == 0)) {
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -125,6 +125,7 @@
+ #include <IOKit/IOHibernatePrivate.h>
+ 
+ #include <pexpert/i386/efi.h>
++#include <linux64/linux64_x86_64.h>
+ 
+ #include <kern/thread.h>
+ #include <kern/sched.h>
+@@ -417,6 +418,21 @@
+ efi_init(void)
+ {
+ 	boot_args *args = (boot_args *)PE_state.bootArgs;
++
++	/* Hosted boot has a memory map but no EFI firmware/runtime services.
++	 * Never convert the absent table at physical zero into a physmap VA.
++	 * Leave the EFI service pointers unavailable to pal_efi_call*(). */
++	if (linux64_hook) {
++		gPEEFISystemTable = NULL;
++		gPEEFIRuntimeServices = NULL;
++		if (args == NULL || args->efiSystemTable != 0 ||
++		    args->efiRuntimeServicesPageStart != 0 ||
++		    args->efiRuntimeServicesPageCount != 0 ||
++		    args->efiRuntimeServicesVirtualPageStart != 0) {
++			panic("Unexpected EFI runtime metadata in Linux64 hosted boot");
++		}
++		return;
++	}
+ 
+ 	kprintf("Initializing EFI runtime services\n");
+ 
+@@ -482,6 +498,10 @@
+ boolean_t
+ bootloader_valid_page(ppnum_t ppn)
+ {
++	if (linux64_hook) {
++		return FALSE; /* no guest EFI runtime pages */
++	}
++
+ 	boot_args *args = (boot_args *)PE_state.bootArgs;
+ 	ppnum_t    pstart = args->efiRuntimeServicesPageStart;
+ 	ppnum_t    pend = pstart + args->efiRuntimeServicesPageCount;
+@@ -494,6 +514,12 @@
+ hibernate_newruntime_map(void * map, vm_size_t map_size, uint32_t system_table_offset)
+ {
+ 	boot_args *args = (boot_args *)PE_state.bootArgs;
++
++	/* No hosted EFI runtime service remapping/hibernation protocol has
++	 * been implemented. Do not silently report a successful remap. */
++	if (linux64_hook) {
++		panic("Linux64 hosted EFI runtime remap not supported");
++	}
+ 
+ 	kprintf("Reinitializing EFI runtime services\n");
+ 
+@@ -1838,6 +1864,12 @@
+ 	EFI_SYSTEM_TABLE_64 *estp;
+ 	uint32_t i, hdr_cksum, cksum;
+ 
++	/* No guest firmware configuration tables are supplied in hosted
++	 * mode. Physical address zero is not an EFI table. */
++	if (linux64_hook) {
++		return 0;
++	}
++
+ 	estp = (EFI_SYSTEM_TABLE_64 *)efi_efiboot_virtual_to_physmap_virtual(args->efiSystemTable);
+ 
+ 	assert(estp != 0);

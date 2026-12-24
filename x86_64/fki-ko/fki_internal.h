@@ -8,4 +8,6 @@ int fki_hostcall_init(void);
 void fki_hostcall_exit(void);
 typedef void *(*xnu_hook_translate_fn)(unsigned long va);
 int xnu_hook_set_translate(xnu_hook_translate_fn fn);
+typedef int (*xnu_hook_kernel_tables_fn)(unsigned long pa);
+void xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn);
 #endif

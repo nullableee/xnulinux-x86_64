@@ -8,6 +8,8 @@
  */
 #include "macho_x86.h"
 #include "world_x86.h"
+#include "stack_watch_window.h"
+#include "boot_pt_verify.h"
 
 #include "../include/linux64_abi_x86_64.h"
 #include "../include/boot_args_x86_64.h"
@@ -85,12 +87,14 @@ static char *cmdline_copy;
 static int stop_run;
 module_param(stop_run, int, 0644);
 
-/* Host-side window into XNU's stack, used by the watchdog below. */
-static void *xnu_stack_host;
-static u64_t xnu_stack_top;
+/* The loader-owned stack allocation is the watchdog's only memory view.
+ * Its immutable context and allocation outlive the joined watchdog thread. */
+struct xnu_stack_watchdog_ctx {
+	const void *host;
+	u64_t bytes;
+	u64_t top;
+};
 static volatile int xnu_run_active;
-static volatile int xnu_stack_dump_seq;
-static struct task_struct *xnu_stack_thread;
 
 static void logs(const char *s)
 {
@@ -111,53 +115,94 @@ static void debugf(const char *fmt, ...)
 		fki_debug_log(buf, min_t(int, n, sizeof(buf) - 1));
 }
 
-/*
- * XNU runs with interrupts and preemption disabled on its CPU, so the normal
- * phase breadcrumbs go quiet if it wedges. This watchdog runs on another CPU
- * and takes a few snapshots of XNU's stack. The addresses can be mapped back
- * to symbols offline from the same firmware image.
- *
- * xnu_rsp is stale after the last upcall: XNU keeps executing on the same
- * stack and reuses those slots.  The live frame can be BELOW the saved RSP
- * (a nested call such as early_random_init/doublemap_init) or above it (the
- * saved registers and return address).  Dump a window on both sides and
- * include an index with each non-zero word so the frames can be decoded.
- */
-static int xnu_stack_watchdog(void *unused)
+static int verify_kernel_tables(unsigned long requested_cr3)
 {
+	uint64_t bad_va = 0, image_size, captured_cr3;
+	int err;
+
+	/* This loader enters one world (worlds[0]). The assembly captured
+	 * its actual guest CR3 before switching to Linux; leave preserves it.
+	 * All table pages must be in the reserved, contiguous KC scratch
+	 * allocation beyond the copied image, never arbitrary host PAs. */
+	if (!READ_ONCE(xnu_run_active) || !mem.kc.va ||
+	    img.vmhigh <= img.vmlow ||
+	    img.vmhigh - img.vmlow > mem.kc.size)
+		return -EINVAL;
+	image_size = img.vmhigh - img.vmlow;
+	captured_cr3 = READ_ONCE(worlds[0].xnu_state.cr3);
+	err = xnu_verify_boot_tables(mem.kc.va, mem.kc.pa, mem.kc.size,
+	    ALIGN(image_size, PAGE_SIZE), captured_cr3, requested_cr3,
+	    &host_map_store, &bad_va);
+	if (err) {
+		pr_err("xnu86: KERNEL_TABLES rejected cr3=0x%lx captured=0x%llx va=0x%llx (%d)\n",
+		    requested_cr3, (unsigned long long)captured_cr3,
+		    (unsigned long long)bad_va, err);
+		return err;
+	}
+	pr_info("xnu86: KERNEL_TABLES verified live cr3=0x%lx, %u bootstrap mappings (read-only)\n",
+	    requested_cr3, host_map_store.count);
+	return 0;
+}
+
+/*
+ * The watchdog runs on another Linux CPU and can read only the bootstrap
+ * vmalloc stack which the loader owns. xnu_rsp is a stale diagnostic snapshot
+ * and XNU may have already switched to a private guest-only stack. Never
+ * dereference such a guest VA under Linux CR3; inspect foreign state through
+ * the isolated emulator's diagnostics instead.
+ */
+static int xnu_stack_watchdog(void *arg)
+{
+	const struct xnu_stack_watchdog_ctx *ctx = arg;
+	const u64_t stack_base = (u64_t)(uintptr_t)ctx->host;
 	static char buf[8192];
+	bool skipped = false;
+	int seq = 0;
 
 	while (!kthread_should_stop()) {
-		if (READ_ONCE(xnu_run_active) && xnu_stack_host &&
-		    xnu_stack_top && READ_ONCE(xnu_stack_dump_seq) < 3) {
+		if (READ_ONCE(xnu_run_active) && seq < 3) {
 			u64_t rsp = READ_ONCE(worlds[0].xnu_rsp);
-			u64_t stack_base = (u64_t)(uintptr_t)xnu_stack_host;
-			u64_t base = rsp > stack_base + 2048 ?
-			    rsp - 2048 : stack_base;
-			u64_t *words = (u64_t *)(uintptr_t)base;
-			int nwords = (int)((xnu_stack_top - base) >> 3) + 1;
-			int seq = READ_ONCE(xnu_stack_dump_seq) + 1;
-			int n, i;
+			struct xnu_stack_watch_window window;
+			const u64_t *words;
+			int n;
+			unsigned int i;
 
-			if (nwords > 320)
-				nwords = 320;
+			if (!xnu_stack_watch_range(stack_base, ctx->bytes, rsp,
+			    &window)) {
+				if (!skipped) {
+					snprintf(buf, sizeof(buf),
+					    "xnu stack: skipping saved rsp=0x%llx outside aligned loader stack base=0x%llx bytes=0x%llx\n",
+					    (unsigned long long)rsp,
+					    (unsigned long long)stack_base,
+					    (unsigned long long)ctx->bytes);
+					logs(buf);
+					skipped = true;
+				}
+				goto wait;
+			}
+
+			/* Form the actual read pointer from the owned allocation,
+			 * not the untrusted guest RSP, using the checked offset. */
+			words = (const u64_t *)((const char *)ctx->host +
+			    window.offset);
 			n = snprintf(buf, sizeof(buf),
-			    "xnu stack #%d top=0x%llx rsp=0x%llx base=0x%llx words=%d:",
-			    seq, (unsigned long long)xnu_stack_top,
+			    "xnu stack #%d top=0x%llx rsp=0x%llx base=0x%llx words=%u:",
+			    ++seq, (unsigned long long)ctx->top,
 			    (unsigned long long)rsp,
-			    (unsigned long long)base, nwords);
-			for (i = 0; i < nwords && n < (int)sizeof(buf) - 32; i++) {
+			    (unsigned long long)(stack_base + window.offset),
+			    window.words);
+			for (i = 0; i < window.words && n < (int)sizeof(buf) - 32; i++) {
 				u64_t v = READ_ONCE(words[i]);
 
 				if (v)
 					n += snprintf(buf + n, sizeof(buf) - n,
-					    " [%d]=%016llx", i,
+					    " [%u]=%016llx", i,
 					    (unsigned long long)v);
 			}
 			if (n > 0)
 				logs(buf);
-			WRITE_ONCE(xnu_stack_dump_seq, seq);
 		}
+wait:
 		msleep_interruptible(1000);
 	}
 	return 0;
@@ -596,7 +641,8 @@ static int build_efi_map(u64_t total, u64_t pa_min)
  * PE_get_random_seed() panics with "no random seed" if the property is
  * missing. The 64-byte seed matches BOOTLOADER_ENTROPY_REQUEST_SIZE on
  * x86_64. Hosted tsc_init() also consumes Linux's calibrated TSC
- * frequency (Hz) from /efi/platform:Linux64TSCFrequency.
+ * frequency (Hz) from /efi/platform:Linux64TSCFrequency. The same node
+ * declares the actually enterable guest CPU count; Linux owns ACPI.
  *
  * Layout (pexpert/pexpert/device_tree.h):
  *   DeviceTreeNode { nProperties, nChildren }
@@ -642,11 +688,18 @@ struct linux64_dt_frequency_prop {
 	unsigned char value[8]; /* little-endian uint64_t Hz */
 };
 
+struct linux64_dt_cpu_count_prop {
+	char name[32];
+	u32_t length;
+	unsigned char value[4]; /* little-endian uint32_t */
+};
+
 struct linux64_dt_platform {
 	u32_t n_properties;
 	u32_t n_children;
 	struct linux64_dt_platform_name_prop name;
 	struct linux64_dt_frequency_prop frequency;
+	struct linux64_dt_cpu_count_prop cpu_count;
 };
 
 struct linux64_dt_efi {
@@ -674,7 +727,9 @@ _Static_assert(offsetof(struct linux64_dt_root, efi.platform) == 252,
     "efi/platform DT layout");
 _Static_assert(offsetof(struct linux64_dt_root, efi.platform.frequency.value) == 344,
     "TSC frequency DT layout");
-_Static_assert(sizeof(struct linux64_dt_root) == 352,
+_Static_assert(offsetof(struct linux64_dt_root, efi.platform.cpu_count.value) == 388,
+    "guest CPU count DT layout");
+_Static_assert(sizeof(struct linux64_dt_root) == 392,
     "flattened device tree size");
 
 #define LINUX64_DT_SIZE sizeof(struct linux64_dt_root)
@@ -688,6 +743,9 @@ static int build_device_tree(u64_t pa_min)
 	unsigned int khz = READ_ONCE(tsc_khz);
 	u64_t hz = (u64_t)khz * 1000ULL;
 	__le64 hz_le = cpu_to_le64(hz);
+	/* Only worlds[0] is enterable. Prepared world slots, Linux CPUs,
+	 * sockets and CPUID topology do not describe guest CPU availability. */
+	__le32 guest_cpu_count_le = cpu_to_le32(1U);
 
 	/* Never estimate the TSC from CPU frequency, a fabricated FSB,
 	 * or an arbitrary model's MSRs. The Linux clock calibration is
@@ -727,7 +785,7 @@ static int build_device_tree(u64_t pa_min)
 	memcpy(efi->name.value, "efi", sizeof("efi"));
 
 	platform = &efi->platform;
-	platform->n_properties = 2;
+	platform->n_properties = 3;
 	platform->n_children = 0;
 	memcpy(platform->name.name, "name", sizeof("name"));
 	platform->name.length = sizeof("platform");
@@ -736,8 +794,14 @@ static int build_device_tree(u64_t pa_min)
 	    sizeof("Linux64TSCFrequency"));
 	platform->frequency.length = sizeof(hz_le);
 	memcpy(platform->frequency.value, &hz_le, sizeof(hz_le));
+	memcpy(platform->cpu_count.name, "Linux64CPUCount",
+	    sizeof("Linux64CPUCount"));
+	platform->cpu_count.length = sizeof(guest_cpu_count_le);
+	memcpy(platform->cpu_count.value, &guest_cpu_count_le,
+	    sizeof(guest_cpu_count_le));
 	pr_info("xnu86: hosted TSC frequency %llu Hz (Linux calibrated %u kHz)\n",
 	    (unsigned long long)hz, khz);
+	pr_info("xnu86: hosted topology 1 enterable CPU (BSP only)\n");
 
 	return 0;
 }
@@ -821,6 +885,8 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	struct init_pt pt;
 	u64_t image_size = vmhigh - vmlow;
 	const u64_t stack_size = 16 << 10;
+	struct xnu_stack_watchdog_ctx stack_watch;
+	struct task_struct *stack_thread;
 	u64_t stack_va, stack_top, xsave_va, linux_xsave_va, cr3_phys;
 	u64_t apic;
 	void *stack_host;
@@ -828,9 +894,8 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	int cpu, err, i;
 
 	/*
-	 * The XNU stack is vmalloc-backed: it is mapped into the XNU page
-	 * tables for the downcall, and Linux already maps it when an upcall
-	 * pushes registers before restoring the rest of the world.
+	 * The bootstrap stack is vmalloc-backed and mapped in both worlds.
+	 * Later XNU stacks may be private to its own page tables.
 	 */
 	stack_host = vmalloc(stack_size);
 	if (!stack_host) {
@@ -841,11 +906,12 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	stack_va = (u64_t)(uintptr_t)stack_host;
 	stack_top = stack_va + stack_size - 16;
 
-	xnu_stack_host = stack_host;
-	xnu_stack_top = stack_top;
-	xnu_stack_thread = kthread_run(xnu_stack_watchdog, NULL, "xnu-stack");
-	if (IS_ERR(xnu_stack_thread))
-		xnu_stack_thread = NULL;
+	stack_watch.host = stack_host;
+	stack_watch.bytes = stack_size;
+	stack_watch.top = stack_top;
+	stack_thread = kthread_run(xnu_stack_watchdog, &stack_watch, "xnu-stack");
+	if (IS_ERR(stack_thread))
+		stack_thread = NULL;
 
 	/* Module text is mapped in both worlds, so it is a safe hook gate. */
 	xnu_upcall_va = (u64_t)(uintptr_t)xnu_world_hook_trampoline_x86;
@@ -962,7 +1028,6 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	    (unsigned long long)cr3_phys, (unsigned long long)stack_top,
 	    (unsigned long long)xnu_upcall_va, (unsigned long long)ba_phys);
 	logs("xnu86: entering vstart\n");
-	WRITE_ONCE(xnu_stack_dump_seq, 0);
 	WRITE_ONCE(xnu_run_active, 1);
 	r = xnu_world_call_x86(&worlds[0], a_vstart, ba_phys);
 	WRITE_ONCE(xnu_run_active, 0);
@@ -970,12 +1035,9 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	debugf("run: vstart returned %ld\n", r);
 
 out_xsave:
-	if (xnu_stack_thread) {
-		kthread_stop(xnu_stack_thread);
-		xnu_stack_thread = NULL;
-	}
-	xnu_stack_host = NULL;
-	xnu_stack_top = 0;
+	/* Join before freeing the stack or returning (stack_watch lives here). */
+	if (stack_thread)
+		kthread_stop(stack_thread);
 	fki_x86_shared_free(&mem.linux_xsave);
 	fki_x86_shared_free(&mem.xsave);
 	free_init_pt(&pt);
@@ -984,12 +1046,9 @@ out_xsave:
 
 out_stack_failure:
 	pr_err("xnu86: cannot build initial page tables (%d)\n", err);
-	if (xnu_stack_thread) {
-		kthread_stop(xnu_stack_thread);
-		xnu_stack_thread = NULL;
-	}
-	xnu_stack_host = NULL;
-	xnu_stack_top = 0;
+	/* Join before freeing the stack or returning (stack_watch lives here). */
+	if (stack_thread)
+		kthread_stop(stack_thread);
 	vfree(stack_host);
 	return err;
 }
@@ -1010,8 +1069,13 @@ static int __init xnu_x86_init(void)
 		pr_err("xnu86: only conservative hosted boot is supported (conservative_boot=1 kprintf_probe=0 allow_unhosted=0)\n");
 		return -EINVAL;
 	}
-	if (ram_mb < 1 || ram_mb > (BOOT_PT_WINDOW >> 20) || nr_cpus < 1)
+	if (ram_mb < 1 || ram_mb > (BOOT_PT_WINDOW >> 20))
 		return -EINVAL;
+	if (nr_cpus != 1) {
+		pr_err("xnu86: hosted BSP-only mode requires nr_cpus=1 (requested %d)\n",
+		    nr_cpus);
+		return -EINVAL;
+	}
 	err = fki_blob_get(image, &data, &size, &blob);
 	if (err) {
 		pr_err("xnu86: cannot load %s from firmware (%d)\n", image, err);
@@ -1201,7 +1265,9 @@ static int __init xnu_x86_init(void)
 	/* FKI must never retain a callback into an unloaded module, or a
 	 * translator for KC pages after the run has released them. */
 	xnu_hook_set_translate(xnu_va_translate);
+	xnu_hook_set_kernel_tables_verify(verify_kernel_tables);
 	err = run_xnu(kc_phys, img.vmlow, img.vmhigh, mem.kc.size, ba_phys);
+	xnu_hook_set_kernel_tables_verify(NULL);
 	xnu_hook_set_translate(NULL);
 
 	kfree(cmdline_copy);
@@ -1220,6 +1286,7 @@ static int __init xnu_x86_init(void)
 static void __exit xnu_x86_exit(void)
 {
 	stop_run = 1;
+	xnu_hook_set_kernel_tables_verify(NULL);
 	xnu_hook_set_translate(NULL);
 }
 

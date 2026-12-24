@@ -32,8 +32,10 @@ prologue = r'''
 typedef uint64_t u64_t;
 typedef uint32_t u32_t;
 typedef uint64_t __le64;
+typedef uint32_t __le32;
 #define READ_ONCE(value) (value)
 #define cpu_to_le64(value) (value) /* this is an x86_64 native fixture */
+#define cpu_to_le32(value) (value)
 #define pr_err(...) ((void)0)
 #define pr_info(...) ((void)0)
 
@@ -111,14 +113,15 @@ with tempfile.TemporaryDirectory(prefix="xnu-hosted-dt-") as tmp:
     for khz in (1000, 3187868, 100000000):
         blob = subprocess.check_output([str(exe), str(khz)])
         tree, end = walk(blob)
-        assert end == len(blob) == 352
+        assert end == len(blob) == 392
         assert set(tree) == {"/root", "/root/chosen", "/root/efi", "/root/efi/platform"}
         assert tree["/root/chosen"]["random-seed"] == b"\x42" * 64
         props = tree["/root/efi/platform"]
-        assert set(props) == {"name", "Linux64TSCFrequency"}
+        assert set(props) == {"name", "Linux64TSCFrequency", "Linux64CPUCount"}
         assert props["Linux64TSCFrequency"] == struct.pack("<Q", khz * 1000)
+        assert props["Linux64CPUCount"] == struct.pack("<I", 1)
     for khz in (0, 999, 100000001, 4294967295):
         result = subprocess.run([str(exe), str(khz)], capture_output=True)
         assert result.returncode == errno.EINVAL and not result.stdout
 
-print("PASS: actual loader DT builder emits valid padded nodes and exact calibrated Hz; invalid TSC rejected")
+print("PASS: actual loader DT builder emits padded nodes, exact calibrated Hz, and one guest CPU; invalid TSC rejected")

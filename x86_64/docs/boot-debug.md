@@ -12,7 +12,36 @@
 гостевой serial-лог. `kprintf_probe=1` отклоняется ещё до входа в ядро.
 Подробности: [методика проверки](resume-2026-12-24.md).
 
-## Текущая сборка 0016: владение Machine Check
+## Текущая сборка 0017–0018: hosted platform, вход в VM
+
+0017 передаёт ограниченное panic-сообщение скалярными LOG_WORD и завершает
+hosted запуск PANIC(0, caller), без разыменования указателя гостя Linux.
+0018 не обращается к отсутствующей EFI System Table и отключает только
+непредоставленные EFI runtime services. Гостевой CPU потолок берётся из
+проверенного `Linux64CPUCount` (сейчас действительно один enterable BSP).
+Native firmware path сохранён. Диагностический watchdog проверяет RSP
+относительно собственного vmalloc-буфера и join-ится до его освобождения.
+Host call 210 проверяет фактический CR3 и ожидаемые отображения, обходя
+таблицы только в выделенном KC tail; никаких новых маппингов не создаёт.
+
+Проверены DT, CPU count/EFI, PTE walker, watchdog guarded pages, Mach-O,
+оба Linux-модуля. Staged native image SHA256
+`87ae18e43efc0ec6701d42aa095959203df33513e8a29bd2d2895569275add50`.
+В изолированной QEMU GDB hardware breakpoint на `i386_vm_init`
+(`0xffffff8000582d30`) реально сработал: `max_cpus_from_firmware=1`,
+`max_ncpus=1`, `machine_info.max_cpus=1`. Serial подтверждает
+`KERNEL_TABLES verified live cr3=0x9825000, 103 bootstrap mappings (read-only)`.
+Журналы: `~/w/build/xnulinux-smoke-20261224/real-xnu/linux-native-platform-1603Z/`.
+
+Остановились на входе в `i386_vm_init`; дальнейшая VM-инициализация не
+проверена. Блокер безопасности: существующий EFI memory map описывает
+произвольные низкие физические адреса как свободные, а не только реально
+выделенные XNU страницы Linux. Нужен пул физической памяти, которым Linux
+явно владеет от имени XNU, и карта строго этого пула/резервации, до
+дальнейшей проверки pmap/VM. Не загружать экспериментальные модули в
+основной Linux. Проблема CS/SS, скрытых TR/LDTR и NMI пока не решена.
+
+## Сборка 0016: владение Machine Check
 
 Патч 0016 сохраняет владение физическими MCA MSR, CR4.MCE и LAPIC/CMCI
 за Linux. Hosted XNU не очищает физические записи ошибок, не выделяет

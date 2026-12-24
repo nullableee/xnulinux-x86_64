@@ -27,7 +27,7 @@
 #define LINUX64_X86_ABI_VERSION 1
 
 enum linux64_call {
-	LINUX64_CALL_KERNEL_TABLES  = 210,	/* a1 = XNU PML4 physical address; host installs shared kernel entries */
+	LINUX64_CALL_KERNEL_TABLES  = 210,	/* a1 = live XNU PML4 PA, a2 = 0; host verifies required bootstrap mappings */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = ns to next XNU timer, a2 = pending IPI word for this CPU */
 	LINUX64_CALL_PREEMPTED      = 811,	/* host interrupt pending: a1 = 1 from kernel, 0 from user */
 	LINUX64_CALL_WALLCLOCK      = 812,	/* a1 = u64[2] {seconds, nanoseconds} UTC */

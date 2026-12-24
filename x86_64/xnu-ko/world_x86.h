@@ -145,3 +145,6 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2);
 /* Translate XNU virtual addresses in hook arguments to host aliases. */
 typedef void *(*xnu_hook_translate_fn)(unsigned long va);
 int xnu_hook_set_translate(xnu_hook_translate_fn fn);
+/* Verify (do not modify) the live bootstrap page tables. */
+typedef int (*xnu_hook_kernel_tables_fn)(unsigned long pa);
+void xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn);
