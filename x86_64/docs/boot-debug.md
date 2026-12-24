@@ -448,6 +448,21 @@ QEMU остановлена на breakpoint и выключена без воз�
 Это доказательство входа в BSD, но не завершения BSD/IOKit, монтирования
 корневой ФС, запуска launchd или работы на физическом AMD CPU.
 
+## Проверенный этап 24 декабря 2026, 17:22–17:24 UTC
+
+Тот же образ 0027 достиг фактического аппаратного breakpoint `_vfsinit`
+(`0xffffff800061e060`, CPL0); штатное ожидание IORTC/IONVRAM длилось
+около минуты, _clock_boottime=0x6b2d54b3, счётчики idle/timer ненулевые.
+MAC Framework и базовый IOPlatformExpert инициализировались.
+Последующий тест `_IOFindBSDRoot` не достиг точки: все DLIL потоки
+успели штатно выполниться, затем XNU остановился с native page fault
+vector14 error0 CR2=0x78 RIP=0xffffff8000b3b40d (`_aes_encrypt_key128+0xd`).
+Это обращение к полю `g_crypto_funcs->ccaes_cbc_encrypt` при отсутствующем
+провайдере CoreCrypto, вероятный вызов из `tcp_tfo_init`. Linux вернул
+ECANCELED и корректно остановил VM. Следующий этап — настоящий AES
+backend; не подменять криптографию заглушками и не регистрировать
+неполную таблицу `g_crypto_funcs`. Поиск диска и mount ещё не доказаны.
+
 ## Что ещё не работает
 
 - Хост-вызовы диска и ramdisk (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`,

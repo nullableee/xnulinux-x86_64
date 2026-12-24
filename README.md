@@ -42,7 +42,7 @@ These are implementation and build milestones, **not proof of a successful end-t
 
 ### Current blockers / not yet demonstrated
 
-- BSD initialization beyond entry: the bounded shared RNG/UTC mailbox now passes four isolated QEMU fixtures; actual XNU reaches `_bsd_init` in QEMU. General per-task and asynchronous descriptor/FPU ownership remains open.
+- BSD initialization beyond entry: the bounded shared RNG/UTC mailbox now passes four isolated QEMU fixtures; actual XNU reaches `_bsd_init` and `_vfsinit` in QEMU. The next observed blocker is an AES call through the absent corecrypto provider during TCP setup. General per-task and asynchronous descriptor/FPU ownership remains open.
 - A complete x86_64 XNU boot through to a working macOS 26 userland.
 - Reliable asynchronous interrupt/timer delivery, full ring-3 execution, per-task page-table ownership and safe host-device paths; disk/ramdisk calls are declared in the ABI but not yet implemented. A cooperative single-BSP timer is not an asynchronous interrupt implementation.
 - A matching macOS 26 Intel system disk, its boot assets and APFS access.
@@ -98,4 +98,4 @@ This project is not affiliated with or endorsed by Apple. macOS, XNU and Metal a
 
 ---
 
-**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The Linux-built kernel has executed `kernel_bootstrap_thread` and returned from `sched_startup` in QEMU; has recovered from native commpage write-protection faults and reached the actual `_bsd_init` entry after the RNG transport fix. BSD initialization completion and user space are not yet demonstrated. This is not a complete Intel macOS boot.
+**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The Linux-built kernel has executed `kernel_bootstrap_thread` and returned from `sched_startup` in QEMU; has recovered from native commpage write-protection faults and reached the actual `_bsd_init` entry after the RNG transport fix. It has also entered `_vfsinit`, initialized the MAC framework and basic IOKit, and scheduled the native DLIL network threads. The absent crypto provider currently stops TCP setup before root discovery. BSD completion and user space are not yet demonstrated. This is not a complete Intel macOS boot.
