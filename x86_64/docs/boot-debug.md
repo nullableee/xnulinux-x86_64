@@ -542,6 +542,19 @@ DEVELOPMENT-only witness, равный 1 исключительно после �
 Это подтверждённый конец поиска root-device, **не** успешно
 смонтированная ФС и не запуск macOS userland.
 
+## Проверенный этап 24 декабря 2026, 18:21 UTC
+
+Тот же образ 0035 в отдельной QEMU **без диска** достиг
+`_IOFindBSDRoot`, затем дважды прошёл штатный native 60s timeout
+`Still waiting for root device`. Три аппаратно подтверждённые остановки
+(root entry, timer, timer) показывают timer pops 50→81→105, scheduler
+ticks 479→944→1412, switches 238→416→571, machine_idle 62→142→214.
+Физический guest CS8/CR3 неизменны, rootvnode=0, rootdev=0;
+QMP подтвердил отсутствие дисков и выключил QEMU при all-stop.
+`XNUROOTWAIT:PASS_DISKLESS_ROOT_WAIT`, wall time 186.87s;
+пик процесса 632.7 MiB, без swap в cgroup. Это устойчивое native
+ожидание отсутствующего root device, не смонтированная ФС/launchd.
+
 ## Что ещё не работает
 
 - Хост-вызовы диска и ramdisk (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`,
