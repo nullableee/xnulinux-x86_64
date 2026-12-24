@@ -657,6 +657,26 @@ ring-0 выполнение штатного потока, затем безоп
 проверяемый exec и отдельный pre-user gate. CPL3, user-mode и запуск
 launchd не подтверждены.
 
+## Проверенный этап 24 декабря 2026, 19:33 UTC
+
+Тот же образ 0040 в отдельной QEMU прошёл native пробуждение и
+переключение контекста PID 1; аппаратная точка входа
+`_task_wait_to_return` (`0xffffff80003a8790`) достигнута до тела
+первой native continuation этого потока. GDB подтвердил актуальный
+root witness MOCKFS, текущий proc PID 1, настоящие task/VM map/pmap,
+согласованные CPU/thread/stack указатели, `thread_state=0x4` (TH_RUN),
+`task_return_flags=0x4`, AST_BSD ещё ожидает обработки. QMP подтвердил
+в CPL0 (CS8, raw IF=0) реальный hardware CR3 `0x17f2e000`, совпадающий
+с native full task root и ранее принятой host парой generation 6;
+kernel `0x12e89000`, restricted `0x17f2d000`. Это фактическая смена
+адресного пространства, не просто регистрация CR3. VM выключена при
+all-stop, exit 0; PASS: 65.643s, пик 566.7 MiB, без swap в cgroup.
+**Подтверждён первый штатный запуск потока PID 1 в ring 0.**
+Остановлено до continuation body, обработки AST и загрузки Mach-O.
+Round-trip host upcall под новым CR3, `_bsdinit_task`, native exec,
+CPL3, syscall и настоящий launchd пока не проверены. Перед переходом
+к этим этапам нужны отдельные проверяемые контрольные точки.
+
 ## Что ещё не работает
 
 - Обычный диск (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`) ещё не
