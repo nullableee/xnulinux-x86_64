@@ -2,6 +2,7 @@
 /* Original synthetic foreign guest entry, not Apple's vstart. Only run
  * inside the disposable Linux QEMU smoke guest. Raw payload contains no
  * external relocations; offsets match make-smoke-world.py. */
+#include "smoke-pt-layout.h"
 	.text
 	.code64
 #ifdef SMOKE_PRIVATE_STACK
@@ -38,22 +39,28 @@ smoke_entry:
 	pushq %r14
 	pushq %rbx
 #endif
-	/* Clone the boot PML4 into one page owned by this fixture: the
+	/* Rebuild the boot PML4 in one page owned by this fixture: the
 	 * last unused page of its 1 MiB zero-filled __HIB, immediately below
-	 * __TEXT. boot_args.kaddr (offset 1080) is __TEXT's physical base.
-	 * The booter's low identity mapping covers both in this QEMU guest.
-	 * Same translations, distinct actual CR3: restoring the stale root
-	 * would otherwise go undetected by a same-CR3 round trip. */
+	 * __TEXT. The original boot root is loader-owned memory OUTSIDE the
+	 * guest arena. Its PA may be used for page-table link arithmetic,
+	 * but must never be treated as a dereferenceable guest VA. Reuse
+	 * the existing lower-level tables without reading the original root.
+	 * The distinct actual CR3 detects a stale-root restoration. */
+	movq %rdi, %r10
 	movq %cr3, %rsi
-	andq $-4096, %rsi
-	movl 1080(%rdi), %edi
-	subq $4096, %rdi
-	movq %rdi, %r12
+	movl SMOKE_BA_KADDR_OFFSET(%r10), %r12d
+	cmpq $SMOKE_PT_PAGE_SIZE, %r12
+	jbe failed
+	subq $SMOKE_PT_PAGE_SIZE, %r12
 	cmpq %rsi, %r12
 	je failed
-	movl $512, %ecx
-	cld
-	rep movsq
+	testq $(SMOKE_PT_PAGE_SIZE - 1), %r12
+	jnz failed
+	movabsq $0xffffff80001ff000, %rdi
+	leaq SMOKE_BA_HOST_MAP_OFFSET(%r10), %rdx
+	call .Lsmoke_build_root
+	testl %eax, %eax
+	jnz failed
 	movq %r12, %cr3
 	movabsq $0x1234fedc5678abba, %r13
 	movabsq $0xcafe0123456789ab, %r15
@@ -179,6 +186,89 @@ failed:
 	xorl %edx, %edx
 	call *hook(%rip)
 	ud2
+
+/*
+ * int smoke_build_root(uint64_t *out, uint64_t old_cr3,
+ *                      const struct linux64_host_map *map);
+ * A fixture-only, unprivileged-testable page-table constructor. Input
+ * old_cr3 is a number, NOT a pointer. build_init_pt() preinstalls only
+ * PML4[0] and [511]; other PML4 slots are populated from its bounded
+ * host PDPT pool, in the order of the first successful host_map entry.
+ * The trusted fixture records those entries in precisely that order.
+ * No physical mappings are added; only a new root page links the
+ * very same loader-owned subtrees. Abandon the root if this returns
+ * nonzero, never load a partial page table.
+ */
+	.globl smoke_build_root
+	.type smoke_build_root, @function
+smoke_build_root:
+.Lsmoke_build_root:
+	testq %rdi, %rdi
+	jz .Lroot_bad
+	testq $(SMOKE_PT_PAGE_SIZE - 1), %rdi
+	jnz .Lroot_bad
+	testq %rsi, %rsi
+	jz .Lroot_bad
+	testq $(SMOKE_PT_PAGE_SIZE - 1), %rsi
+	jnz .Lroot_bad
+	movabsq $(0x100000000 - (SMOKE_PT_HOST_PDPT_FIRST + SMOKE_PT_HOST_PDPT_COUNT) * SMOKE_PT_PAGE_SIZE), %rax
+	cmpq %rax, %rsi		/* original contiguous PT region is DMA32 */
+	ja .Lroot_bad
+	testq %rdx, %rdx
+	jz .Lroot_bad
+	movl (%rdx), %ecx
+	testl %ecx, %ecx
+	jz .Lroot_bad
+	cmpl $SMOKE_HOST_MAP_MAX, %ecx
+	ja .Lroot_bad
+	movq %rdi, %r8		/* output root */
+	movq %rdx, %r9		/* host_map */
+	movl $SMOKE_PT_ENTRIES, %ecx
+	xorl %eax, %eax
+	cld
+	rep stosq
+	leaq (SMOKE_PT_PDPT_ID * SMOKE_PT_PAGE_SIZE)(%rsi), %rax
+	orq $3, %rax
+	movq %rax, (%r8)
+	leaq (SMOKE_PT_PDPT_K * SMOKE_PT_PAGE_SIZE)(%rsi), %rax
+	orq $3, %rax
+	movq %rax, (SMOKE_PT_KERNEL_SLOT * 8)(%r8)
+	movl (%r9), %ecx
+	addq $SMOKE_HOST_MAP_VA_OFFSET, %r9
+	leaq (SMOKE_PT_HOST_PDPT_FIRST * SMOKE_PT_PAGE_SIZE)(%rsi), %r10
+	leaq ((SMOKE_PT_HOST_PDPT_FIRST + SMOKE_PT_HOST_PDPT_COUNT) * SMOKE_PT_PAGE_SIZE)(%rsi), %r11
+.Lroot_next:
+	movq (%r9), %rax
+	testq $(SMOKE_PT_PAGE_SIZE - 1), %rax
+	jnz .Lroot_bad
+	movq %rax, %rdx
+	shrq $47, %rdx
+	cmpq $0x1ffff, %rdx	/* only canonical high-half shared VAs */
+	jne .Lroot_bad
+	shrq $39, %rax
+	andl $511, %eax
+	cmpq $0, (%r8,%rax,8)
+	jne .Lroot_existing
+	cmpq %r11, %r10		/* match the loader's 8-page pool bound */
+	jae .Lroot_full
+	movq %r10, %rdx
+	orq $3, %rdx
+	movq %rdx, (%r8,%rax,8)
+	addq $SMOKE_PT_PAGE_SIZE, %r10
+.Lroot_existing:
+	addq $8, %r9
+	decl %ecx
+	jnz .Lroot_next
+	xorl %eax, %eax
+	ret
+.Lroot_bad:
+	movl $-22, %eax		/* -EINVAL */
+	ret
+.Lroot_full:
+	movl $-28, %eax		/* -ENOSPC */
+	ret
+	.size smoke_build_root, . - smoke_build_root
+
 success_text:
 	.asciz "XNUSMOKE synthetic abort after two tags"
 failure_text:

@@ -36,7 +36,11 @@ GDB hardware breakpoint `pmap_bootstrap` `0xffffff80005627d0` сработал;
 Host call 210 подтвердил 25 обязательных shared mappings. Старый synthetic
 world fixture требует обновления: он копировал CR3 через физический VA
 Linux PT; прежний 512MiB VM отказал в выделении, а 768MiB VM воспроизвёл
-#PF на таком VA. Реальная sparse карта не должна ослабляться ради теста.
+#PF на таком VA. Исправленная fixture создаёт альтернативный PML4 из
+точного порядка дочерних таблиц и bounded host_map, не разыменовывая
+Linux PT; тест сравнивает каждый root entry с кодом загрузчика. Оба
+QEMU-теста private-stack abort/return прошли (`/tmp/xnulinux-qemu.skJZl1Il`,
+`/tmp/xnulinux-qemu.Zdt0aukW`); sparse карта не ослаблена.
 
 0020 сохраняет 4К текст с WP и не освобождает legacy identity pages;
 fixture DEVELOPMENT/DEBUG/RELEASE PASS. Staged image SHA256
