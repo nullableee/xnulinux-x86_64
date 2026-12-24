@@ -33,7 +33,7 @@ macOS 27 is Apple-silicon-only, so the x86_64 path targets macOS 26 rather than 
 - Separate x86_64 ABI headers and FKI-X86 host interface with bounded trace records.
 - Linux/XNU world-switch implementation with private guest-stack round-trip regression tests, scalar panic reporting and cooperative BSP timer/idle/yield paths.
 - Owned guest RAM arena, bounded bootstrap page tables and verified host-map transitions; native commpage write-protection faults and descriptor/XSAVE transitions verified on the cooperative bootstrap path.
-- XNU x86_64 patch series through `0028` with Linux-native compiler, MIG, IIG and verified profile runtime.
+- XNU x86_64 patch series through `0030` with Linux-native compiler, MIG, IIG and verified profile runtime.
 - Mach-O/kernel-collection loader and synthesized x86 boot-arguments code.
 - Conservative loader: checks the hosted ABI entry and writable data slots without rewriting kernel instructions. Earlier binary probe traces are documented in the [historical boot notes](x86_64/docs/boot-debug.md).
 - [Verified Actions build](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51558739923) of the x86_64 DEVELOPMENT Mach-O on an Apple Silicon runner, followed by a native Linux build/link and repeated actual QEMU hardware-breakpoint milestones. See [Linux-hosted build notes](x86_64/docs/linux-host-build.md).
@@ -42,7 +42,7 @@ These are implementation and build milestones, **not proof of a successful end-t
 
 ### Current blockers / not yet demonstrated
 
-- BSD initialization beyond entry: the bounded shared RNG/UTC mailbox now passes four isolated QEMU fixtures; actual XNU reaches `_bsd_init` and `_vfsinit` in QEMU. The hosted AES-CBC/ECB fallback uses actual Linux AES; TCP setup and later networking initialization advance. The next observed blocker is a supervisor not-present write fault in Skywalk setup. General per-task and asynchronous descriptor/FPU ownership remains open.
+- BSD initialization beyond entry: the bounded shared RNG/UTC mailbox now passes four isolated QEMU fixtures; actual XNU reaches `_bsd_init` and `_vfsinit` in QEMU. The hosted AES-CBC/ECB fallback uses actual Linux AES; TCP setup and later networking initialization advance. The Skywalk not-present fault is resolved through native VM for an existing wired IOKit page; actual XNU reaches `_nexus_init`. General per-task and asynchronous descriptor/FPU ownership remains open.
 - A complete x86_64 XNU boot through to a working macOS 26 userland.
 - Reliable asynchronous interrupt/timer delivery, full ring-3 execution, per-task page-table ownership and safe host-device paths; disk/ramdisk calls are declared in the ABI but not yet implemented. A cooperative single-BSP timer is not an asynchronous interrupt implementation.
 - A matching macOS 26 Intel system disk, its boot assets and APFS access.
@@ -98,4 +98,4 @@ This project is not affiliated with or endorsed by Apple. macOS, XNU and Metal a
 
 ---
 
-**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The Linux-built kernel has executed `kernel_bootstrap_thread` and returned from `sched_startup` in QEMU; has recovered from native commpage write-protection faults and reached the actual `_bsd_init` entry after the RNG transport fix. It has also entered `_vfsinit`, initialized the MAC framework and basic IOKit, and scheduled the native DLIL network threads. The genuine Linux AES bridge passes known-answer tests and real TCP key setup; the next observed failure is a not-present supervisor write fault in `_skmem_sysctl_init` before root discovery. BSD completion and user space are not yet demonstrated. This is not a complete Intel macOS boot.
+**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The Linux-built kernel has executed `kernel_bootstrap_thread` and returned from `sched_startup` in QEMU; has recovered from native commpage write-protection faults and reached the actual `_bsd_init` entry after the RNG transport fix. It has also entered `_vfsinit`, initialized the MAC framework and basic IOKit, and scheduled the native DLIL network threads. The genuine Linux AES bridge passes known-answer tests and real TCP key setup. Native XNU reaches `_nexus_init` after resolving the Skywalk wired alias fault, and commpage aliases are prepared before publication. BSD completion and user space are not yet demonstrated. This is not a complete Intel macOS boot.

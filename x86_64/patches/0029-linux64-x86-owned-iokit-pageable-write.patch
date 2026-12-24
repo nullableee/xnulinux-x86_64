@@ -1,0 +1,300 @@
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -81,6 +81,13 @@
+ #include <vm/vm_fault.h>
+ #include <vm/vm_map_xnu.h>
+ #include <vm/pmap.h>
++#include <i386/pmap_internal.h>
++#include <vm/vm_map_lock_internal.h>
++#include <vm/vm_entry_lock_internal.h>
++#include <vm/vm_object_xnu.h>
++#include <vm/vm_page_internal.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/i386/boot.h>
+ 
+ #include <kern/kern_types.h>
+ #include <kern/processor.h>
+@@ -703,6 +710,244 @@
+ }
+ 
+ /*
++ * IOLib.cpp owns the single native pageable submap. This existing C-linkage
++ * iterator exposes its real map to a callback; IOPageableMapForAddress()
++ * would instead panic on an address outside its range. Do not copy private
++ * IOLib globals or guess a randomized range.
++ */
++extern kern_return_t IOIteratePageableMaps(vm_size_t,
++    kern_return_t (*)(vm_map_t, void *), void *);
++
++static kern_return_t
++linux64_guest_iokit_pageable_map(vm_map_t map, void *ref)
++{
++	*(vm_map_t *)ref = map;
++	return KERN_SUCCESS;
++}
++
++static boolean_t linux64_guest_table_writable(const uint64_t *entry);
++
++/* Check the native walk before the nofault/protection queries. Stop at an
++ * actually empty entry; never follow an unowned intermediate frame or
++ * reinterpret an encoded non-present PTE as an unallocated alias. */
++static boolean_t
++linux64_guest_translation_missing(vm_map_offset_t va)
++{
++	const uint64_t *entry = pmap64_pml4(kernel_pmap, va);
++	if (entry == NULL || *entry == 0) {
++		return entry != NULL;
++	}
++	if (!linux64_guest_table_writable(entry)) {
++		return FALSE;
++	}
++	entry = pmap64_pdpt(kernel_pmap, va);
++	if (entry == NULL || *entry == 0) {
++		return entry != NULL;
++	}
++	if (!linux64_guest_table_writable(entry)) {
++		return FALSE;
++	}
++	entry = pmap_pde(kernel_pmap, va);
++	if (entry == NULL || *entry == 0) {
++		return entry != NULL;
++	}
++	if (!linux64_guest_table_writable(entry)) {
++		return FALSE;
++	}
++	entry = pmap_pte(kernel_pmap, va);
++	return entry != NULL && *entry == 0;
++}
++
++/*
++ * The observed non-present supervisor write is a first kernel alias access
++ * to an IOKit pageable buffer whose backing object is already wired by
++ * IOSKMemoryWire. Qualify only a full page in that existing native map,
++ * with an exact owned resident backing frame. In particular do not turn
++ * an arbitrary missing host alias, guard hole, device or user mapping into
++ * a guest demand allocation. All map/entry/object acquisitions here are
++ * try-locks while virtual IF is masked; no sleep and no PTE modification.
++ */
++static ppnum_t
++linux64_guest_missing_write_fault(const x86_saved_state64_t *saved_state,
++    thread_t thread, boolean_t intr, int trap_pl)
++{
++	const boot_args *args = PE_state.bootArgs;
++	vm_map_offset_t page, end, lo, hi;
++	vm_map_t iokit_map = VM_MAP_NULL;
++	vm_map_entry_t entry;
++	vm_object_t object;
++	vm_object_offset_t offset;
++	vm_page_t resident;
++	vm_prot_t pte_prot = VM_PROT_NONE;
++	ppnum_t ppn = 0;
++	cpu_data_t *cdp;
++	unsigned int i;
++	boolean_t valid;
++
++	if (saved_state->isf.trapno != T_PAGE_FAULT ||
++	    saved_state->isf.err != T_PF_WRITE ||
++	    saved_state->isf.cs != KERNEL64_CS ||
++	    (saved_state->isf.rflags & EFL_IF) != 0 || !intr ||
++	    startup_phase < STARTUP_SUB_EARLY_BOOT || trap_pl != 0 ||
++	    get_interrupt_level() != 0 || thread == THREAD_NULL ||
++	    thread->rwlock_count != 0 || thread->vm_map_lock_ctx_held != NULL ||
++	    kernel_map == VM_MAP_NULL || kernel_pmap == NULL ||
++	    thread->map != kernel_map || vm_map_pmap(kernel_map) != kernel_pmap ||
++	    saved_state->cr2 < vm_map_min(kernel_map) ||
++	    saved_state->cr2 >= vm_map_max(kernel_map) ||
++	    get_cr3_base() != kernel_pmap->pm_cr3 ||
++	    args == NULL || args->host_map.count == 0 ||
++	    args->host_map.count > LINUX64_HOST_MAP_MAX) {
++		return 0;
++	}
++	cdp = current_cpu_datap();
++	if (!cdp->cpu_running || cdp->cpu_int_state != NULL ||
++	    cdp->cpu_active_thread != thread ||
++	    vm_map_is_sealed_or_will_be_sealed(kernel_map) || kernel_map->terminated) {
++		return 0;
++	}
++	page = trunc_page_64(saved_state->cr2);
++	if (__builtin_add_overflow(page, (vm_map_offset_t)PAGE_SIZE, &end) ||
++	    page < vm_map_min(kernel_map) || end > vm_map_max(kernel_map) ||
++	    IOIteratePageableMaps(PAGE_SIZE, linux64_guest_iokit_pageable_map,
++	    &iokit_map) != KERN_SUCCESS || iokit_map == VM_MAP_NULL ||
++	    iokit_map == kernel_map || vm_map_pmap(iokit_map) != kernel_pmap ||
++	    vm_map_is_sealed_or_will_be_sealed(iokit_map) || iokit_map->terminated) {
++		return 0;
++	}
++	lo = vm_map_min(iokit_map);
++	hi = vm_map_max(iokit_map);
++	if (lo >= hi || ((lo | hi) & PAGE_MASK) != 0 ||
++	    lo < vm_map_min(kernel_map) || hi > vm_map_max(kernel_map) ||
++	    page < lo || end > hi) {
++		return 0;
++	}
++	/* The validated 0019 boot ledger includes every external gate page.
++	 * Refuse a conflicting whole submap, not just the single fault page,
++	 * since the VM may also install nearby pages on the same mapping. */
++	for (i = 0; i < args->host_map.count; i++) {
++		uint64_t va = args->host_map.va[i];
++		if (va < 0xffff800000000000ULL || (va & PAGE_MASK) != 0 ||
++		    (va >= lo && va < hi)) {
++			return 0;
++		}
++	}
++	if (!linux64_guest_translation_missing(page) ||
++	    pmap_find_phys_nofault(kernel_pmap, page) != 0 ||
++	    pmap_get_prot(kernel_pmap, page, &pte_prot) == KERN_SUCCESS) {
++		return 0;
++	}
++
++	/* Match the native transparent-submap invariant. Its entry is atomic,
++	 * permanent and identity-addressed, not a removable or translated
++	 * mapping. Native VM itself does not entry-lock transparent parents. */
++	if (!lck_rw_try_lock_shared(&kernel_map->ilock)) {
++		return 0;
++	}
++	entry = vm_map_lookup(kernel_map, page);
++	valid = entry != VM_MAP_ENTRY_NULL && entry->is_sub_map &&
++	    entry->vme_atomic && entry->vme_permanent &&
++	    entry->vme_start == lo && entry->vme_end == hi &&
++	    VME_OFFSET(entry) == lo && VME_SUBMAP(entry) == iokit_map;
++	vm_map_ilk_unlock_shared(kernel_map);
++	if (!valid || !lck_rw_try_lock_shared(&iokit_map->ilock)) {
++		return 0;
++	}
++	entry = vm_map_lookup(iokit_map, page);
++	if (entry == VM_MAP_ENTRY_NULL || entry->is_sub_map ||
++	    !entry->vme_lock.vmel_valid || !vm_entry_try_lock_shared(entry)) {
++		vm_map_ilk_unlock_shared(iokit_map);
++		return 0;
++	}
++	vm_map_ilk_unlock_shared(iokit_map);
++	if (entry->vme_start > page || entry->vme_end < end ||
++	    entry->protection != (VM_PROT_READ | VM_PROT_WRITE) ||
++	    (entry->max_protection & (VM_PROT_READ | VM_PROT_WRITE)) !=
++	    (VM_PROT_READ | VM_PROT_WRITE) || entry->needs_copy ||
++	    entry->no_cache || entry->superpage_size || entry->used_for_jit ||
++	    __builtin_add_overflow(VME_OFFSET(entry),
++	    (vm_object_offset_t)(page - entry->vme_start), &offset) ||
++	    (offset & PAGE_MASK) != 0) {
++		goto unlock_entry;
++	}
++	object = VME_OBJECT(entry);
++	/* The raw exclusive try-lock does not invoke object lock-avoid sleeps. */
++	if (object == VM_OBJECT_NULL || !_vm_object_lock_try(object)) {
++		goto unlock_entry;
++	}
++	if (object->internal && object->alive && !object->terminating &&
++	    !object->private && !object->pageout && !object->phys_contiguous &&
++	    !object->nophyscache && object->shadow == VM_OBJECT_NULL &&
++	    offset <= object->vo_size && PAGE_SIZE <= object->vo_size - offset) {
++		resident = vm_page_lookup(object, offset);
++		if (resident != VM_PAGE_NULL && VM_PAGE_WIRED(resident) &&
++		    !resident->vmp_busy && !resident->vmp_absent && !resident->vmp_error) {
++			ppn = VM_PAGE_GET_PHYS_PAGE(resident);
++			if (ppn == 0 || !pmap_valid_page(ppn)) {
++				ppn = 0;
++			}
++		}
++	}
++	vm_object_unlock(object);
++unlock_entry:
++	vm_entry_unlock_shared(iokit_map, entry);
++	return ppn;
++}
++
++/* Validate an intermediate native page-table entry before following it in
++ * the sparse owned physmap. All levels must permit the hardware write;
++ * native pmap may set U/S in upper levels, but the leaf must be supervisor. */
++static boolean_t
++linux64_guest_table_writable(const uint64_t *entry)
++{
++	uint64_t value, frame;
++	ppnum_t ppn;
++	if (entry == NULL) {
++		return FALSE;
++	}
++	value = *entry;
++	frame = (value & PG_FRAME) >> PAGE_SHIFT;
++	ppn = (ppnum_t)frame;
++	return (value & (INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_PS)) ==
++	       (INTEL_PTE_VALID | INTEL_PTE_WRITE) && ppn != 0 &&
++	       (uint64_t)ppn == frame && pmap_valid_page(ppn);
++}
++
++static boolean_t
++linux64_guest_missing_write_repaired(vm_map_offset_t va, ppnum_t expected)
++{
++	unsigned int slot = linux64_cpu_slot();
++	unsigned int vif = __atomic_exchange_n(&linux64_vint[slot], 0, __ATOMIC_ACQ_REL);
++	const pt_entry_t *pte;
++	vm_prot_t prot = VM_PROT_NONE;
++	boolean_t valid = FALSE;
++
++	/* No cooperative polling on an exception-return proof. Keep VIF masked
++	 * until the current native CR3, exact original frame and effective
++	 * supervisor RW/NX four-level translation have been verified. */
++	if (vif != 1 || kernel_pmap == NULL || expected == 0 ||
++	    !pmap_valid_page(expected) || get_cr3_base() != kernel_pmap->pm_cr3 ||
++	    !linux64_guest_table_writable(pmap64_pml4(kernel_pmap, va)) ||
++	    !linux64_guest_table_writable(pmap64_pdpt(kernel_pmap, va)) ||
++	    !linux64_guest_table_writable(pmap_pde(kernel_pmap, va))) {
++		goto out;
++	}
++	pte = pmap_pte(kernel_pmap, va);
++	if (pte != NULL &&
++	    (*pte & (INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_USER | INTEL_PTE_NX)) ==
++	    (INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_NX) &&
++	    ((*pte & PG_FRAME) >> PAGE_SHIFT) == (uint64_t)expected &&
++	    pmap_find_phys_nofault(kernel_pmap, va) == expected &&
++	    pmap_get_prot(kernel_pmap, va, &prot) == KERN_SUCCESS &&
++	    prot == (VM_PROT_READ | VM_PROT_WRITE)) {
++		valid = TRUE;
++	}
++out:
++	__atomic_store_n(&linux64_vint[slot], vif, __ATOMIC_RELEASE);
++	return valid;
++}
++
++/*
+  * Until user execution and the remaining fault classes are implemented,
+  * report these terminal exceptions via the existing scalar panic path.
+  * Never pass a fault structure on a guest-only stack to Linux.
+@@ -748,6 +993,7 @@
+ 	vm_offset_t             kern_ip;
+ 	int                     is_user;
+ 	int                     trap_pl = get_preemption_level();
++	ppnum_t                 hosted_missing_ppn = 0;
+ 
+ 	thread = current_thread();
+ 
+@@ -773,7 +1019,11 @@
+ 		 * for the trap prologue, without ever setting saved RFLAGS.IF. */
+ 		intr = ml_set_interrupts_enabled(FALSE);
+ 
+-		if ((type == T_PAGE_FAULT &&
++		if (type == T_PAGE_FAULT && saved_state->isf.err == T_PF_WRITE) {
++			hosted_missing_ppn = linux64_guest_missing_write_fault(saved_state,
++			    thread, intr, trap_pl);
++		}
++		if ((type == T_PAGE_FAULT && hosted_missing_ppn == 0 &&
+ 		    !linux64_guest_write_fault(saved_state, thread, intr, trap_pl)) ||
+ 		    type == T_GENERAL_PROTECTION || type == T_INVALID_OPCODE ||
+ 		    type == T_STACK_FAULT) {
+@@ -987,6 +1237,16 @@
+ 		    THREAD_UNINT, NULL, 0);
+ 
+ 		thread->recover = was_recover;
++		if (linux64_hook && hosted_missing_ppn != 0) {
++			/* Native VM, not the bridge, installed the alias. This
++			 * narrow wired-map path must recover the exact owned frame,
++			 * not demand-allocate a substitute or silently resume. */
++			if (result != KERN_SUCCESS || !linux64_guest_missing_write_repaired(
++			    vaddr, hosted_missing_ppn)) {
++				fault_result = result == KERN_SUCCESS ? KERN_FAILURE : result;
++				goto debugger_entry;
++			}
++		}
+ 		if (result == KERN_SUCCESS) {
+ 			goto common_return;
+ 		}

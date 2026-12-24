@@ -1,0 +1,90 @@
+diff --git a/osfmk/i386/commpage/commpage.c b/osfmk/i386/commpage/commpage.c
+--- a/osfmk/i386/commpage/commpage.c
++++ b/osfmk/i386/commpage/commpage.c
+@@ -60,6 +60,10 @@
+ #include <machine/cpu_capabilities.h>
+ #include <machine/commpage.h>
+ #include <machine/pmap.h>
++#include <vm/pmap.h>
++#include <vm/vm_fault.h>
++#include <kern/thread.h>
++#include <linux64/linux64_x86_64.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_map_internal.h>
+ #include <vm/vm_map_lock_internal.h>
+@@ -109,6 +113,61 @@
+ 
+ 
+ decl_simple_lock_data(static, commpage_active_cpus_lock);
++
++/*
++ * The native vm_protect below intentionally removes write access from the
++ * current PTE even though the kernel VM entry grants read/write. Normally
++ * the first store will fault and VM re-enters this already wired page.
++ * In the hosted world a scheduler/time update can be the first store after
++ * commPagePtr32/64 is published, while virtual interrupts are masked. Such
++ * a context cannot safely enter VM. Resolve that ordinary protection fault
++ * here, on the startup thread with virtual interrupts enabled, before any
++ * global pointer is published. Do not edit the PTE or the user alias, and
++ * do not relax the hosted fault/interrupt gate.
++ */
++static void
++linux64_commpage_prefault(mach_vm_offset_t kernel_addr, vm_size_t size)
++{
++	thread_t thread = current_thread();
++	mach_vm_offset_t addr, end;
++	kern_return_t kr;
++	ppnum_t before, after;
++	vm_prot_t prot;
++
++	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0 ||
++	    get_interrupt_level() != 0 || thread == THREAD_NULL ||
++	    kernel_map == NULL || thread->map != kernel_map ||
++	    vm_map_pmap(kernel_map) != kernel_pmap ||
++	    get_cr3_base() != kernel_pmap->pm_cr3 ||
++	    size == 0 || ((kernel_addr | size) & PAGE_MASK) != 0 ||
++	    size > UINT64_MAX - kernel_addr ||
++	    kernel_addr < vm_map_min(kernel_map) ||
++	    kernel_addr + size > vm_map_max(kernel_map)) {
++		panic("LINUX64: invalid commpage prefault context/range");
++	}
++
++	end = kernel_addr + size;
++	for (addr = kernel_addr; addr < end; addr += PAGE_SIZE) {
++		/* Both aliases must still refer to the same wired, managed
++		 * backing created above. A host gate page or COW replacement
++		 * is never an acceptable prefault result. */
++		before = pmap_find_phys_nofault(kernel_pmap, addr);
++		if (before == 0 || !pmap_valid_page(before)) {
++			panic("LINUX64: commpage prefault missing owned backing");
++		}
++		kr = vm_fault(kernel_map, addr, VM_PROT_READ | VM_PROT_WRITE,
++		    FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
++		if (kr != KERN_SUCCESS) {
++			panic("LINUX64: commpage prefault failed %d", kr);
++		}
++		after = pmap_find_phys_nofault(kernel_pmap, addr);
++		if (after != before || !pmap_valid_page(after) ||
++		    pmap_get_prot(kernel_pmap, addr, &prot) != KERN_SUCCESS ||
++		    prot != (VM_PROT_READ | VM_PROT_WRITE)) {
++			panic("LINUX64: commpage prefault changed backing or permissions");
++		}
++	}
++}
+ 
+ /* Allocate the commpage and add to the shared submap created by vm:
+  *      1. allocate a page in the kernel map (RW)
+@@ -216,6 +275,13 @@
+ 	 */
+ 	kr = vm_protect(kernel_map, kernel_addr, area_used, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+ 	assert(kr == KERN_SUCCESS);
++
++	if (linux64_hook) {
++		if (kr != KERN_SUCCESS) {
++			panic("LINUX64: cannot protect kernel commpage %d", kr);
++		}
++		linux64_commpage_prefault(kernel_addr, area_used);
++	}
+ 
+ 	return (void*)(intptr_t)kernel_addr;                     // return address in kernel map
+ }

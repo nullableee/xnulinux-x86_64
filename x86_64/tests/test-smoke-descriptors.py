@@ -24,6 +24,56 @@ probe = r'''
 #define PG 4096
 int fki_region_alloc(unsigned long s, struct fki_region *r) { (void)s; (void)r; abort(); }
 void fki_region_free(struct fki_region *r) { (void)r; abort(); }
+static struct seg64 *segment(unsigned char *file, const char *name)
+{
+    struct mh64 *mh=(void *)file;
+    struct lc *lc=(void *)(mh+1);
+    for (unsigned i=0;i<mh->ncmds;i++,lc=(void *)((unsigned char *)lc+lc->cmdsize)) {
+        if (lc->cmd==LC_SEGMENT_64) {
+            struct seg64 *seg=(void *)lc;
+            if (!strncmp(seg->segname,name,sizeof(seg->segname))) return seg;
+        }
+    }
+    abort();
+}
+static struct sect64 *section(struct seg64 *seg,const char *name)
+{
+    struct sect64 *sec=(void *)(seg+1);
+    for (unsigned i=0;i<seg->nsects;i++,sec++)
+        if (!strncmp(sec->sectname,name,sizeof(sec->sectname))) return sec;
+    abort();
+}
+static void malformed_mailbox_sections(const unsigned char *file,size_t size,uint64_t bounce)
+{
+    unsigned char *copy=malloc(size); assert(copy);
+    for (unsigned choice=0;choice<7;choice++) {
+        struct xnu_image_x86 mutated={0};
+        memcpy(copy,file,size);
+        struct seg64 *text=segment(copy,"__TEXT"), *data=segment(copy,"__DATA");
+        struct sect64 *smoke=section(text,"__smoke"), *mail=section(data,"__linux64rng"), *guard=section(data,"__rngguard");
+        switch (choice) {
+        case 0: /* Nonempty section in remote __TEXT claims mailbox PA without parent containing it. */
+            smoke->addr=bounce; smoke->size=PG; break;
+        case 1: /* Two apparently exact mailbox sections in one DATA segment. */
+            *guard=*mail; break;
+        case 2: /* Partial overlap of independent DATA section by one byte. */
+            guard->addr=bounce+PG-1; guard->size=1; break;
+        case 3: /* Second segment claims exact same VA page. */
+            text->vmaddr=bounce; smoke->addr=bounce; smoke->size=PG; break;
+        case 4: /* Dishonest file-backed declaration (no page in segment file bytes). */
+            mail->flags=0; break;
+        case 5: /* Alignment too weak for dedicated page. */
+            mail->align=11; break;
+        case 6: /* Zero-size linker marker occupies no bytes; deliberate acceptance. */
+            guard->addr=UINT64_MAX; guard->size=0; break;
+        }
+        /* All mutations preserve structural header/load-command bounds. The
+         * dedicated mailbox semantic verifier itself must reject 0..5. */
+        assert(!macho_x86_load(&mutated,copy,size,~0UL));
+        assert(!!macho_x86_rng_span(&mutated,bounce)==(choice==6));
+    }
+    free(copy);
+}
 int main(int argc, char **argv)
 {
     assert(argc==2);
@@ -45,6 +95,7 @@ int main(int argc, char **argv)
     assert(!macho_x86_rng_span(&image,bounce-1));
     assert(!macho_x86_rng_span(&image,bounce+PG));
     assert(!macho_x86_rng_span(&image,TEXT+PG));
+    malformed_mailbox_sections(file,(size_t)n,bounce);
     assert(macho_x86_hosted_layout(&image,entry,macho_x86_sym(&image,"_linux64_hook"),macho_x86_sym(&image,"_linux64_slide")));
     assert(macho_x86_hib_desc_span(&image,gdt,XNU_GDT_SIZE));
     assert(macho_x86_hib_desc_span(&image,tss,XNU_TSS_SIZE));
@@ -80,7 +131,7 @@ int main(int argc, char **argv)
     for (unsigned i=0;i<2*PG;i++) assert(!mem[bounce-HIB+i]);
     assert(!xnu_desc_init_bootstrap(mem+gdt-HIB,mem+tss-HIB,mem+idt-HIB,tss,trap)); /* not idempotent on converted gate records */
     free(old); free(mem); free(file);
-    puts("PASS: Mach-O synthetic descriptor sections + alternate root + actual bootstrap TSS/IDT conversion");
+    puts("PASS: Mach-O descriptor/alternate root/bootstrap conversion + malformed/overlapping mailbox sections");
     return 0;
 }
 '''
