@@ -18,8 +18,8 @@ jobs:
   kernel:
     name: XNU x86_64 hosted kernel
     # Intel runner keeps the target and host architectures identical.
-    # If the label is unavailable on the fork, switch to macos-15.
-    runs-on: macos-15-intel
+    # Alternate standard Intel pool; retain the exact XNU sources.
+    runs-on: macos-26-intel
     timeout-minutes: 90
 
     steps:
@@ -34,6 +34,8 @@ jobs:
             sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           fi
           xcode-select -p
+          test "$(uname -m)" = x86_64
+          case "$(xcrun --sdk macosx --show-sdk-version)" in 26.*) ;; *) echo "Expected macOS 26 SDK" >&2; exit 1 ;; esac
           xcrun --sdk macosx --show-sdk-path
           xcrun --sdk macosx --show-sdk-version
           for tool in clang clang++ mig migcom unifdef; do
