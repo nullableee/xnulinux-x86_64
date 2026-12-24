@@ -4,7 +4,7 @@
 
 This repository is a fork of [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux). The upstream project hosts Apple's XNU kernel as a loadable module inside arm64 Linux. This fork keeps that ARM64 codebase as its baseline and adds a separate, experimental **x86_64 port** under `x86_64/`.
 
-> **Experimental.** The x86_64 Linux modules and hosted XNU kernel build. An isolated QEMU Linux guest executes the real XNU entry and returns through its first hosted upcall. The measured blocker is early serial MMIO before platform initialization; a complete macOS 26 userland on x86_64 Linux has not been demonstrated. [Current bring-up evidence](x86_64/docs/resume-2026-12-24.md).
+> **Experimental; run only inside an isolated test VM.** The x86_64 kernel now builds on Linux itself. Real QEMU tests reached VM bootstrap, the first kernel thread and `thread_daemon_init` after `sched_startup`. The latest measured blocker is a normal commpage write-protection fault that needs guest VM fault handling and correct CPU-state restoration. BSD initialization, `launchd`, the graphical desktop and safe direct execution on physical hardware have **not** been demonstrated. [Current boot evidence](x86_64/docs/boot-debug.md).
 
 ## What this project is
 
@@ -30,21 +30,21 @@ macOS 27 is Apple-silicon-only, so the x86_64 path targets macOS 26 rather than 
 
 ### Implemented so far
 
-- Separate x86_64 ABI headers and FKI-X86 v1 host interface.
-- Initial Linux/XNU world-switch implementation, including register/stack state and host upcalls.
-- x86_64 exception handoff scaffolding for `#PF`, `#GP`, `#UD` and `#SS`.
-- XNU x86_64 patch series (`0001`–`0013`) and scripts to fetch/build the matching XNU source.
+- Separate x86_64 ABI headers and FKI-X86 host interface with bounded trace records.
+- Linux/XNU world-switch implementation with private guest-stack round-trip regression tests, scalar panic reporting and cooperative BSP timer/idle/yield paths.
+- Owned guest RAM arena, bounded bootstrap page tables and verified host-map transitions; exception handoff still requires correct native VM-fault routing and complete descriptor/FPU ownership.
+- XNU x86_64 patch series through `0024` with Linux-native compiler, MIG, IIG and verified profile runtime; additional fault/descriptor work is experimental until tested.
 - Mach-O/kernel-collection loader and synthesized x86 boot-arguments code.
 - Conservative loader: checks the hosted ABI entry and writable data slots without rewriting kernel instructions. Earlier binary probe traces are documented in the [historical boot notes](x86_64/docs/boot-debug.md).
-- [Verified Actions build](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51558739923) of the x86_64 DEVELOPMENT Mach-O on an Apple Silicon runner.
+- [Verified Actions build](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51558739923) of the x86_64 DEVELOPMENT Mach-O on an Apple Silicon runner, followed by a native Linux build/link and repeated actual QEMU hardware-breakpoint milestones. See [Linux-hosted build notes](x86_64/docs/linux-host-build.md).
 
 These are implementation and build milestones, **not proof of a successful end-to-end boot**. A successful kernel build or module build does not establish that XNU can safely take over the CPU, reach user space, or run a complete macOS installation.
 
 ### Current blockers / not yet demonstrated
 
-- Passing the early hosted UART initialization failure, then progressing toward `i386_init()` and descriptor setup without using historical binary probes.
+- Normal guest-owned VM write-protection faults (observed at commpage initialization) and consistent descriptor/FPU restoration at host transitions; early UART, VM bootstrap and first scheduler startup already passed in QEMU.
 - A complete x86_64 XNU boot through to a working macOS 26 userland.
-- Reliable interrupt and timer delivery, full ring-3 execution and the remaining host-device paths; host disk/ramdisk calls are declared in the ABI but not yet implemented.
+- Reliable asynchronous interrupt/timer delivery, full ring-3 execution, per-task page-table ownership and safe host-device paths; disk/ramdisk calls are declared in the ABI but not yet implemented. A cooperative single-BSP timer is not an asynchronous interrupt implementation.
 - A matching macOS 26 Intel system disk, its boot assets and APFS access.
 - End-to-end validation of the loader, kernel collection and runtime on real supported hardware.
 
@@ -98,4 +98,4 @@ This project is not affiliated with or endorsed by Apple. macOS, XNU and Metal a
 
 ---
 
-**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The current milestone is instrumented early boot (`vstart()` → `i386_init()`), with execution stopping in `cpu_desc_load()` — not a complete Intel macOS boot.
+**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The Linux-built kernel has executed `kernel_bootstrap_thread` and returned from `sched_startup` in QEMU; the next verified blocker is commpage initialization. This is not a complete Intel macOS boot.
