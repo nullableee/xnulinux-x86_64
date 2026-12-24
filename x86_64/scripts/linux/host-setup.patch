@@ -404,3 +404,15 @@ index d6dceb5..eb0f645 100644
  
  do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
  	$(_v)${MAKE} \
+diff --git a/libkern/libkern/Makefile b/libkern/libkern/Makefile
+--- a/libkern/libkern/Makefile
++++ b/libkern/libkern/Makefile
+@@ -117,7 +117,7 @@ EXPORT_MI_DIR = libkern
+ version.h: version.h.template $(NEWVERS) $(XNU_VERSION)
+ 	@$(LOG_GENERATE) "libkern/$@$(Color0) from $(ColorF)$<"
+-	$(_v)install $(DATA_INSTALL_FLAGS) $< $@
++	$(_v)$(INSTALL) $(DATA_INSTALL_FLAGS) $< $@
+ 	$(_v)$(NEWVERS) $@ > /dev/null
+ 
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
