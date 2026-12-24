@@ -56,7 +56,7 @@ for p in "$src" "$tc" "$sdk"; do
     case "$build/" in "$p/"*) fail 'Build directory must be outside source, toolchain and SDK.' ;; esac
     case "$p/" in "$build/"*) fail 'Build directory must not enclose source, toolchain or SDK.' ;; esac
 done
-for t in realpath file python3 make sha256sum nice ionice timeout find awk gawk llvm-readobj git; do
+for t in realpath file python3 make sha256sum nice ionice timeout find awk gawk llvm-readobj llvm-objdump git; do
     command -v "$t" >/dev/null || fail "Missing host utility: $t"
 done
 # Preserve executable names for clang++ symlinks; the driver uses argv[0].
@@ -292,6 +292,13 @@ if "$MIGCC" -mkernel -mmacosx-version-min=26.0 -isysroot "$sdk" -c "$run/probe/t
     echo 'PASS: XNU allocator type builtins (C/C++)'
 else
     blocked "The target compiler needs actual XNU allocator type builtins; logs: $run/probe/types-*.log."
+fi
+# Validate the actual patched x86 trap header with the selected compiler.
+# This is a byte-level code generation test only; never execute a trap.
+if bash "$here/linux/test-ud1.sh" "$src" "$MIGCC" "$run/bin/darwin-clang++" "$run/probe/ud1" > "$run/probe/ud1.log" 2>&1; then
+    tail -1 "$run/probe/ud1.log"
+else
+    blocked "The XNU UD1 trap encoding test failed: $run/probe/ud1.log"
 fi
 for t in bison flex m4 perl; do
     command -v "$t" >/dev/null || blocked "Missing native host tool: $t"
