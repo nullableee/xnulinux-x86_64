@@ -32,8 +32,8 @@ macOS 27 is Apple-silicon-only, so the x86_64 path targets macOS 26 rather than 
 
 - Separate x86_64 ABI headers and FKI-X86 host interface with bounded trace records.
 - Linux/XNU world-switch implementation with private guest-stack round-trip regression tests, scalar panic reporting and cooperative BSP timer/idle/yield paths.
-- Owned guest RAM arena, bounded bootstrap page tables and verified host-map transitions; exception handoff still requires correct native VM-fault routing and complete descriptor/FPU ownership.
-- XNU x86_64 patch series through `0024` with Linux-native compiler, MIG, IIG and verified profile runtime; additional fault/descriptor work is experimental until tested.
+- Owned guest RAM arena, bounded bootstrap page tables and verified host-map transitions; native commpage write-protection faults and descriptor/XSAVE transitions verified on the cooperative bootstrap path.
+- XNU x86_64 patch series through `0026` with Linux-native compiler, MIG, IIG and verified profile runtime.
 - Mach-O/kernel-collection loader and synthesized x86 boot-arguments code.
 - Conservative loader: checks the hosted ABI entry and writable data slots without rewriting kernel instructions. Earlier binary probe traces are documented in the [historical boot notes](x86_64/docs/boot-debug.md).
 - [Verified Actions build](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51558739923) of the x86_64 DEVELOPMENT Mach-O on an Apple Silicon runner, followed by a native Linux build/link and repeated actual QEMU hardware-breakpoint milestones. See [Linux-hosted build notes](x86_64/docs/linux-host-build.md).
@@ -42,7 +42,7 @@ These are implementation and build milestones, **not proof of a successful end-t
 
 ### Current blockers / not yet demonstrated
 
-- Normal guest-owned VM write-protection faults (observed at commpage initialization) and consistent descriptor/FPU restoration at host transitions; early UART, VM bootstrap and first scheduler startup already passed in QEMU.
+- Bounded guest-to-host RNG transport: the legacy RANDOM call uses a dynamic guest stack address the Linux host cannot translate. Native commpage write faults now pass; BSD initialization is not yet demonstrated. General per-task and asynchronous descriptor/FPU ownership remains open.
 - A complete x86_64 XNU boot through to a working macOS 26 userland.
 - Reliable asynchronous interrupt/timer delivery, full ring-3 execution, per-task page-table ownership and safe host-device paths; disk/ramdisk calls are declared in the ABI but not yet implemented. A cooperative single-BSP timer is not an asynchronous interrupt implementation.
 - A matching macOS 26 Intel system disk, its boot assets and APFS access.
@@ -98,4 +98,4 @@ This project is not affiliated with or endorsed by Apple. macOS, XNU and Metal a
 
 ---
 
-**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The Linux-built kernel has executed `kernel_bootstrap_thread` and returned from `sched_startup` in QEMU; the next verified blocker is commpage initialization. This is not a complete Intel macOS boot.
+**Status summary:** ARM64 is the inherited upstream implementation; x86_64 is the active experimental fork-specific WIP. The Linux-built kernel has executed `kernel_bootstrap_thread` and returned from `sched_startup` in QEMU; has recovered from two native commpage write-protection faults. The next observed blocker is the legacy RNG pointer transport. This is not a complete Intel macOS boot.
