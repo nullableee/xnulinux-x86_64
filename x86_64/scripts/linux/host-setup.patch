@@ -1,0 +1,406 @@
+diff --git a/SETUP/config/Makefile b/SETUP/config/Makefile
+index 52dd350..7a3b9fa 100644
+--- a/SETUP/config/Makefile
++++ b/SETUP/config/Makefile
+@@ -9,18 +9,27 @@ include $(MakeInc_def)
+ OBJS = externs.o main.o mkheaders.o mkioconf.o mkmakefile.o	\
+ 	openp.o searchp.o lexer.yy.o parser.o
+ 
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++CFLAGS = -g -O0 -I$(SOURCE) -I. -D_GNU_SOURCE -include bsd/stdlib.h -include bsd/string.h -DYY_NO_INPUT
++WARNFLAGS = -Wall
++LDFLAGS =
++HOST_SETUP_LIBS = -lbsd
++else
+ CFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
+ CFLAGS += -DYY_NO_INPUT
+ 
+ WARNFLAGS = -Wall
+ 
+ LDFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION)
++endif
+ 
+ config: $(OBJS)
+ 	@$(LOG_HOST_LD) "$@"
+-	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^
++	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^ $(HOST_SETUP_LIBS)
++ifneq ($(XNU_HOST_PLATFORM),Linux)
+ 	@$(LOG_HOST_CODESIGN) "$@"
+ 	$(_v)env CODESIGN_ALLOCATE=$(HOST_CODESIGN_ALLOCATE) $(HOST_CODESIGN) -s - $@
++endif
+ 
+ %.o: %.c
+ 	@$(LOG_HOST_CC) "$@"
+diff --git a/SETUP/decomment/Makefile b/SETUP/decomment/Makefile
+index 6d3ffff..be7e65f 100644
+--- a/SETUP/decomment/Makefile
++++ b/SETUP/decomment/Makefile
+@@ -8,17 +8,26 @@ include $(MakeInc_def)
+ 
+ OBJS = decomment.o
+ 
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++CFLAGS = -g -O0 -I$(SOURCE) -I. -D_GNU_SOURCE -include bsd/stdlib.h -include bsd/string.h
++WARNFLAGS = -Wall
++LDFLAGS =
++HOST_SETUP_LIBS = -lbsd
++else
+ CFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
+ 
+ WARNFLAGS = -Wall
+ 
+ LDFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION)
++endif
+ 
+ decomment: $(OBJS)
+ 	@$(LOG_HOST_LD) "$@"
+-	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^
++	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^ $(HOST_SETUP_LIBS)
++ifneq ($(XNU_HOST_PLATFORM),Linux)
+ 	@$(LOG_HOST_CODESIGN) "$@"
+ 	$(_v)env CODESIGN_ALLOCATE=$(HOST_CODESIGN_ALLOCATE) $(HOST_CODESIGN) -s - $@
++endif
+ 
+ %.o: %.c
+ 	@$(LOG_HOST_CC) "$@"
+diff --git a/SETUP/decomment/decomment.c b/SETUP/decomment/decomment.c
+index b2cceac..d937cb4 100644
+--- a/SETUP/decomment/decomment.c
++++ b/SETUP/decomment/decomment.c
+@@ -30,7 +30,11 @@
+ 
+ #include <stdio.h>
+ #include <ctype.h>      /* for isspace */
++#ifdef __linux__
++#include <stdlib.h>
++#else
+ #include <libc.h>
++#endif
+ 
+ /*
+  * State of input scanner.
+diff --git a/SETUP/installfile/Makefile b/SETUP/installfile/Makefile
+index 0e946f8..177495a 100644
+--- a/SETUP/installfile/Makefile
++++ b/SETUP/installfile/Makefile
+@@ -8,17 +8,26 @@ include $(MakeInc_def)
+ 
+ OBJS = installfile.o
+ 
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++CFLAGS = -g -O0 -I$(SOURCE) -I. -D_GNU_SOURCE -include bsd/stdlib.h -include bsd/string.h
++WARNFLAGS = -Wall
++LDFLAGS =
++HOST_SETUP_LIBS = -lbsd
++else
+ CFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
+ 
+ WARNFLAGS = -Wall
+ 
+ LDFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION)
++endif
+ 
+ installfile: $(OBJS)
+ 	@$(LOG_HOST_LD) "$@"
+-	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^
++	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^ $(HOST_SETUP_LIBS)
++ifneq ($(XNU_HOST_PLATFORM),Linux)
+ 	@$(LOG_HOST_CODESIGN) "$@"
+ 	$(_v)env CODESIGN_ALLOCATE=$(HOST_CODESIGN_ALLOCATE) $(HOST_CODESIGN) -s - $@
++endif
+ 
+ %.o: %.c
+ 	@$(LOG_HOST_CC) "$@"
+diff --git a/SETUP/installfile/installfile.c b/SETUP/installfile/installfile.c
+index 8e1c914..d64ff7e 100644
+--- a/SETUP/installfile/installfile.c
++++ b/SETUP/installfile/installfile.c
+@@ -34,7 +34,41 @@
+ #include <sys/param.h>
+ #include <sys/time.h>
+ 
++#ifndef __linux__
+ #include <copyfile.h>
++#else
++#include <bsd/unistd.h>
++/* fcopyfile(COPYFILE_DATA) transfers only file data. Keep the existing
++ * temporary-file/rename, timestamps and explicit mode handling intact. */
++static int
++copy_file_data(int srcfd, int dstfd)
++{
++	char buf[16384];
++	ssize_t n;
++
++	for (;;) {
++		do {
++			n = read(srcfd, buf, sizeof(buf));
++		} while (n < 0 && errno == EINTR);
++		if (n <= 0) {
++			return n < 0 ? -1 : 0;
++		}
++		for (ssize_t done = 0; done < n;) {
++			ssize_t w = write(dstfd, buf + done, n - done);
++			if (w < 0 && errno == EINTR) {
++				continue;
++			}
++			if (w <= 0) {
++				if (w == 0) {
++					errno = EIO;
++				}
++				return -1;
++			}
++			done += w;
++		}
++	}
++}
++#endif
+ 
+ void usage(void);
+ 
+@@ -105,8 +139,12 @@ main(int argc, char * argv[])
+ 		err(EX_UNAVAILABLE, "mkstemp(%s)", dsttmpname);
+ 	}
+ 
++#ifdef __linux__
++	ret = copy_file_data(srcfd, dstfd);
++#else
+ 	ret = fcopyfile(srcfd, dstfd, NULL,
+ 	    COPYFILE_DATA);
++#endif
+ 	if (ret < 0) {
+ 		err(EX_UNAVAILABLE, "fcopyfile(%s, %s)", src, dsttmpname);
+ 	}
+diff --git a/SETUP/kextsymboltool/Makefile b/SETUP/kextsymboltool/Makefile
+index 45d7689..74585a2 100644
+--- a/SETUP/kextsymboltool/Makefile
++++ b/SETUP/kextsymboltool/Makefile
+@@ -8,17 +8,26 @@ include $(MakeInc_def)
+ 
+ OBJS = kextsymboltool.o
+ 
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++CFLAGS = -g -O0 -I$(SOURCE) -I. -D_GNU_SOURCE -include bsd/stdlib.h -include bsd/string.h -D__private_extern__= -idirafter $(XNU_HOST_MACHO_HEADERS)
++WARNFLAGS = -Wall
++LDFLAGS =
++HOST_SETUP_LIBS = -L$(XNU_HOST_MACHO_LIBDIR) -lmacho -lstuff -luuid -lstdc++ -lbsd
++else
+ CFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
+ 
+ WARNFLAGS = -Wall
+ 
+ LDFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -lstdc++
++endif
+ 
+ kextsymboltool: $(OBJS)
+ 	@$(LOG_HOST_LD) "$@"
+-	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^
++	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^ $(HOST_SETUP_LIBS)
++ifneq ($(XNU_HOST_PLATFORM),Linux)
+ 	@$(LOG_HOST_CODESIGN) "$@"
+ 	$(_v)env CODESIGN_ALLOCATE=$(HOST_CODESIGN_ALLOCATE) $(HOST_CODESIGN) -s - $@
++endif
+ 
+ %.o: %.c
+ 	@$(LOG_HOST_CC) "$@"
+diff --git a/SETUP/replacecontents/Makefile b/SETUP/replacecontents/Makefile
+index 016cfec..01f6787 100644
+--- a/SETUP/replacecontents/Makefile
++++ b/SETUP/replacecontents/Makefile
+@@ -8,17 +8,26 @@ include $(MakeInc_def)
+ 
+ OBJS = replacecontents.o
+ 
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++CFLAGS = -g -O0 -I$(SOURCE) -I. -D_GNU_SOURCE -include bsd/stdlib.h -include bsd/string.h
++WARNFLAGS = -Wall
++LDFLAGS =
++HOST_SETUP_LIBS = -lbsd
++else
+ CFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
+ 
+ WARNFLAGS = -Wall
+ 
+ LDFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION)
++endif
+ 
+ replacecontents: $(OBJS)
+ 	@$(LOG_HOST_LD) "$@"
+-	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^
++	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^ $(HOST_SETUP_LIBS)
++ifneq ($(XNU_HOST_PLATFORM),Linux)
+ 	@$(LOG_HOST_CODESIGN) "$@"
+ 	$(_v)env CODESIGN_ALLOCATE=$(HOST_CODESIGN_ALLOCATE) $(HOST_CODESIGN) -s - $@
++endif
+ 
+ %.o: %.c
+ 	@$(LOG_HOST_CC) "$@"
+diff --git a/SETUP/setsegname/Makefile b/SETUP/setsegname/Makefile
+index 39607f1..3a7d698 100644
+--- a/SETUP/setsegname/Makefile
++++ b/SETUP/setsegname/Makefile
+@@ -8,17 +8,26 @@ include $(MakeInc_def)
+ 
+ OBJS = setsegname.o
+ 
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++CFLAGS = -g -O0 -I$(SOURCE) -I. -D_GNU_SOURCE -include bsd/stdlib.h -include bsd/string.h -D__private_extern__= -idirafter $(XNU_HOST_MACHO_HEADERS)
++WARNFLAGS = -Wall
++LDFLAGS =
++HOST_SETUP_LIBS = -lbsd
++else
+ CFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
+ 
+ WARNFLAGS = -Wall
+ 
+ LDFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION)
++endif
+ 
+ setsegname: $(OBJS)
+ 	@$(LOG_HOST_LD) "$@"
+-	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^
++	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^ $(HOST_SETUP_LIBS)
++ifneq ($(XNU_HOST_PLATFORM),Linux)
+ 	@$(LOG_HOST_CODESIGN) "$@"
+ 	$(_v)env CODESIGN_ALLOCATE=$(HOST_CODESIGN_ALLOCATE) $(HOST_CODESIGN) -s - $@
++endif
+ 
+ %.o: %.c
+ 	@$(LOG_HOST_CC) "$@"
+diff --git a/bsd/conf/Makefile b/bsd/conf/Makefile
+index d6dceb5..eb0f645 100644
+--- a/bsd/conf/Makefile
++++ b/bsd/conf/Makefile
+@@ -23,7 +23,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \
+diff --git a/iokit/conf/Makefile b/iokit/conf/Makefile
+index 61146d5..be3a9b2 100644
+--- a/iokit/conf/Makefile
++++ b/iokit/conf/Makefile
+@@ -22,7 +22,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \
+diff --git a/libkern/conf/Makefile b/libkern/conf/Makefile
+index d6dceb5..eb0f645 100644
+--- a/libkern/conf/Makefile
++++ b/libkern/conf/Makefile
+@@ -23,7 +23,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \
+diff --git a/libsa/conf/Makefile b/libsa/conf/Makefile
+index d6dceb5..eb0f645 100644
+--- a/libsa/conf/Makefile
++++ b/libsa/conf/Makefile
+@@ -23,7 +23,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \
+diff --git a/makedefs/MakeInc.cmd b/makedefs/MakeInc.cmd
+index 1acd4fe..e4fbe8a 100644
+--- a/makedefs/MakeInc.cmd
++++ b/makedefs/MakeInc.cmd
+@@ -324,6 +324,13 @@ SEG_HACK = $(OBJROOT)/SETUP/setsegname/setsegname
+ KEXT_CREATE_SYMBOL_SET = $(OBJROOT)/SETUP/kextsymboltool/kextsymboltool
+ DECOMMENT = $(OBJROOT)/SETUP/decomment/decomment
+ NEWVERS = $(SRCROOT)/config/newvers.pl
++# On Linux use an explicit tcsh path; do not install or replace /bin/csh.
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++XNU_HOST_TCSH ?= tcsh
++DOCONF_CMD = $(XNU_HOST_TCSH) -f $(SRCROOT)/SETUP/config/doconf
++else
++DOCONF_CMD = $(SRCROOT)/SETUP/config/doconf
++endif
+ INSTALL = $(OBJROOT)/SETUP/installfile/installfile
+ REPLACECONTENTS = $(OBJROOT)/SETUP/replacecontents/replacecontents
+ VM_SANITIZE_ADOPTION_CHECK = $(SRCROOT)/tools/vm_sanitize_enforcement.py
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index fea99d5..0378c6f 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -99,8 +99,9 @@ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=a
+ # Deployment target flag
+ #
+ ifeq ($(PLATFORM),MacOSX)
+-    DEPLOYMENT_TARGET_FLAGS = -mmacosx-version-min=$(SDKVERSION)
+-    DEPLOYMENT_LINKER_FLAGS = -Wl,-macosx_version_min,$(SDKVERSION)
++    XNU_TARGET_DEPLOYMENT_VERSION ?= $(SDKVERSION)
++    DEPLOYMENT_TARGET_FLAGS = -mmacosx-version-min=$(XNU_TARGET_DEPLOYMENT_VERSION)
++    DEPLOYMENT_LINKER_FLAGS = -Wl,-macosx_version_min,$(XNU_TARGET_DEPLOYMENT_VERSION)
+ else ifeq ($(PLATFORM),DriverKit)
+     DEPLOYMENT_TARGET_FLAGS = -target apple-driverkit$(SDKVERSION)
+     DEPLOYMENT_LINKER_FLAGS = -Wl,-target,apple-driverkit$(SDKVERSION)
+diff --git a/osfmk/conf/Makefile b/osfmk/conf/Makefile
+index d6dceb5..eb0f645 100644
+--- a/osfmk/conf/Makefile
++++ b/osfmk/conf/Makefile
+@@ -23,7 +23,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \
+diff --git a/pexpert/conf/Makefile b/pexpert/conf/Makefile
+index d6dceb5..eb0f645 100644
+--- a/pexpert/conf/Makefile
++++ b/pexpert/conf/Makefile
+@@ -23,7 +23,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \
+diff --git a/san/conf/Makefile b/san/conf/Makefile
+index d6dceb5..eb0f645 100644
+--- a/san/conf/Makefile
++++ b/san/conf/Makefile
+@@ -23,7 +23,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \
+diff --git a/security/conf/Makefile b/security/conf/Makefile
+index d6dceb5..eb0f645 100644
+--- a/security/conf/Makefile
++++ b/security/conf/Makefile
+@@ -23,7 +23,7 @@ endif
+ 
+ $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile: $(SRCROOT)/SETUP/config/doconf $(OBJROOT)/SETUP/config $(DOCONFDEPS)
+ 	$(_v)$(MKDIR) $(TARGET)/$(CURRENT_KERNEL_CONFIG)
+-	$(_v)$(SRCROOT)/SETUP/config/doconf -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
++	$(_v)$(DOCONF_CMD) -c -cpu $(DOCONF_ARCH_CONFIG_LC) -soc $(CURRENT_MACHINE_CONFIG_LC) -platform $(PLATFORM_FOR_CONFIG) -d $(TARGET)/$(CURRENT_KERNEL_CONFIG) -s $(SOURCE) -m $(MASTERCONFDIR) $(DOCONF_SEED) $(DOCONF_EXCLAVES) $(DOCONF_SPTM) $(DOCONF_KERNEL_TAG) $(CURRENT_KERNEL_CONFIG)
+ 
+ do_all: $(TARGET)/$(CURRENT_KERNEL_CONFIG)/Makefile
+ 	$(_v)${MAKE} \

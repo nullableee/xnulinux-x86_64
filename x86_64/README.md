@@ -84,3 +84,9 @@ the next verified blocker is early UART MMIO. See
 `fki-ko/` remains the only GPL part; it must not copy Linux internals into the
 APSL module. `xnu-ko/` and all `patches/`/`include/` files stay APSL-2.0 and
 talk to Linux only through `fki_*`.
+
+## Experimental Linux-native build
+
+See [Linux-host cross-build](docs/linux-host-build.md) for verified host tools,
+modern MIG, kernel-shaped Mach-O link, source compatibility, and the separate
+LLVM/XNU type-trait compiler build. Full local kernel compilation is pending.

@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: APSL-2.0
+# Experimental Linux host cross-build. Explicit local, trusted inputs only.
+set -euo pipefail
+export LC_ALL=C
+ulimit -c 0
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+usage() {
+    cat <<'HELP'
+Usage: build-xnu-on-linux.sh [--check | --build] PATCHED_XNU BUILD_DIR TOOLCHAIN_USR SDK_DIR
+--check (default) tests native ELF host tools, Darwin Mach-O and MIG tool routing,
+                  and checks XNU-specific compiler builtins. Exit 3 = blocker.
+--build           only starts make after every preflight gate passes.
+
+Use a freshly prepared xnu-12377.121.6 source tree with this project's patches
+and source-built, trusted Darwin tools/SDK provided by the caller. This script
+never fetches or installs tools, edits the source tree, loads host modules, or
+copies firmware. Output and logs go into a new private subdirectory of BUILD_DIR.
+It uses the SDK's real version; an older open Darwin SDK is not macOS 26's SDK.
+HOST_CC selects an ELF-producing native C compiler (default: clang).
+TARGET_CLANG/TARGET_CLANGXX select the Darwin-target capable compiler drivers
+(default: clang/clang++). A normal upstream Clang without XNU allocator type
+builtins is NOT sufficient. MIG_TOOL/MIGCOM_TOOL can point to a compatible
+native MIG pair (including -mach_msg2 support). TARGET_LD (or DARWIN_LD)
+selects a kernel-capable Darwin linker; use TARGET_LD_LIBRARY_PATH if that
+linker needs private host libraries. XNU_HOST_MACHO_HEADERS and
+XNU_HOST_MACHO_LIBDIR select native cctools headers/libraries for Linux SETUP
+utilities. HOST_TCSH can select a locally provided tcsh. Build resource usage
+is limited to one make job.
+HELP
+}
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
+mode=check
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    --check) shift ;;
+    --build) mode=build; shift ;;
+esac
+[[ $# == 4 ]] || { usage >&2; exit 2; }
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 && $EUID != 0 ]] || fail 'Use an ordinary user on x86_64 Linux.'
+src=$(realpath -e -- "$1")
+build=$(realpath -m -- "$2")
+tc=$(realpath -e -- "$3")
+sdk=$(realpath -e -- "$4")
+for p in "$src" "$build" "$tc" "$sdk"; do
+    [[ $p != / && $p != *[[:space:]]* ]] || fail "Unsupported root/whitespace path: $p"
+done
+[[ -f $src/config/MASTER.x86_64 && -f $src/makedefs/MakeInc.cmd ]] || fail 'Not an XNU source tree.'
+[[ -f $src/EXTERNAL_HEADERS/linux64/linux64.h || -f $src/osfmk/i386/linux64_x86.c ]] || {
+    # The patch series includes source breadcrumbs and linux64_hook; don't
+    # accidentally cross-build an unmodified upstream tree.
+    grep -q 'linux64_hook' "$src/osfmk/i386/i386_init.c" || fail 'Expected patched hosted XNU sources.'
+}
+[[ -d $tc/bin && -d $sdk/usr/include ]] || fail 'Expected local toolchain usr/ and SDK directory.'
+for p in "$src" "$tc" "$sdk"; do
+    case "$build/" in "$p/"*) fail 'Build directory must be outside source, toolchain and SDK.' ;; esac
+    case "$p/" in "$build/"*) fail 'Build directory must not enclose source, toolchain or SDK.' ;; esac
+done
+for t in realpath file python3 make sha256sum nice ionice timeout find awk gawk llvm-readobj git; do
+    command -v "$t" >/dev/null || fail "Missing host utility: $t"
+done
+# Preserve executable names for clang++ symlinks; the driver uses argv[0].
+host_cc=$(command -v -- "${HOST_CC:-clang}") || fail 'Host compiler not found.'
+target_cc=$(command -v -- "${TARGET_CLANG:-clang}") || fail 'Target Clang not found.'
+target_cxx=$(command -v -- "${TARGET_CLANGXX:-clang++}") || fail 'Target Clang++ not found.'
+for t in "$host_cc" "$target_cc" "$target_cxx"; do
+    [[ $t == /* && -x $t && $t != *[[:space:]]* ]] || fail "Expected absolute executable compiler path: $t"
+done
+for t in lipo nm strip libtool otool unifdef dsymutil nmedit ar ranlib codesign_allocate; do
+    [[ -x $tc/bin/$t ]] || fail "Missing local Darwin tool: $tc/bin/$t"
+done
+target_ld=$(command -v -- "${TARGET_LD:-${DARWIN_LD:-$tc/bin/ld64}}") || fail 'Kernel-capable Darwin linker not found.'
+[[ $target_ld == /* && -x $target_ld && $target_ld != *[[:space:]]* ]] || fail 'Expected an absolute Darwin linker path.'
+mig_tool=$(command -v -- "${MIG_TOOL:-$tc/bin/mig}") || fail 'Missing local MIG wrapper.'
+if [[ -n ${MIGCOM_TOOL:-} ]]; then
+    migcom=$(command -v -- "$MIGCOM_TOOL") || fail 'Missing requested migcom.'
+else
+    migcom=$tc/libexec/migcom
+    [[ -x $migcom ]] || migcom=$tc/bin/migcom
+fi
+for t in "$mig_tool" "$migcom"; do
+    [[ $t == /* && -x $t && $t != *[[:space:]]* ]] || fail "Expected absolute executable MIG path: $t"
+done
+version=$(python3 - "$sdk" <<'PY'
+import json, pathlib, re, sys
+p = pathlib.Path(sys.argv[1]) / 'SDKSettings.json'
+v = json.loads(p.read_text())['Version']
+if not isinstance(v, str) or not re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?', v):
+    raise SystemExit('SDKSettings.json has no valid Version')
+print(v)
+PY
+)
+mkdir -p -- "$build"
+umask 077
+run=$(mktemp -d -- "$build/linux-xnu.XXXXXXXX")
+echo "Private output: $run"
+mkdir -p "$run/bin" "$run/probe" "$run/tmp"
+export TMPDIR="$run/tmp"
+export XNU_LINUX_TC="$tc" XNU_LINUX_SDK="$sdk" XNU_LINUX_SDK_VERSION="$version"
+export XNU_LINUX_TARGET_CC="$target_cc" XNU_LINUX_TARGET_CXX="$target_cxx" XNU_LINUX_MIGCOM="$migcom" XNU_LINUX_MIG="$mig_tool"
+export XNU_LINUX_WRAPPERS="$run/bin" XNU_LINUX_LD="$target_ld"
+export XNU_LINUX_LD_LIBRARY_PATH="${TARGET_LD_LIBRARY_PATH:-${LD_LIBRARY_PATH:-}}"
+cat > "$run/bin/darwin-ld" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n $XNU_LINUX_LD_LIBRARY_PATH ]]; then
+    export LD_LIBRARY_PATH="$XNU_LINUX_LD_LIBRARY_PATH"
+fi
+exec "$XNU_LINUX_LD" "$@"
+WRAPPER
+chmod 700 "$run/bin/darwin-ld"
+# Explicit Darwin target for the target compiler, never for native SETUP tools.
+# Direct the link driver to the native Mach-O linker, not the Linux ELF linker.
+cat > "$run/bin/darwin-clang" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+case ${0##*/} in darwin-clang++) driver=$XNU_LINUX_TARGET_CXX ;; *) driver=$XNU_LINUX_TARGET_CC ;; esac
+link=(--ld-path="$XNU_LINUX_WRAPPERS/darwin-ld")
+for arg in "$@"; do
+    case "$arg" in -c|-E|-S|-fsyntax-only|-M|-MM|-emit-llvm) link=(); break ;; esac
+done
+exec "$driver" --target=x86_64-apple-darwin "${link[@]}" "$@"
+WRAPPER
+chmod 700 "$run/bin/darwin-clang"
+ln -s darwin-clang "$run/bin/darwin-clang++"
+# Minimal explicit xcrun-compatible resolver for MakeInc.cmd. Return the actual
+# SDK version and fail for unknown tools/modes; do not pretend to have Xcode.
+cat > "$run/bin/xcrun" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+while (($#)); do
+    case "$1" in
+        -sdk|--sdk) [[ $# -ge 2 ]] || exit 2; shift 2 ;;
+        -verbose|--verbose) shift ;;
+        -show-sdk-path|--show-sdk-path) printf '%s\n' "$XNU_LINUX_SDK"; exit 0 ;;
+        -show-sdk-version|--show-sdk-version) printf '%s\n' "$XNU_LINUX_SDK_VERSION"; exit 0 ;;
+        -show-sdk-platform-path|--show-sdk-platform-path) dirname "$(dirname "$(dirname "$XNU_LINUX_SDK")")"; exit 0 ;;
+        -find|--find)
+            [[ $# -eq 2 ]] || exit 2
+            case "$2" in
+                clang|cc) p=$XNU_LINUX_WRAPPERS/darwin-clang ;;
+                clang++|c++) p=$XNU_LINUX_WRAPPERS/darwin-clang++ ;;
+                migcom) p=$XNU_LINUX_MIGCOM ;;
+                mig) p=$XNU_LINUX_MIG ;;
+                ld) p=$XNU_LINUX_WRAPPERS/darwin-ld ;;
+                ar|ranlib|lipo|nm|strip|libtool|otool|nmedit|unifdef|dsymutil|codesign_allocate|iig|ctf_insert|ctfconvert|ctfmerge|ctfdump) p=$XNU_LINUX_TC/bin/$2 ;;
+                gm4) p=$(command -v m4) ;;
+                git|python3|flex|bison|gawk|tcsh) p=$(command -v "$2") ;;
+                objdump) p=$(command -v llvm-objdump) ;;
+                *) exit 1 ;;
+            esac
+            [[ -x $p ]] || exit 1
+            printf '%s\n' "$p"; exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+exit 1
+WRAPPER
+chmod 700 "$run/bin/xcrun"
+export PATH="$run/bin:$PATH"
+export MIGCC="$run/bin/darwin-clang" MIGCOM="$migcom" SDKROOT="$sdk"
+{
+    printf 'source=%s\ntoolchain=%s\nsdk=%s\nsdk_version=%s\nhost_cc=%s\ntarget_c=%s\ntarget_cxx=%s\nlinker=%s\nmig=%s\nmigcom=%s\n' "$src" "$tc" "$sdk" "$version" "$host_cc" "$target_cc" "$target_cxx" "$target_ld" "$mig_tool" "$migcom"
+    "$host_cc" --version
+    "$target_cc" --version
+    "$target_cxx" --version
+    sha256sum "$src/config/MASTER.x86_64" "$src/osfmk/i386/i386_init.c" "$sdk/SDKSettings.json"
+} > "$run/inputs.txt"
+cat "$run/inputs.txt"
+[[ $("$run/bin/xcrun" --sdk "$sdk" --show-sdk-version) == "$version" ]] || fail 'SDK resolver mismatch.'
+[[ $("$run/bin/xcrun" --sdk "$sdk" --find migcom) == "$migcom" ]] || fail 'MIG resolver mismatch.'
+# Test native host compiler without its Darwin SDK flags and execute only our
+# own trivial ELF program. Never execute the Darwin-target test output.
+printf 'int main(void) { return 0; }\n' > "$run/probe/host.c"
+"$host_cc" "$run/probe/host.c" -o "$run/probe/host" > "$run/probe/host.log" 2>&1 || fail "Host compiler failed: $run/probe/host.log"
+file -b "$run/probe/host" | grep -q 'ELF 64-bit.*x86-64' || fail 'Host compiler did not produce x86_64 ELF.'
+"$run/probe/host"
+echo 'PASS: native Linux host compiler (ELF x86_64)'
+printf 'int xnulinux_test(void) { return 0; }\n' > "$run/probe/target.c"
+"$MIGCC" -mmacosx-version-min=26.0 -isysroot "$sdk" -ffreestanding -c "$run/probe/target.c" -o "$run/probe/target.o" > "$run/probe/target.log" 2>&1 || fail "Darwin compiler failed: $run/probe/target.log"
+file -b "$run/probe/target.o" | grep -q 'Mach-O 64-bit x86_64' || fail 'Target compiler did not produce x86_64 Mach-O.'
+echo 'PASS: Darwin C compiler (Mach-O x86_64)'
+# Test the kernel-shaped link rather than a dyld executable or ld64 -r,
+# which does not exercise XNU's required fixed HIB/TEXT layout.
+blockers=0
+blocked() { echo "BLOCKER: $*" >&2; blockers=$((blockers + 1)); }
+archive="$sdk/usr/local/lib/kernel/libcc_kext.a"
+if [[ -s $archive ]]; then
+    if bash "$here/test-linux-macho-toolchain.sh" "$target_cxx" "$run/bin/darwin-ld" "$archive" > "$run/probe/link.log" 2>&1; then
+        tail -8 "$run/probe/link.log"
+    else
+        blocked "Kernel-shaped Mach-O link or compiler runtime failed: $run/probe/link.log"
+    fi
+else
+    blocked 'Missing Mach-O libcc_kext.a in SDK.'
+fi
+cat > "$run/probe/probe.defs" <<'DEFS'
+subsystem Probe 43000;
+#include <mach/std_types.defs>
+routine probe(server: mach_port_t);
+DEFS
+"$mig_tool" -arch x86_64 -cc "$MIGCC" -migcom "$migcom" -isysroot "$sdk" \
+    -I"$src/osfmk" -header "$run/probe/probe.h" -user "$run/probe/probeUser.c" -server "$run/probe/probeServer.c" \
+    "$run/probe/probe.defs" > "$run/probe/mig.log" 2>&1 || fail "MIG failed: $run/probe/mig.log"
+for f in probe.h probeUser.c probeServer.c; do
+    [[ -s $run/probe/$f ]] || fail "MIG did not generate $f; inspect $run/probe/mig.log"
+done
+echo 'PASS: MIG preprocessor + native migcom generate real interface code'
+# Current XNU also requires the mach_msg2 server generation mode. It is not
+# safe to silently drop the option merely to get an older MIG to compile.
+if (
+    cd "$run/probe" || exit 1
+    for name in task mach_vm vm_map mach_port; do
+        env -u SDKROOT "$mig_tool" -target x86_64-apple-macos26.0 -arch x86_64 -cc "$MIGCC" -migcom "$migcom" -nostdinc \
+            -novouchers -I"$src/osfmk" -I"$src/bsd" -I"$src/EXTERNAL_HEADERS" -DMACH_KERNEL_PRIVATE -DKERNEL=1 -DKERNEL_PRIVATE=1 -DKERNEL_SERVER=1 \
+            -mach_msg2 -header /dev/null -user /dev/null -sheader "${name}_server.h" -server "${name}_server.c" \
+            "$src/osfmk/mach/$name.defs" || exit 1
+        [[ -s ${name}_server.c && -s ${name}_server.h ]] || exit 1
+        grep -q 'mig_kern_routine_t' "${name}_server.c" || exit 1
+    done
+    # Check each VM interface independently through the stock XNU validator.
+    python3 "$src/tools/vm_sanitize_enforcement.py" mach_vm_server.c || exit 1
+    python3 "$src/tools/vm_sanitize_enforcement.py" vm_map_server.c || exit 1
+) > "$run/probe/mig-msg2.log" 2>&1; then
+    echo 'PASS: four mach_msg2 MIG server interfaces and stock VM sanitization checks'
+else
+    blocked "The MIG pair has not demonstrated required mach_msg2 server generation: $run/probe/mig-msg2.log"
+fi
+# XNU kalloc's real compiler builtins distinguish pointer-containing, scalar,
+# and mixed types. A substitute macro pretending all types are data would
+# compile while destroying allocator semantics, so fail here instead.
+cat > "$run/probe/types.c" <<'TYPES'
+#if !__has_builtin(__builtin_xnu_type_summary) || !__has_builtin(__builtin_xnu_type_signature) || !__has_builtin(__builtin_xnu_types_compatible)
+#error XNU allocator type builtins are required
+#endif
+struct pointer_only { void *p; };
+struct scalar_only { unsigned long i; };
+struct mixed { void *p; unsigned long i; };
+#define SUMMARY(t) (__builtin_xnu_type_summary(t) & 0xffffu)
+#define ASSERT(c) _Static_assert(c, #c)
+ASSERT(SUMMARY(struct pointer_only) & (1u << 1));
+ASSERT(SUMMARY(struct scalar_only) & (1u << 2));
+ASSERT(SUMMARY(struct pointer_only) != SUMMARY(struct scalar_only));
+ASSERT((SUMMARY(struct mixed) & ((1u << 1) | (1u << 2))) == ((1u << 1) | (1u << 2)));
+ASSERT(__builtin_xnu_types_compatible(unsigned long, unsigned long));
+ASSERT(!__builtin_xnu_types_compatible(unsigned long, void *));
+const char *const signature = __builtin_xnu_type_signature(struct mixed);
+TYPES
+if "$MIGCC" -mkernel -mmacosx-version-min=26.0 -isysroot "$sdk" -c "$run/probe/types.c" -o "$run/probe/types.o" > "$run/probe/types-c.log" 2>&1 &&
+   "$run/bin/darwin-clang++" -x c++ -mkernel -mmacosx-version-min=26.0 -isysroot "$sdk" -c "$run/probe/types.c" -o "$run/probe/types-cxx.o" > "$run/probe/types-cxx.log" 2>&1; then
+    echo 'PASS: XNU allocator type builtins (C/C++)'
+else
+    blocked "The target compiler needs actual XNU allocator type builtins; logs: $run/probe/types-*.log."
+fi
+for t in bison flex m4 perl; do
+    command -v "$t" >/dev/null || blocked "Missing native host tool: $t"
+done
+host_tcsh=$(command -v -- "${HOST_TCSH:-tcsh}" || true)
+if [[ -x $host_tcsh ]] && "$host_tcsh" -f -c 'exit 0' > "$run/probe/tcsh.log" 2>&1; then
+    echo 'PASS: native tcsh'
+else
+    blocked 'Missing or unusable native host tcsh; set HOST_TCSH to a locally provided executable.'
+fi
+host_headers=${XNU_HOST_MACHO_HEADERS:-}
+host_libdir=${XNU_HOST_MACHO_LIBDIR:-$tc/lib}
+[[ -f $host_headers/mach-o/loader.h && -f $host_headers/stuff/bytesex.h ]] || blocked 'Set XNU_HOST_MACHO_HEADERS to native cctools headers (mach-o/loader.h and stuff/bytesex.h required).'
+[[ -s $host_libdir/libmacho.a && -s $host_libdir/libstuff.a ]] || blocked 'Set XNU_HOST_MACHO_LIBDIR to native cctools libmacho.a/libstuff.a directory.'
+if [[ -f $sdk/usr/local/lib/kernel/libcc_kext.a ]] && ! "$tc/bin/lipo" -archs "$sdk/usr/local/lib/kernel/libcc_kext.a" | grep -qw x86_64; then
+    blocked 'SDK libcc_kext.a has no x86_64 slice.'
+fi
+# Apple makefiles still have Darwin-specific host SETUP utility recipes.
+# Until a dedicated Linux host compatibility patch is in the caller's source,
+# a successful tiny toolchain test is not a full kernel-build prerequisite.
+if ! grep -q 'XNU_HOST_PLATFORM' "$src/SETUP/config/Makefile"; then
+    blocked 'Source lacks Linux-native SETUP utility compatibility. Do not feed Darwin host flags to the ELF compiler.'
+fi
+if ! grep -q 'XNU_TARGET_DEPLOYMENT_VERSION' "$src/makedefs/MakeInc.def"; then
+    blocked 'Source build rules need a separate target deployment version (26.0) without falsifying SDKVERSION.'
+fi
+printf 'Preflight: %d blocker(s).\n' "$blockers"
+(( blockers == 0 )) || exit 3
+[[ $mode == build ]] || { echo 'PASS: preflight only; no full kernel build attempted.'; exit 0; }
+# The laptop is interactive and previously hit severe memory pressure. Skip
+# the expensive build rather than trigger swapping or disk exhaustion.
+mem_available=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+mem_total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+disk_available=$(df -Pk "$run" | awk 'END{print $4}')
+(( mem_available >= 6*1024*1024 )) || fail 'Need at least 6 GiB MemAvailable for the one-job kernel build.'
+(( disk_available >= 12*1024*1024 )) || fail 'Need at least 12 GiB free build storage.'
+mkdir -p "$run/obj" "$run/sym" "$run/dst"
+# Command-line overrides avoid Darwin-specific xcrun/sysctl discovery in the
+# unmodified top-level makefiles. SDKVERSION remains the real SDK version.
+opts=(
+    SHELL=/bin/bash XNU_HOST_PLATFORM=Linux ARCH_CONFIGS=X86_64 KERNEL_CONFIGS=DEVELOPMENT
+    RC_DARWIN_KERNEL_VERSION=25.5.0 RC_ProjectSourceVersion=12377.121.6
+    BUILD_LTO=0 BUILD_WERROR=0 BUILD_DSYM=0 DO_CTFMERGE=0
+    MAKEJOBS=-j1 KERNEL_BUILDS_IN_PARALLEL=1 SYSCTL_HW_PHYSICALCPU=1 SYSCTL_HW_LOGICALCPU=1
+    MEMORY_SIZE="$((mem_total * 1024))" HOST_OS_VERSION="$(uname -r)"
+    SDKROOT="$sdk" SDKROOT_RESOLVED="$sdk" SDKVERSION="$version" XNU_TARGET_DEPLOYMENT_VERSION=26.0 HOST_SDKROOT=/ HOST_SDKROOT_RESOLVED=/
+    PLATFORM=MacOSX PLATFORM_FOR_CONFIG=MacOSX XCRUN="$run/bin/xcrun"
+    CC="$MIGCC" CXX="$run/bin/darwin-clang++" HOST_CC="$host_cc"
+    MIG="$mig_tool" MIGCC="$MIGCC" MIGCOM="$migcom"
+    XNU_HOST_MACHO_HEADERS="$host_headers" XNU_HOST_MACHO_LIBDIR="$host_libdir" XNU_HOST_TCSH="$host_tcsh"
+    STRIP="$tc/bin/strip" LIPO="$tc/bin/lipo" LIBTOOL="$tc/bin/libtool" OTOOL="$tc/bin/otool" NM="$tc/bin/nm"
+    UNIFDEF="$tc/bin/unifdef" DSYMUTIL="$tc/bin/dsymutil" NMEDIT="$tc/bin/nmedit"
+    HOST_FLEX="$(command -v flex)" HOST_BISON="$(command -v bison)" HOST_GM4="$(command -v m4)"
+    PYTHON="$(command -v python3)" GIT="$(command -v git)" AWK="$(command -v gawk)"
+    OBJROOT="$run/obj" SYMROOT="$run/sym" DSTROOT="$run/dst"
+)
+[[ ! -x $tc/bin/iig ]] || opts+=(IIG="$tc/bin/iig")
+printf '%q ' make -j1 -C "$src" build "${opts[@]}" > "$run/make-command.txt"
+printf '\n' >> "$run/make-command.txt"
+log="$run/xnu-build.log"
+echo "Starting single-job experimental kernel build: $log"
+rc=0
+timeout --kill-after=15s 120m nice -n 15 ionice -c3 env -u MAKEFLAGS -u MFLAGS \
+    make -j1 -C "$src" build "${opts[@]}" > "$log" 2>&1 || rc=$?
+if (( rc != 0 )); then
+    echo "Kernel build failed (exit $rc); full log: $log" >&2
+    grep -E 'error:|Error |Undefined symbols|ld:' "$log" | tail -40 | cut -c1-1000 >&2 || true
+    exit "$rc"
+fi
+kernel=$(find "$run/obj" "$run/sym" "$run/dst" -type f \( -name kernel -o -name kernel.development \) -print -quit)
+[[ -n $kernel ]] || fail "No kernel output found; see $log"
+file -b "$kernel" | grep -q 'Mach-O 64-bit x86_64 executable' || fail 'Built kernel has wrong format.'
+[[ $("$tc/bin/lipo" -archs "$kernel") == x86_64 ]] || fail 'Built kernel has unexpected architecture set.'
+"$tc/bin/nm" "$kernel" > "$run/kernel-symbols.txt"
+for sym in _vstart _linux64_hook _linux64_slide; do
+    grep -q " $sym$" "$run/kernel-symbols.txt" || fail "Missing hosted kernel symbol $sym"
+done
+cp -- "$kernel" "$run/xnu-hosted.kernel"
+sha256sum "$run/xnu-hosted.kernel" > "$run/xnu-hosted.kernel.sha256"
+cat "$run/xnu-hosted.kernel.sha256"
+echo "PASS: built hosted x86_64 Mach-O; not boot-tested. Output: $run/xnu-hosted.kernel"

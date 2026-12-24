@@ -15,6 +15,8 @@ permissions:
 
 jobs:
   clang:
+    # Allow verification-only follow-up commits during an existing build.
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip compiler]') }}
     name: Linux Clang with XNU allocator builtins
     runs-on: ubuntu-24.04
     timeout-minutes: 300

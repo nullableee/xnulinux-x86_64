@@ -72,9 +72,12 @@ manifest() {
 # implementation must distinguish pointers/data, handle layouts, annotations
 # and reject an incompatible type, in both languages XNU uses.
 verify_compiler() {
-    local prefix=$1 clang cxx
+    local prefix=$1 clang cxx resource
     clang="$prefix/bin/clang"; cxx="$prefix/bin/clang++"
     [[ -x $clang && -x $cxx ]] || die "incomplete Clang install: $prefix"
+    resource=$("$clang" -print-resource-dir)
+    [[ -f $resource/include/stdint.h && -f $resource/include/stddef.h ]] ||
+        die "compiler resource headers missing: $resource"
     cmp -s "$prefix/share/xnu-clang-build/manifest" <(manifest) ||
         die "compiler pin/variant mismatch: $prefix"
     "$clang" -target "$TARGET" -mkernel -Werror=unknown-attributes -fsyntax-only -x c - <<'C'
@@ -96,15 +99,22 @@ const char *signature = __builtin_xnu_type_signature(struct mixed);
 C
     "$cxx" -target "$TARGET" -mkernel -std=c++17 -Werror=unknown-attributes -fsyntax-only -x c++ - <<'CXX'
 struct Mixed { void *p; unsigned long n; };
+struct Polymorphic { virtual void f(); unsigned long n; };
+struct Derived : Polymorphic { void *p; };
 template <class T> constexpr unsigned long summary() { return __builtin_xnu_type_summary(T); }
 template <class T> constexpr const char *sig() { return __builtin_xnu_type_signature(T); }
 static_assert(summary<Mixed>() == 6, "template-instantiated summary");
+static_assert(summary<Polymorphic>() == 6 && sig<Polymorphic>()[0] == '1', "vtable pointer");
+static_assert(summary<Derived>() == 6, "inherited vtable pointer");
+static_assert(summary<void *[2]>() == 2, "array layout");
 static_assert(sig<Mixed>()[0] == '1' && sig<Mixed>()[1] == '2' && sig<Mixed>()[2] == 0,
               "signature contents");
 static_assert(!__builtin_xnu_types_compatible(void *, unsigned long), "different layout");
 CXX
     # Compile a tiny actual Mach-O object. No SDK, no linking or execution.
     "$clang" -target "$TARGET" -mkernel -ffreestanding -c -x c -o - - <<'C' |
+#include <stdint.h>
+_Static_assert(sizeof(uintptr_t) == 8, "resource header ABI");
 void xnu_clang_probe(void) {}
 C
         python3 -c 'import struct,sys; b=sys.stdin.buffer.read(); assert len(b)>=32 and struct.unpack_from("<4I",b)[:2]==(0xfeedfacf,0x1000007) and struct.unpack_from("<4I",b)[3]==1, "not Mach-O x86_64 object"'
@@ -130,7 +140,7 @@ free_kib=$(df -Pk -- "$work_root" | awk 'END {print $4}')
 [[ $free_kib =~ ^[0-9]+$ && $free_kib -ge $((MIN_FREE_GIB * 1024 * 1024)) ]] ||
     die "need at least ${MIN_FREE_GIB} GiB free in $work_root"
 work=$(mktemp -d -- "$work_root/xnu-clang-work.XXXXXXXX")
-stage=$(mktemp -d -- "$(dirname -- "$output")/.xnu-clang-stage.XXXXXXXX")
+stage=
 cleanup() {
     # These are private paths created by mktemp above, not caller source trees.
     rm -rf -- "$work"
@@ -139,6 +149,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+stage=$(mktemp -d -- "$(dirname -- "$output")/.xnu-clang-stage.XXXXXXXX")
 mkdir -p "$stage/share/xnu-clang-build"
 
 echo "LLVM $LLVM_REV, UniXNU $UNIXNU_REV; JOBS=$JOBS"
