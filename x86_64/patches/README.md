@@ -10,9 +10,11 @@ for p in x86_64/patches/0*.patch; do git apply "$p"; done
 ```
 
 The original twelve patches apply cleanly, in order, to the stock `xnu-12377.121.6` tree
-(verified with a detached worktree at the baseline commit). Patch 0013 was
-checked against the exact upstream serial files and prior touched headers; its
-full Xcode kernel build and isolated boot still need verification.
+(verified with a detached worktree at the baseline commit). Patches 0013
+and 0014 have since been included in a source-built native Linux Mach-O and
+tested in isolated Linux/QEMU. The Xcode build of the latest series has not
+yet been repeated. See [boot debugging](../docs/boot-debug.md) for milestones
+and remaining blockers.
 
 | # | File | Contents | Status |
 |---|---|---|---|
@@ -26,9 +28,10 @@ full Xcode kernel build and isolated boot still need verification.
 | 0008 | `0008-skip-driverkit-exporthdrs.patch` | Skip iig-generated DriverKit header export on CLT runners | applied OK |
 | 0009 | `0009-trustcache-api-stub.patch` | Minimal `TrustCache/API.h` stub for missing SDK header | applied OK |
 | 0010 | `0010-sdk-header-stubs.patch` | Minimal CodeSignature, CoreEntitlements V2, generated DriverKit and libfirehose header stubs | applied OK |
-| 0011 | `0011-linux64-x86-idle-pts-image-map.patch` | Copy host mappings into `IdlePML4` and remap `__TEXT` onward, including `__HIB` at `vmlow` | applied OK |
+| 0011 | `0011-linux64-x86-idle-pts-image-map.patch` | Copy supplied host mappings into `IdlePML4` and remap the relocated image from `__TEXT` onward | applied OK |
 | 0012 | `0012-linux64-x86-vstart-trace.patch` | Source-level early `vstart()` trace hooks; no loader instruction patching required | applied OK |
-| 0013 | `0013-linux64-x86-hosted-console.patch` | Skip native UART hardware probing in hosted mode; bounded scalar serial and formatted console logging | patch applies; runtime pending |
+| 0013 | `0013-linux64-x86-hosted-console.patch` | Skip native UART hardware probing in hosted mode; bounded scalar serial and formatted console logging | native link and early boot tested; full console path pending |
+| 0014 | `0014-linux64-x86-hib-double-map.patch` | Rebuild canonical hosted `__HIB` mappings from relocated image PA and mirror final PTE frames into randomized double map, preserving execute/write permissions | native link; QEMU LDT/TSS loaded |
 
 ### Hosted console ABI
 
@@ -43,8 +46,11 @@ path. Only hosted console output changes; native serial paths remain intact.
 
 ## Still missing after this series
 
-- Getting through `cpu_desc_load()` in early `i386_init()`; see
-  `../docs/boot-debug.md` for the current trace and probe ids.
+- The native HIB-patched kernel has passed LDT/TSS loading in
+  `cpu_desc_load()`. It next faults on a guest-stack push immediately
+  after switching to Linux CR3 in `xnu_world_upcall_x86`; establishing a
+  correct world-switch stack contract remains the blocker. See
+  [current boot evidence](../docs/boot-debug.md#текущая-сборка-0014).
 - Real interrupt/timer injection (currently virtual IF + host calls only).
 - Full ring-3 execution path (the notification exists; XNU's own `ret_to_user` still has to be exercised with real user mappings).
 - Host disk/ramdisk calls in `xnu_hook_x86.c` (call numbers `820/821` and `994/995` are declared but not dispatched).

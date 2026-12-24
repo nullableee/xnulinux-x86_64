@@ -1,12 +1,20 @@
 # Experimental XNU build on Linux (x86_64)
 
-**Status, 2026-12-24:** this is a second build route, not a successful Linux
-kernel build yet. The prior macOS 15 ARM/Xcode 26.3 job produced a verified
-`xnu-12377.121.6` DEVELOPMENT_X86_64 Mach-O
+**Status, 2026-12-24:** native Linux compilation and final linking of the
+actual `xnu-12377.121.6` DEVELOPMENT_X86_64 kernel succeeded in a staged retry
+using its existing Linux-built object tree and the fixes in `0ec8811`.
+The resulting Mach-O entered `vstart` in the isolated Linux/QEMU guest
+and completed early platform initialization. The first boot faulted in CPU
+descriptor setup; the subsequent patch 0014 image successfully loaded LDT/TSS
+and moved the blocker to the stack used during the XNU-to-Linux world switch.
+See [boot debugging](boot-debug.md) for both boot results. This is not a
+successful XNU boot or working macOS userland.
+
+The prior macOS 15 ARM/Xcode 26.3 job produced a verified same-tag kernel
 ([run 51558739923](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51558739923)).
-Keep that workflow as the tested fallback until the Linux route also builds and
-its artifact passes the isolated guest checks. Neither a compiler smoke test
-nor a successful link alone proves that XNU boots or macOS userland works.
+Keep that workflow as the tested build fallback. The full fresh Linux recipe
+below incorporates the staged link fixes, but a fresh complete run has not
+yet been verified.
 
 ## Inputs and provenance
 
@@ -14,7 +22,7 @@ nor a successful link alone proves that XNU boots or macOS userland works.
   downloaded archive `~/w/build/xnulinux-linux-cross/xnu-12377.121.6.tar.gz`
   has SHA256 `3898466e5f4ba16c6e2ea291987e097792349a0b34dda89191c4b5e8da29118c`.
   Source: <https://github.com/apple-oss-distributions/xnu/tree/xnu-12377.121.6>.
-* Apply the repository's existing `x86_64/patches/0001-*` through `0013-*`
+* Apply the repository's existing `x86_64/patches/0001-*` through `0014-*`
   in lexical order, then apply [`host-setup.patch`](../scripts/linux/host-setup.patch)
   and [`driverkit-export.patch`](../scripts/linux/driverkit-export.patch).
   Neither Linux-only patch belongs to the shared hosted-XNU series used by
@@ -52,6 +60,22 @@ nor a successful link alone proves that XNU boots or macOS userland works.
   (not constant-valued builtin macros), then verifies the resulting compiler.
   The verified compiler artifact came from Ubuntu
   [run 51576192996](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51576192996).
+* Darwin 25.5's kernel profiling ABI requires raw profile format v10 and the
+  XNU-compatible size/writer function signatures. The ravynOS SDK's
+  `libcc_kext.a` is insufficient for those profile symbols. Use
+  [`build-xnu-profile-runtime.sh`](../scripts/build-xnu-profile-runtime.sh) to
+  compile the six freestanding compiler-rt profile objects from
+  `llvmorg-20.1.8` (peeled commit `87f0227cb60147a26a1eeb4fb06e3b505e9c7261`),
+  with hashed source/header provenance and the verified Darwin-target
+  compiler. This is not the userspace file/atexit profile runtime. The
+  wrapper requires the archive and its SHA256 and verifies the copy it links
+  ahead of `-lcc_kext`. Do not substitute newer raw v11 code simply because
+  it exports similarly named functions.
+* The Linux C++ wrapper preserves KLD global destructors as real Mach-O
+  `__mod_term_func` entries using
+  `-mllvm -disable-atexit-based-global-dtor-lowering` for target code
+  generation. A userspace `___cxa_atexit` dependency is not a valid kernel
+  implementation, nor is dropping the destructor.
 * DriverKit interface generation requires real IIG header and implementation
   output. The old local `iig-linux` emits unprocessed DSL and placeholders;
   it is **not** a supported generator. There are two mutually exclusive routes:
@@ -98,6 +122,10 @@ export XNU_HOST_MACHO_HEADERS="$HOME/w/DarwinOS-fork/Developer/Default.xctoolcha
 export XNU_HOST_MACHO_LIBDIR="$tc/lib"
 export HOST_TCSH="$root/tcsh-tool/root/usr/bin/tcsh"
 
+# Verified freestanding compiler-rt raw v10 archive from the native link.
+export XNU_PROFILE_RUNTIME="$root/profile-runtime-v10/libxnu_profile.a"
+export XNU_PROFILE_RUNTIME_SHA256=3c9019666e697a5ce5f4a7b7f6d6c411e58c33fedccb9d08ff5d526236b91a5f
+
 # Explicit native IIG candidate already verified on this workstation.
 unset IIG_BUNDLE
 export IIG_TOOL="$root/iig-bootstrap/bin/iig"
@@ -108,9 +136,11 @@ nice -n 15 ionice -c3 x86_64/scripts/build-xnu-on-linux.sh --check \
     "$root/source" "$root/preflight" "$tc" "$sdk"
 ```
 
-Verified result with these exact inputs and patched Clang 24: **all preflight
-gates passed**, including native IIG and allocator traits. The following is
-prerequisite evidence, not proof of a complete kernel build or boot:
+The original preflight passed with these tools and patched Clang 24,
+including native IIG and allocator traits. The two subsequent link fixes
+also have individually verified archive and destructor tests. A fresh
+preflight with the new mandatory profile gate must pass before starting a
+new full build. The following is prerequisite evidence:
 
 * Native x86_64 ELF host compiler; separate Mach-O target compiler.
 * Kernel-shaped Mach-O high-address `__HIB`/`__TEXT`, `LC_UNIXTHREAD`,
@@ -131,6 +161,9 @@ prerequisite evidence, not proof of a complete kernel build or boot:
 * Patched Clang provides the required allocator builtins in both C and C++;
   the explicit x86 UD1 trap fixture preserves all tested trap IDs and decoder
   layout.
+* The pinned profile archive passed x86_64 Mach-O, raw v10 ABI and required
+  symbol checks. Recompiling the actual `libsa/bootstrap.cpp` preserved its
+  KLD destructor in `__mod_term_func` without `___cxa_atexit`.
 * Strict plist conversion and symbol-set checks use a native `plistlib`
   implementation independent of Apple tooling.
 * Native IIG generated 19 real header/implementation pairs (18 DriverKit and
@@ -142,10 +175,9 @@ prerequisite evidence, not proof of a complete kernel build or boot:
   headers byte-for-byte, rather than exporting the older external stubs.
 
 Evidence: `~/w/build/xnulinux-linux-cross/preflight/linux-xnu.VyIvi2N3/`
-(`inputs.txt` and `probe/*.log`). Full native XNU compilation is still under
-test; earlier compile attempts exposed source/SDK compatibility issues not
-covered by the preflight. In particular matching IIG IDs, syntax and sampled
-symbols does not establish the full RPC wire ABI.
+(`inputs.txt` and `probe/*.log`, before the new profile/dtor gates).
+Matching IIG IDs, syntax and sampled symbols does not establish the full
+RPC wire ABI, even though the kernel now links.
 
 For a fresh prepared source tree from the same authorized official archive,
 use a new directory, verify the recorded hash, unpack once, and apply patches
@@ -231,7 +263,28 @@ resource directory is needed, set `IIG_RESOURCE_DIR` to the corresponding
 host resource directory. Neither route allows fallback to the old placeholder
 IIG or a raw generated header.
 
-## Full build, with verified compiler and IIG inputs
+## Prepare the pinned profile runtime
+
+To build the archive from scratch using the verified compiler and Darwin SDK,
+choose a new output prefix (the builder refuses to replace an existing one):
+
+```bash
+profile="$root/profile-runtime-v10-new"
+nice -n 15 ionice -c3 x86_64/scripts/build-xnu-profile-runtime.sh \
+    "$profile" "$prefix" "$sdk"
+export XNU_PROFILE_RUNTIME="$profile/libxnu_profile.a"
+read -r XNU_PROFILE_RUNTIME_SHA256 _ < "$profile/libxnu_profile.a.sha256"
+export XNU_PROFILE_RUNTIME_SHA256
+```
+
+An optional fourth argument supplies an offline LLVM source root containing
+`compiler-rt/`; the same pinned source hashes are enforced. The builder
+records the source revision, compiler/SDK header hashes and archive digest.
+Both `XNU_PROFILE_RUNTIME` and `XNU_PROFILE_RUNTIME_SHA256` are mandatory for
+the Linux kernel wrapper, including its preflight. The runtime archive is
+copied privately and digest-checked before the linker may use it.
+
+## Full build, with verified compiler, IIG and profile inputs
 
 Verify the successful compiler CI run's identity and artifact checksum before
 extracting only the compiler package into a private user directory. The
@@ -240,7 +293,7 @@ compiler workflow uploads `xnu-clang-linux-x86_64.tar.gz` and its SHA256 with
 must pass the script's compiler verification (including semantic traits):
 
 ```bash
-# Use the exports from the preflight and the chosen IIG route above.
+# Use the exports from the preflight, chosen IIG route and profile runtime above.
 x86_64/scripts/build-xnu-clang-linux.sh --verify --output "$prefix"
 x86_64/scripts/build-xnu-on-linux.sh --check "$root/source" "$root/preflight" "$tc" "$sdk"
 ```
@@ -261,8 +314,36 @@ with `_vstart`, `_linux64_hook`, `_linux64_slide` and SHA256 in the private
 output directory. Then run the existing real-kernel isolated QEMU harness with
 that exact artifact; do not enable historical hard-coded probes on a new build.
 
+## Native link and first QEMU boot evidence
+
+The 2026-12-24 staged native retry reused the complete
+DEVELOPMENT_X86_64 Linux-built object tree, rebuilt the actual KLD bootstrap
+object, and linked with the pinned v10 archive using the recorded link inputs.
+It produced the hosted x86_64 Mach-O with the required hosted symbols and
+without unresolved symbols. This is the artifact associated with the link
+fixes in `0ec8811`, not a kernel downloaded from the macOS workflow.
+
+* Image: `xnu-hosted.kernel`, 24,438,280 bytes.
+* SHA256: `cb752836d28f12fac4f2f23b500d141f3b5a45c84f165fbfbce6f17de7c5b290`.
+* Local evidence: `$root/kernel-build/linux-xnu.1u9BZyQB/retry-v10-staged/`
+  (compiler log, link argv, filelist, symbols and SHA256).
+* First boot evidence:
+  `~/w/build/xnulinux-smoke-20261224/real-xnu/linux-native-v10-1532Z/`.
+  The exact native artifact reached `vstart`, slid the kernel headers,
+  reported `PE_init_platform done` and entered `Idle_PTs_init`. QEMU's CPU
+  trace subsequently reports `#GP(0x30)` at `lldtw` in `cpu_desc_load`,
+  followed by a double/triple fault. The early descriptor mapping is the
+  original blocker. The HIB-patched staged image (24,438,384 bytes,
+  SHA256 `909b7a125c2efd91db4823c80f606b8de7507f15b0317722d135c25ade15a337`)
+  then loaded both LDT and TSS but faulted at the first push in the host upcall
+  prologue after changing CR3. See [current boot evidence](boot-debug.md).
+  No macOS userland or graphics was demonstrated.
+
 For later CI integration, keep toolchain construction in a separate
 Ubuntu-hosted job keyed by compiler script/revision and Linux runner
 architecture. Its verified artifact/cache can feed XNU builds. Start the new
 kernel CI by explicit dispatch, bound work and retain full logs/artifact on a
-real failure. The existing macOS workflow remains the known-good fallback.
+real failure. The existing macOS workflow remains the known-good fallback for the previously
+verified build. A Linux-focused commit may explicitly use `[skip macos]` to
+avoid another automatic macOS runner allocation; manual dispatch still runs
+and cross-platform verification of the new source changes remains separate.

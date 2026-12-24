@@ -1,0 +1,118 @@
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -385,6 +385,66 @@
+ 
+ void doublemap_init(uint8_t);
+ 
++/*
++ * Hosted boot_args->kaddr denotes the physical copy of __TEXT, not the
++ * first byte of __HIB. The loader copies all loadable segments at offsets
++ * relative to the minimum segment VM address. Rebuild the canonical HIB
++ * translations before mirroring them into the double map.
++ */
++static unsigned long
++hosted_hib_pte_index(uintptr_t va)
++{
++	if (va < KERNEL_BASE || (va & PAGE_MASK) != 0 ||
++	    ((va - KERNEL_BASE) >> PAGE_SHIFT) >= NKPT * PTE_PER_PAGE) {
++		panic("Invalid hosted HIB bootstrap VA");
++	}
++	return (va - KERNEL_BASE) >> PAGE_SHIFT;
++}
++
++static void
++hosted_hib_map(void)
++{
++	kernel_segment_command_t *hib;
++	uintptr_t kva = (uintptr_t)&_mh_execute_header;
++	uintptr_t kpa, offset;
++	unsigned long index, npages;
++
++	if (kernelBootArgs == NULL || kernelBootArgs->kaddr == 0) {
++		panic("Missing hosted kernel physical base");
++	}
++	kpa = kernelBootArgs->kaddr;
++	hib = getsegbynamefromheader(&_mh_execute_header, "__HIB");
++	if (hib == NULL || hib->vmaddr >= kva || kva < KERNEL_BASE ||
++	    ((kpa | kva | hib->vmaddr) & PAGE_MASK) != 0 ||
++	    hib->vmsize == 0) {
++		panic("Invalid hosted HIB segment");
++	}
++
++	offset = kva - hib->vmaddr;
++	/* HIB must lie entirely below TEXT, and the PA subtraction must not
++	 * wrap. offset is page-aligned, so rounding vmsize is also safe. */
++	if (hib->vmsize > offset || kpa < offset) {
++		panic("Invalid hosted HIB offset");
++	}
++	index = hosted_hib_pte_index(hib->vmaddr);
++	npages = round_page_64(hib->vmsize) >> PAGE_SHIFT;
++	if (npages > NKPT * PTE_PER_PAGE - index) {
++		panic("Hosted HIB exceeds bootstrap page tables");
++	}
++	fillkpt(KPTphys, INTEL_PTE_WRITE, kpa - offset, (int)index, (int)npages);
++}
++
++static uintptr_t
++hosted_hib_page_pa(uintptr_t va)
++{
++	pt_entry_t pte = KPTphys[hosted_hib_pte_index(va)];
++
++	if (!(pte & INTEL_PTE_VALID)) {
++		panic("Missing hosted HIB canonical mapping");
++	}
++	return pte_to_pa(pte);
++}
++
+ static void
+ Idle_PTs_init(void)
+ {
+@@ -424,6 +484,10 @@
+ 		}
+ 	}
+ 
++	if (linux64_hook) {
++		hosted_hib_map();
++	}
++
+ 	/* IdlePTD */
+ 	fillkpt(IdlePTD,
+ 	    INTEL_PTE_WRITE, (uintptr_t)ID_MAP_VTOP(KPTphys), 0, NKPT);
+@@ -445,8 +509,10 @@
+ 	 */
+ 	rand64 = early_random();
+ 	physmap_init(rand64 & 0xFF, &new_physmap_base, &new_physmap_max);
+-	doublemap_init((rand64 >> 8) & 0xFF);
+-	idt64_remap();
++	if (!linux64_hook) {
++		doublemap_init((rand64 >> 8) & 0xFF);
++		idt64_remap();
++	}
+ 
+ 	/*
+ 	 * LINUX64: the world switch, the hook gate and the stacks live in host
+@@ -500,6 +566,12 @@
+ 
+ 			pte[pte_i] = (uintptr_t)pa | INTEL_PTE_WRITE | INTEL_PTE_VALID;
+ 		}
++	}
++
++	/* Mirror the final canonical translations, including hosted overrides. */
++	if (linux64_hook) {
++		doublemap_init((rand64 >> 8) & 0xFF);
++		idt64_remap();
+ 	}
+ 
+ 	postcode(VSTART_SET_CR3);
+@@ -1321,7 +1393,9 @@
+ 			} else {
+ 				template |= INTEL_PTE_WRITE | INTEL_PTE_NX;  /* Writeable, NX */
+ 			}
+-			dblmapL1[0].entries[j] = ((uintptr_t)ID_MAP_VTOP(hdescc)) | template;
++			uintptr_t pa = linux64_hook ? hosted_hib_page_pa(hdescc) :
++			    (uintptr_t)ID_MAP_VTOP(hdescc);
++			dblmapL1[0].entries[j] = pa | template;
+ 			hdescc += PAGE_SIZE;
+ 		}
+ 	}

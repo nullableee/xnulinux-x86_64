@@ -21,6 +21,9 @@ permissions:
 
 jobs:
   kernel:
+    # Let Linux bring-up commits opt out of another hosted macOS build.
+    # Manual dispatch always remains available for cross-platform validation.
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip macos]') }}
     name: XNU x86_64 hosted kernel
     # Cross-compile for X86_64 on an ARM64 runner; host tools run natively.
     runs-on: macos-15
