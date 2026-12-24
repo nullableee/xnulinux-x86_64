@@ -23,6 +23,7 @@
 #include <linux/stddef.h>
 #include <linux/vmalloc.h>
 #include <linux/kthread.h>
+#include <linux/sched/task_stack.h>
 #include <linux/delay.h>
 #include <linux/random.h>
 
@@ -259,35 +260,45 @@ static u64_t *pt_child_table(struct init_pt *pt, u64_t pt_pa, u64_t *parent,
 	return (u64_t *)((char *)pt->region.va + (pa - pt_pa));
 }
 
-static void record_host_map(u64_t va, u64_t pa)
+static int record_host_map(u64_t va, u64_t pa)
 {
 	unsigned int i;
 
-	if (host_map_store.count >= LINUX64_HOST_MAP_MAX)
-		return;
+	if (!pa || ((va | pa) & (PAGE_SIZE - 1)))
+		return -EINVAL;
 	for (i = 0; i < host_map_store.count; i++) {
 		if (host_map_store.va[i] == va) {
 			host_map_store.pa[i] = pa;
-			return;
+			return 0;
 		}
 	}
+	if (host_map_store.count >= LINUX64_HOST_MAP_MAX)
+		return -ENOSPC;
 	host_map_store.va[host_map_store.count] = va;
 	host_map_store.pa[host_map_store.count] = pa;
 	host_map_store.count++;
+	return 0;
 }
 
-static void map_host_page(struct init_pt *pt, u64_t pt_pa, unsigned long va)
+static int map_host_page(struct init_pt *pt, u64_t pt_pa, unsigned long va,
+    bool sparse)
 {
-	struct page *page = vmalloc_to_page((void *)va);
+	struct page *page = NULL;
 	u64_t *pdpt, *pde, *pte;
 	unsigned long pml4_i, pdpt_i, pde_i, pte_i;
 	u64_t pa;
+	int err;
 
+	if (is_vmalloc_addr((void *)va) ||
+	    (va >= MODULES_VADDR && va < MODULES_END))
+		page = vmalloc_to_page((void *)va);
+	else if (!sparse && virt_addr_valid((void *)va))
+		page = virt_to_page((void *)va);
 	if (!page)
-		return;
+		return sparse ? 0 : -ENOENT;
 	pa = page_to_phys(page);
 	if (!pa)
-		return;
+		return -EINVAL;
 
 	pml4_i = (va >> 39) & 0x1ffUL;
 	pdpt_i = (va >> 30) & 0x1ffUL;
@@ -297,55 +308,96 @@ static void map_host_page(struct init_pt *pt, u64_t pt_pa, unsigned long va)
 	pdpt = pt_child_table(pt, pt_pa, pt->pml4, pml4_i,
 	    pt->host_pdpt, &pt->n_host_pdpt, HOST_PDPT_PAGES, PT_HOST_PDPT);
 	if (!pdpt)
-		return;
+		return -ENOSPC;
 	pde = pt_child_table(pt, pt_pa, pdpt, pdpt_i,
 	    pt->host_pde, &pt->n_host_pde, HOST_PDE_PAGES, PT_HOST_PDE);
 	if (!pde)
-		return;
+		return -ENOSPC;
 	pte = pt_child_table(pt, pt_pa, pde, pde_i,
 	    pt->host_pte, &pt->n_host_pte, HOST_PTE_PAGES, PT_HOST_PTE);
 	if (!pte)
-		return;
+		return -ENOSPC;
+	err = record_host_map(va, pa);
+	if (err)
+		return err;
 	pte[pte_i] = pa | PT_E_PRESENT | PT_E_WRITABLE;
-	record_host_map(va, pa);
+	return 0;
 }
 
-static void map_host_range(struct init_pt *pt, u64_t pt_pa,
-    unsigned long start, unsigned long end)
+static int map_host_range(struct init_pt *pt, u64_t pt_pa,
+    unsigned long start, unsigned long end, bool sparse)
 {
 	unsigned long va;
+	int err;
 
-	for (va = start & PAGE_MASK; va < end; va += PAGE_SIZE)
-		map_host_page(pt, pt_pa, va);
+	if (end <= start)
+		return -EINVAL;
+	for (va = start & PAGE_MASK; va < end; va += PAGE_SIZE) {
+		err = map_host_page(pt, pt_pa, va, sparse);
+		if (err) {
+			pr_err("xnu86: host map failed for VA 0x%lx (%d, %u/%d entries)\n",
+			    va, err, host_map_store.count, LINUX64_HOST_MAP_MAX);
+			return err;
+		}
+	}
+	return 0;
 }
 
-static void map_host_code(struct init_pt *pt, u64_t pt_pa,
+static int map_host_code(struct init_pt *pt, u64_t pt_pa,
     u64_t xnu_stack_va, u64_t stack_size)
 {
-	unsigned long sp = (unsigned long)&sp;
+	unsigned long stack_base = (unsigned long)task_stack_page(current);
 	unsigned long xnu = (unsigned long)xnu_world_call_x86;
 	unsigned long fki = (unsigned long)fki_x86_enter;
-	unsigned long worlds_va = (unsigned long)worlds;
-	unsigned long cr3_va = (unsigned long)&xnu_host_cr3_x86;
-	unsigned long phase_va = (unsigned long)&fki_x86_phase;
-	unsigned long phase_arg_va = (unsigned long)&fki_x86_phase_arg;
+	const struct {
+		unsigned long va, size;
+	} required[] = {
+		{ (unsigned long)worlds, sizeof(worlds) },
+		{ (unsigned long)xnu_worlds_x86,
+		    sizeof(xnu_worlds_x86[0]) * LINUX64_X86_CPU_SLOTS },
+		{ (unsigned long)&fki_x86_phase, sizeof(fki_x86_phase) },
+		{ (unsigned long)&fki_x86_phase_arg, sizeof(fki_x86_phase_arg) },
+		{ stack_base, THREAD_SIZE },
+		{ xnu_stack_va, stack_size },
+		{ xnu, 1 },
+		{ (unsigned long)xnu_world_upcall_x86, 1 },
+		{ (unsigned long)xnu_world_hook_trampoline_x86, 1 },
+		{ fki, 1 },
+	};
+	unsigned int i;
+	int err;
 
-	map_host_range(pt, pt_pa, xnu - 4 * PAGE_SIZE, xnu + 4 * PAGE_SIZE);
-	map_host_range(pt, pt_pa, fki - 8 * PAGE_SIZE, fki + 8 * PAGE_SIZE);
-	map_host_range(pt, pt_pa, worlds_va - PAGE_SIZE,
-	    worlds_va + 4 * PAGE_SIZE);
-	map_host_range(pt, pt_pa, cr3_va - PAGE_SIZE, cr3_va + PAGE_SIZE);
-	/* The trampoline and load_state_asm store breadcrumbs after CR3. */
-	map_host_range(pt, pt_pa, phase_va - PAGE_SIZE, phase_va + PAGE_SIZE);
-	map_host_range(pt, pt_pa, phase_arg_va - PAGE_SIZE,
-	    phase_arg_va + PAGE_SIZE);
-	map_host_range(pt, pt_pa, sp - 16 * PAGE_SIZE, sp + 16 * PAGE_SIZE);
-	map_host_range(pt, pt_pa, xnu_stack_va, xnu_stack_va + stack_size);
+	/* The upcall must be able to find its world and park the guest frame
+	 * before leaving the guest page tables. The return switches back to
+	 * them while still unwinding frames on this task's Linux stack.
+	 * Map actual objects/stacks, not arbitrary neighboring vmalloc pages. */
+	if (!stack_base || (unsigned long)&stack_base < stack_base ||
+	    (unsigned long)&stack_base >= stack_base + THREAD_SIZE)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(required); i++) {
+		err = map_host_range(pt, pt_pa, required[i].va,
+		    required[i].va + required[i].size, false);
+		if (err)
+			return err;
+	}
+	/* Include code around the transition functions, including FKI's
+	 * adjacent load_state_asm (not exported separately). Gaps between
+	 * allocated text pages are fine; running out of mappings is not. */
+	err = map_host_range(pt, pt_pa, xnu - 4 * PAGE_SIZE,
+	    xnu + 4 * PAGE_SIZE, true);
+	if (err)
+		return err;
+	err = map_host_range(pt, pt_pa, fki - 8 * PAGE_SIZE,
+	    fki + 8 * PAGE_SIZE, true);
+	if (err)
+		return err;
 	debugf("pt: host sp=0x%lx xnu=0x%lx fki=0x%lx worlds=0x%lx "
 	    "cr3var=0x%lx stack=0x%llx pdpt/pde/pte=%u/%u/%u map=%u\n",
-	    sp, xnu, fki, worlds_va, cr3_va,
+	    stack_base, xnu, fki, (unsigned long)worlds,
+	    (unsigned long)&xnu_host_cr3_x86,
 	    (unsigned long long)xnu_stack_va, pt->n_host_pdpt,
 	    pt->n_host_pde, pt->n_host_pte, host_map_store.count);
+	return 0;
 }
 
 static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
@@ -356,6 +408,7 @@ static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
 	unsigned long id_n_pde, k_pages, k_first_pt, k_n_pte, dm_base;
 	unsigned long pt_size, i, n;
 	u64_t pa;
+	int err;
 
 	if (!map_top || map_top > BOOT_PT_WINDOW || vmlow < XNU_VM_MIN_KERNEL ||
 	    (vmlow & (PAGE_SIZE - 1)) || vmhigh <= vmlow ||
@@ -454,7 +507,12 @@ static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
 		    PT_E_PRESENT | PT_E_WRITABLE;
 
 	/* Host pages that are live on both sides of the CR3 switch. */
-	map_host_code(pt, pa, xnu_stack_va, stack_size);
+	err = map_host_code(pt, pa, xnu_stack_va, stack_size);
+	if (err) {
+		kfree(pt->pte_k);
+		fki_x86_shared_free(&pt->region);
+		return err;
+	}
 
 	xnu_doublemap_pdpt_pa_x86 = pt->dm_pdpt_pa;
 	*out_phys = pa;
@@ -732,11 +790,19 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 
 		for (p = 0; p < 0x40; p++) {
 			u64_t off = (u64_t)p << PAGE_SHIFT;
-			record_host_map(vmlow + off, kc_pa + off);
+			if (off >= img.text_vmaddr - vmlow)
+				break;
+			err = record_host_map(vmlow + off, kc_pa + off);
+			if (err)
+				goto out_stack_failure;
 		}
 		for (i = 0; i < ARRAY_SIZE(hib_data_pages); i++) {
 			u64_t off = (u64_t)hib_data_pages[i] << PAGE_SHIFT;
-			record_host_map(vmlow + off, kc_pa + off);
+			if (off >= img.text_vmaddr - vmlow)
+				continue;
+			err = record_host_map(vmlow + off, kc_pa + off);
+			if (err)
+				goto out_stack_failure;
 		}
 		debugf("loader: remapped __HIB va=0x%llx pa=0x%llx (%u pages)\n",
 		    (unsigned long long)vmlow, (unsigned long long)kc_pa,
@@ -744,26 +810,21 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	}
 	/* Preserve the static aliases of our boot structures across CR3 switches.
 	 * Recorded last so they win over any overlapping __HIB page. */
-	record_host_map(XNU_VM_MIN_KERNEL | mem.ba.pa, mem.ba.pa);
-	record_host_map(XNU_VM_MIN_KERNEL | mem.dt.pa, mem.dt.pa);
-	record_host_map(XNU_VM_MIN_KERNEL | efi_region.pa, efi_region.pa);
+	err = record_host_map(XNU_VM_MIN_KERNEL | mem.ba.pa, mem.ba.pa);
+	if (!err)
+		err = record_host_map(XNU_VM_MIN_KERNEL | mem.dt.pa, mem.dt.pa);
+	if (!err)
+		err = record_host_map(XNU_VM_MIN_KERNEL | efi_region.pa, efi_region.pa);
+	if (err)
+		goto out_stack_failure;
 	debugf("loader: static alias ba=0x%llx dt=0x%llx efi=0x%llx\n",
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | mem.ba.pa),
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | mem.dt.pa),
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | efi_region.pa));
 	err = build_init_pt(&pt, kc_pa, vmlow, vmlow + kc_size, (u64_t)ram_mb << 20,
 	    stack_va, stack_size, &cr3_phys);
-	if (err) {
-		pr_err("xnu86: cannot build initial page tables (%d)\n", err);
-		if (xnu_stack_thread) {
-			kthread_stop(xnu_stack_thread);
-			xnu_stack_thread = NULL;
-		}
-		xnu_stack_host = NULL;
-		xnu_stack_top = 0;
-		vfree(stack_host);
-		return err;
-	}
+	if (err)
+		goto out_stack_failure;
 	/* Idle_PTs_init() rebuilds page tables; hand it the host mappings. */
 	((struct x86_boot_args *)mem.ba.va)->host_map = host_map_store;
 
@@ -833,6 +894,17 @@ out_xsave:
 	fki_x86_shared_free(&mem.linux_xsave);
 	fki_x86_shared_free(&mem.xsave);
 	free_init_pt(&pt);
+	vfree(stack_host);
+	return err;
+
+out_stack_failure:
+	pr_err("xnu86: cannot build initial page tables (%d)\n", err);
+	if (xnu_stack_thread) {
+		kthread_stop(xnu_stack_thread);
+		xnu_stack_thread = NULL;
+	}
+	xnu_stack_host = NULL;
+	xnu_stack_top = 0;
 	vfree(stack_host);
 	return err;
 }

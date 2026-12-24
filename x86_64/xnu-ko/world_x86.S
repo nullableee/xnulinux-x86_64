@@ -57,6 +57,30 @@
 	.endm
 
 /*
+ * Every XNU-to-Linux transition must select the Linux stack while its
+ * mapping is still accessible in XNU, and THEN restore the host CR3.
+ * The current Linux context was saved by fki_x86_enter(), which may
+ * have run after Linux slept in a previous upcall.
+ */
+	.macro LOAD_HOST_CR3
+	movq	XW_LINUX_STATE(%r15), %rax	/* fki_x86_state.cr3 at offset zero */
+	movq	%rax, fki_x86_phase_arg(%rip)
+	movq	$20, fki_x86_phase(%rip)
+#ifndef XNU_WORLD_STACK_TEST
+	movq	%rax, %cr3
+#endif
+	.endm
+
+/* The unprivileged stack test models CR3 by making the guest stack
+ * inaccessible to the host. This code is not present in the module build. */
+	.macro TEST_HOST_CR3
+#ifdef XNU_WORLD_STACK_TEST
+	movq	%rax, %rdi
+	call	xnu_world_test_switch_cr3
+#endif
+	.endm
+
+/*
  * long xnu_world_call_x86(struct xnu_world_x86 *w, unsigned long fn,
  *                         unsigned long arg);
  */
@@ -114,7 +138,14 @@ xnu_world_abort_x86:
 	movl	$1, %eax
 .Lxnu_world_exit:
 	movq	%rax, XW_RUN_RESULT(%r15)
+#ifndef XNU_WORLD_STACK_TEST
+	cli
+	movq	%cr3, %r8
+	movq	%r8, XW_XNU_STATE(%r15)	/* actual final foreign CR3 */
+#endif
 	movq	XW_LINUX_RSP(%r15), %rsp
+	LOAD_HOST_CR3
+	TEST_HOST_CR3
 	movq	XW_HOOK_COOKIE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	leaq	XW_XNU_STATE(%r15), %rdx
@@ -139,7 +170,9 @@ xnu_world_abort_x86:
 /*
  * Internal continuation of xnu_world_hook_trampoline_x86, not a C entry.
  * rdi/rsi/rdx carry the three XNU hook arguments; r8 carries the actual
- * foreign CR3 sampled before the gate switched to the Linux page tables.
+ * foreign CR3 sampled by the gate. The guest page tables remain active
+ * while parking this frame: XNU may have left its loader-allocated stack
+ * for a private stack (e.g. low_eintstack in __HIB).
  * The world is found from the APIC ID, so no guest callee-saved register is
  * reserved across XNU execution.
  */
@@ -169,20 +202,22 @@ xnu_world_upcall_x86:
 
 	/* XNU's call site: the return address pushed by the original call.
 	 * The prologue pushed 56 bytes, so it sits at 56(%rsp). */
-	movq	56(%rsp), %rax
-	movq	%rax, xnu_upcall_ret(%rip)
+	movq	56(%rsp), %r9	/* read only while guest CR3 is active */
 
 	movq	%r10, XW_HOOK_CALL(%r15)
 	movq	%r11, XW_HOOK_A1(%r15)
 	movq	%r12, XW_HOOK_A2(%r15)
 
-	/* Park the complete XNU frame before fki_x86_leave(): its final
-	 * local_irq_restore()/preempt_enable() can run Linux IRQ handlers or
-	 * schedule this task. Those paths require this task's Linux stack,
-	 * not the private XNU frame. The trampoline has restored Linux CR3.
+	/* Park all guest-stack accesses before leaving its page tables.
+	 * Never touch XNU's private stack after the CR3 write. Linux C/IRQs
+	 * run on the original Linux task stack only, once fki_x86_leave()
+	 * has also restored the Linux system state.
 	 */
 	movq	%rsp, XW_XNU_RSP(%r15)
 	movq	XW_LINUX_RSP(%r15), %rsp
+	LOAD_HOST_CR3
+	movq	%r9, xnu_upcall_ret(%rip)	/* Linux-only diagnostic storage */
+	TEST_HOST_CR3
 	movq	XW_HOOK_COOKIE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	leaq	XW_XNU_STATE(%r15), %rdx
@@ -243,17 +278,15 @@ xnu_world_upcall_x86:
  * Address XNU sees as linux64_hook. It must live in module text: the host
  * loader maps these pages into the XNU page tables for the downcall, and
  * Linux already maps them executable for the instructions after the CR3
- * switch. Only the host CR3 variable is read before the switch.
+ * switch. Capture the live CR3 but do not switch until guest stack accesses
+ * have finished in xnu_world_upcall_x86.
  */
 	.globl xnu_world_hook_trampoline_x86
 	.type  xnu_world_hook_trampoline_x86, @function
 xnu_world_hook_trampoline_x86:
 	endbr64
+	cli
 	movq	%cr3, %r8		/* capture before loading Linux CR3 */
-	movq	xnu_host_cr3_x86(%rip), %rax
-	movq	%rax, fki_x86_phase_arg(%rip)
-	movq	$20, fki_x86_phase(%rip)
-	movq	%rax, %cr3
 	jmp	xnu_world_upcall_x86
 	.size	xnu_world_hook_trampoline_x86, . - xnu_world_hook_trampoline_x86
 

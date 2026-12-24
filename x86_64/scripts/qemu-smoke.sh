@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --real HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --real HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
 By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
@@ -17,8 +17,12 @@ Requires Bash, Python 3.11+, modinfo, native static C toolchain, QEMU and timeou
 --prepare also builds the disposable initramfs but does not start QEMU.
 --world additionally executes an original synthetic Mach-O payload (two
 SITE_TAG upcalls, scalar LOG_WORD/flush and foreign abort, no XNU code).
---world-return tests
-two upcalls followed by normal return instead. Both need objcopy.
+--world-return tests two upcalls followed by normal return instead.
+--world-private-stack / --world-private-stack-return additionally switch
+the fixture onto an XNU-only high virtual stack, verify CR3, stack pointer,
+canaries, registers and multiple completed hooks, then test abort / return.
+These modes retain QEMU exception diagnostics for negative reproduction.
+All synthetic-world modes need objcopy.
 --real is a diagnostic run, not a boot-success test. Pack an explicitly
 supplied, locally built hosted XNU in the guest initramfs after checking its
 trusted SHA256 and x86_64 Mach-O header. Only a loader offering conservative_boot
@@ -32,9 +36,12 @@ case "${1:-}" in -h|--help) usage; exit 0;; esac
 mode=run
 case "${1:-}" in --check) mode=check; shift;; --prepare) mode=prepare; shift;; esac
 world=none
+private_stack=0
 firmware=
 expected=
 case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shift;;
+    --world-private-stack) world=abort; private_stack=1; shift;;
+    --world-private-stack-return) world=return; private_stack=1; shift;;
     --real) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
         world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
 esac
@@ -110,11 +117,12 @@ cc -static -Os -Wall -Wextra -Werror "$here/../tests/qemu-smoke-init.c" -o "$wor
 if [[ $world == abort || $world == return ]]; then
     flags=()
     [[ $world != return ]] || flags+=(-DSMOKE_NORMAL_RETURN)
+    (( private_stack == 0 )) || flags+=(-DSMOKE_PRIVATE_STACK)
     cc -c "${flags[@]}" "$here/../tests/qemu-smoke-world.S" -o "$work/world.o"
     objcopy -O binary -j .text "$work/world.o" "$work/world.bin"
     python3 "$here/../tests/make-smoke-world.py" "$work/world.bin" "$work/world.kernel"
 fi
-python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" <<'PY'
+python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" <<'PY'
 # Write a tiny newc (root-owned *inside the archive*), including /dev/console
 # without ever making a device node on the host.
 from pathlib import Path
@@ -150,6 +158,8 @@ with (w/'initramfs.cpio').open('wb') as out:
         else:
             entry('lib/firmware/xnulinux-smoke-world.kernel', stat.S_IFREG | 0o400, (w/'world.kernel').read_bytes())
             entry('xnulinux-smoke-world-'+sys.argv[4], stat.S_IFREG | 0o444)
+            if sys.argv[7] == '1':
+                entry('xnulinux-smoke-world-private-stack', stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)
     out.write(b'\0' * (-out.tell() % 512))
 PY
@@ -164,6 +174,9 @@ if [[ $world == real ]]; then
     memory=768M
     extra=(-d int,cpu_reset,guest_errors -D "$work/qemu-debug.log")
     echo "REAL: conservative loader, $cpu, 2 vCPUs, $memory. Live serial: $log"
+elif (( private_stack )); then
+    extra=(-d int,cpu_reset,guest_errors -D "$work/qemu-debug.log")
+    echo "PRIVATE STACK: fixture VA 0xffffff80001fefe0. Exception log: $work/qemu-debug.log"
 fi
 rc=0
 (ulimit -f 65536; timeout --kill-after=5s 120s qemu-system-x86_64 \
@@ -215,6 +228,12 @@ if [[ $world != none ]]; then
         grep -Fq -- "$marker" "$log" ||
             { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
     done
+    if (( private_stack )); then
+        for marker in 'XNUSMOKE:PRIVATE_STACK_BEGIN' 'site tag done a1=0x585300' 'site tag done a1=0x585303'; do
+            grep -Fq -- "$marker" "$log" ||
+                { echo "FAIL: missing private-stack control/completion '$marker'. See $log and $work/qemu-debug.log" >&2; exit 1; }
+        done
+    fi
     if ! grep -Ea '^xnu log: XNUSMOKE LOG OK[[:space:]]*$' "$log" >/dev/null; then
         echo "FAIL: exact scalar LOG_WORD roundtrip missing. See $log" >&2; exit 1
     fi
@@ -231,4 +250,7 @@ if [[ $world != none ]]; then
         echo "FAIL: foreign register corruption. See $log" >&2; exit 1
     fi
     echo "PASS: synthetic foreign entry, both SITE_TAGs, scalar LOG_WORD/flush and $world verified (no Apple code)."
+    if (( private_stack )); then
+        echo 'PASS: private guest high stack survived the hook round trips.'
+    fi
 fi

@@ -159,7 +159,9 @@ int main(void)
     if (real) run_real();
     if (access("/xnulinux-smoke-world-abort", R_OK) == 0 ||
         access("/xnulinux-smoke-world-return", R_OK) == 0) {
+        int private_stack = access("/xnulinux-smoke-world-private-stack", R_OK) == 0;
         puts("XNUSMOKE:WORLD_BEGIN");
+        if (private_stack) puts("XNUSMOKE:PRIVATE_STACK_BEGIN");
         err = load("/xnu_x86.ko",
                    "image=xnulinux-smoke-world.kernel ram_mb=128 kprintf_probe=0");
         if (err || access("/sys/module/xnu_x86", F_OK) != 0) {
@@ -179,6 +181,9 @@ int main(void)
                 ready = strstr(trace, "site tag done a1=0x585301\n") &&
                         strstr(trace, "site tag done a1=0x585302\n") &&
                         strstr(trace, "\nxnu log: XNUSMOKE LOG OK\n");
+                if (private_stack)
+                    ready = ready && strstr(trace, "site tag done a1=0x585300\n") &&
+                            strstr(trace, "site tag done a1=0x585303\n");
             }
             if (!ready) usleep(100000);
         }
