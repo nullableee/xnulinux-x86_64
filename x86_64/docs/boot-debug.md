@@ -12,7 +12,36 @@
 гостевой serial-лог. `kprintf_probe=1` отклоняется ещё до входа в ядро.
 Подробности: [методика проверки](resume-2026-12-24.md).
 
-## Текущая сборка 0019–0020: собственная RAM и VM bootstrap
+## Текущая сборка 0021: типизированные аллокаторы, вход в machine_init
+
+Фактический standalone MH_EXECUTE (без prelinked kexts, imports или fileset)
+имеет 1482 фиксированных `__kalloc_type` views по 64 байта и 495
+переменных `__kalloc_var` по 80 байт. Проверка образа и DWARF подтверждает
+их реальные границы, указатели и флаги. 0021 добавляет локальный hosted
+Dynamic branch в `kalloc_type_view_parse`, строго проверяющий layout и
+передающий реальные views стандартному `kalloc_type_view_copy`. Глобальный
+KCFormatDynamic не переклассифицирован, native и Fileset не меняются.
+Fixture реального helper/route и отрицательных случаев PASS.
+
+Staged image SHA256 `29d18c1e08122b7fd82769f42435634cd02b3adbe8086b4f2fab30a204030d32`.
+GDB аппаратный breakpoint `machine_init` (`0xffffff8000599270`) PASS;
+типизированные аллокаторы и предшествующий VM bootstrap пройдены. В тесте
+до `clock_config` новый #PF: `_memmove+0x12` на `physmap_base+0x2000`,
+источник `_slave_pstart`, native `i386_smp_init` пытается установить AP
+real-mode trampoline в невыделенную страницу. Sparse map правильно не
+разрешает запись. Nested fault в `_ks_dispatch`: старые CS/SS Linux
+снова misclassify trap; требуется корректное владение дескрипторами,
+не ослабление RAM или native APIC. Следующий этап — hosted BSP без
+физического AP startup, затем реальный механизм IRQ/таймера Linux.
+
+`vstart returned 1` теперь преобразуется в -ECANCELED, а не успешную
+загрузку модуля; test-world-run-cleanup, test-loader-ram-cleanup,
+test-smoke-world-result и оба private-stack QEMU режима (abort с ожидаемым
+errno и absent module; return и корректная выгрузка) PASS. Логи:
+`~/w/build/xnulinux-smoke-20261224/real-xnu/linux-native-kalloc-1622Z/`,
+`linux-native-smp-fault-1623Z/`. Это не завершённый XNU scheduler/launchd.
+
+## Сборка 0019–0020: собственная RAM и VM bootstrap
 
 Загрузчик выделяет один настоящий непрерывный RAM arena (128 МиБ в QEMU,
 2 МиБ выравнивание, конец не выше 1000 МиБ). Резервированный префикс

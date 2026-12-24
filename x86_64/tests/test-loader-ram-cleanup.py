@@ -79,7 +79,7 @@ static void *unrelated_translate(unsigned long v) { (void)v; return NULL; }
 
 enum fail_stage {
     SUCCESS, FIRMWARE, PARSE, ABI, ALLOC, BAD_ALLOC, COPY,
-    BA_ALLOC, CMD_ALLOC, EFI_MAP, DT_BUILD, BOOT_ARGS, TRANSLATE, RUN
+    BA_ALLOC, CMD_ALLOC, EFI_MAP, DT_BUILD, BOOT_ARGS, TRANSLATE, RUN, RUN_ABORT
 };
 static enum fail_stage failing;
 static int reached;
@@ -275,6 +275,7 @@ static int run_xnu(u64_t kc, u64_t low, u64_t high, u64_t bytes, u64_t ba) {
     assert(kc == mem.kc.pa && low == img.vmlow && high == img.vmhigh);
     assert(bytes == mem.kc.size && ba == mem.ba.pa);
     ++runs;
+    if (fault(RUN_ABORT)) return -ECANCELED;
     return fault(RUN) ? -EIO : 0;
 }
 
@@ -302,6 +303,10 @@ static void test_stage(enum fail_stage stage) {
         assert(rc == 0 && reached == 0 && runs == 1 && args_copies == 1);
     } else {
         assert(rc < 0 && reached == 1);
+    }
+    if (stage == RUN || stage == RUN_ABORT) {
+        assert(runs == 1 && args_copies == 1);
+        assert(rc == (stage == RUN_ABORT ? -ECANCELED : -EIO));
     }
     if (stage == TRANSLATE) {
         assert(translate == unrelated_translate);
@@ -334,7 +339,7 @@ int main(void) {
         check_empty();
     }
     ram_mb = 128;
-    for (enum fail_stage stage = FIRMWARE; stage <= RUN; ++stage) test_stage(stage);
+    for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
     test_stage(SUCCESS);
     puts("PASS: actual loader init tears down original arena and all views/callbacks on staged faults and success");
     return 0;

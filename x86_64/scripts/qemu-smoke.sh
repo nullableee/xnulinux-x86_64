@@ -230,7 +230,7 @@ fi
 echo "PASS: FKI initialized; XNU loader rejected absent firmware before execution. See $log"
 
 if [[ $world != none ]]; then
-    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'XNUSMOKE:WORLD_COMPLETE'; do
+    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
         grep -Fq -- "$marker" "$log" ||
             { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
     done
@@ -244,13 +244,19 @@ if [[ $world != none ]]; then
         echo "FAIL: exact scalar LOG_WORD roundtrip missing. See $log" >&2; exit 1
     fi
     if [[ $world == return ]]; then
-        grep -Fq -- 'xnu86: vstart returned 0' "$log" ||
-            { echo "FAIL: synthetic normal return missing. See $log" >&2; exit 1; }
+        for marker in 'xnu86: vstart returned 0' 'XNUSMOKE:WORLD_RETURN_OK'; do
+            grep -Fq -- "$marker" "$log" ||
+                { echo "FAIL: synthetic normal return missing '$marker'. See $log" >&2; exit 1; }
+        done
+        grep -Ea '^XNUSMOKE:WORLD_LOAD_RETURN errno=0[[:space:]]*$' "$log" >/dev/null ||
+            { echo "FAIL: missing successful module init. See $log" >&2; exit 1; }
     else
-        for marker in 'xnu86: vstart returned 1' 'xnu: panic: XNUSMOKE synthetic abort after two tags'; do
+        for marker in 'xnu86: vstart returned 1' 'xnu: panic: XNUSMOKE synthetic abort after two tags' 'XNUSMOKE:WORLD_ABORT_ECANCELED'; do
             grep -Fq -- "$marker" "$log" ||
                 { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
         done
+        grep -Ea '^XNUSMOKE:WORLD_LOAD_RETURN errno=125[[:space:]]*$' "$log" >/dev/null ||
+            { echo "FAIL: abort must fail module init with ECANCELED. See $log" >&2; exit 1; }
     fi
     if grep -Fq -- 'XNUSMOKE synthetic register check FAILED' "$log"; then
         echo "FAIL: foreign register corruption. See $log" >&2; exit 1

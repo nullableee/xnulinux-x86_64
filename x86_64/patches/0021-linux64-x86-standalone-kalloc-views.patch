@@ -1,0 +1,182 @@
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -85,6 +85,10 @@
+ #include <san/kasan.h>
+ #include <libkern/section_keywords.h>
+ #include <libkern/prelink.h>
++#if defined(__x86_64__)
++#include <libkern/kernel_mach_header.h>
++#include <linux64/linux64_x86_64.h>
++#endif
+ 
+ #if HAS_MTE
+ #include <arm64/mte_xnu.h>
+@@ -1026,6 +1030,147 @@
+ 	}
+ }
+ 
++#if defined(__x86_64__)
++/*
++ * A hosted standalone MH_EXECUTE is not a prelinked static KC and is not
++ * a fileset. Its own typed allocation views are nevertheless linked and
++ * ready to process at their canonical VAs. Recognize this narrow case
++ * locally: changing PE_get_primary_kc_format() globally would misclassify
++ * the image for kext loading, tracing and OSLog.
++ */
++__startup_func
++static bool
++kalloc_hosted_standalone_bounds(kalloc_type_variant_t type,
++    vm_offset_t *start, vm_offset_t *end)
++{
++	const kernel_mach_header_t *mh = &_mh_execute_header;
++	const kernel_mach_header_t *primary = PE_get_kc_header(KCKindPrimary);
++	const struct segment_command_64 *owner = NULL;
++	const struct section_64 *view = NULL;
++	vm_offset_t cursor = (vm_offset_t)mh;
++	vm_offset_t commands_end;
++	bool have_text = false;
++
++	/* The standalone x86 boot path does not register a primary KC
++	 * header. If one is registered, it must be this very executable. */
++	if ((type != KTV_FIXED && type != KTV_VAR) ||
++	    (primary != NULL && primary != mh) ||
++	    vm_kernel_slide != 0 || linux64_slide != 0 ||
++	    cursor < vm_kernel_base || cursor > vm_kernel_top ||
++	    vm_kernel_top - cursor < sizeof(*mh) ||
++	    mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64 ||
++	    mh->filetype != MH_EXECUTE || !(mh->flags & MH_NOUNDEFS) ||
++	    (mh->flags & MH_DYLDLINK) || kernel_mach_header_is_in_fileset(mh)) {
++		return false;
++	}
++	cursor += sizeof(*mh);
++	if (mh->sizeofcmds > vm_kernel_top - cursor ||
++	    mh->ncmds > mh->sizeofcmds / sizeof(struct load_command)) {
++		return false;
++	}
++	commands_end = cursor + mh->sizeofcmds;
++
++	for (uint32_t i = 0; i < mh->ncmds; i++) {
++		if (commands_end - cursor < sizeof(struct load_command)) {
++			return false;
++		}
++		const struct load_command *lc = (const struct load_command *)cursor;
++		if (lc->cmdsize < sizeof(*lc) || (lc->cmdsize & 7) != 0 ||
++		    lc->cmdsize > commands_end - cursor) {
++			return false;
++		}
++		cursor += lc->cmdsize;
++
++		if (lc->cmd == LC_DYSYMTAB) {
++			const struct dysymtab_command *ds = (const struct dysymtab_command *)lc;
++			if (lc->cmdsize != sizeof(*ds) || ds->nundefsym != 0 ||
++			    ds->nextrel != 0) {
++				return false;
++			}
++			continue;
++		}
++
++		if (lc->cmd != LC_SEGMENT_64) {
++			/* Commands present in the supported, source-linked
++			 * standalone image. Refuse dependencies, dyld fixups,
++			 * fileset entries, and any unfamiliar executable format. */
++			switch (lc->cmd) {
++			case LC_SYMTAB:
++			case LC_BUILD_VERSION:
++			case LC_SOURCE_VERSION:
++			case LC_UNIXTHREAD:
++			case LC_UUID:
++			case LC_FUNCTION_STARTS:
++			case LC_SEGMENT_SPLIT_INFO:
++			case LC_DATA_IN_CODE:
++				continue;
++			default:
++				return false;
++			}
++		}
++
++		const struct segment_command_64 *seg =
++		    (const struct segment_command_64 *)lc;
++		if (lc->cmdsize < sizeof(*seg) ||
++		    (lc->cmdsize - sizeof(*seg)) % sizeof(struct section_64) != 0 ||
++		    seg->nsects != (lc->cmdsize - sizeof(*seg)) / sizeof(struct section_64)) {
++			return false;
++		}
++		bool prelink = strncmp(seg->segname, "__PRELINK", 9) == 0;
++		if (prelink && (seg->vmsize != 0 || seg->filesize != 0)) {
++			return false;
++		}
++		if (strncmp(seg->segname, "__TEXT", sizeof(seg->segname)) == 0) {
++			if (have_text || seg->vmaddr != (vm_offset_t)mh ||
++			    seg->fileoff != 0 ||
++			    seg->filesize < commands_end - (vm_offset_t)mh ||
++			    seg->filesize > seg->vmsize) {
++				return false;
++			}
++			have_text = true;
++		}
++
++		const struct section_64 *sec = (const struct section_64 *)(seg + 1);
++		for (uint32_t j = 0; j < seg->nsects; j++, sec++) {
++			if (prelink && sec->size != 0) {
++				return false;
++			}
++			if (strncmp(sec->sectname, KALLOC_TYPE_SECTION(type),
++			    sizeof(sec->sectname)) != 0) {
++				continue;
++			}
++			if (view != NULL ||
++			    strncmp(seg->segname, KALLOC_TYPE_SEGMENT, sizeof(seg->segname)) ||
++			    strncmp(sec->segname, KALLOC_TYPE_SEGMENT, sizeof(sec->segname))) {
++				return false;
++			}
++			owner = seg;
++			view = sec;
++		}
++	}
++
++	*start = kalloc_type_var(type, sec_start);
++	*end = kalloc_type_var(type, sec_end);
++	vm_size_t stride = kalloc_type_func(type, view_sz);
++	vm_size_t alignment = type == KTV_FIXED ?
++	    _Alignof(struct kalloc_type_view) : _Alignof(struct kalloc_type_var_view);
++	if (cursor != commands_end || !have_text || view == NULL ||
++	    *start < vm_kernel_base || *end > vm_kernel_top ||
++	    *end <= *start || (*start & (alignment - 1)) != 0 ||
++	    view->addr != *start || view->size != *end - *start ||
++	    view->size % stride != 0 ||
++	    view->align >= 64 || (view->addr & ((1ULL << view->align) - 1)) != 0 ||
++	    (view->flags & SECTION_TYPE) != S_REGULAR || view->nreloc != 0 ||
++	    view->addr < owner->vmaddr || owner->filesize > owner->vmsize ||
++	    view->offset < owner->fileoff) {
++		return false;
++	}
++	uint64_t delta = view->addr - owner->vmaddr;
++	return delta == view->offset - owner->fileoff &&
++	       delta <= owner->filesize && view->size <= owner->filesize - delta;
++}
++#endif
++
+ __startup_func
+ static uint64_t
+ kalloc_type_view_parse(const kalloc_type_variant_t type)
+@@ -1036,6 +1181,19 @@
+ 	if (!PE_get_primary_kc_format(&kc_format)) {
+ 		panic("kalloc_type_view_parse: wasn't able to determine kc format");
+ 	}
++
++#if defined(__x86_64__)
++	if (linux64_hook && kc_format == KCFormatDynamic) {
++		vm_offset_t start, end;
++		if (!kalloc_hosted_standalone_bounds(type, &start, &end)) {
++			panic("kalloc_type_view_parse: invalid Linux64 standalone kernel layout");
++		}
++		/* Use the real typed view processing (marking, hashes, data
++		 * heap routing and scratch-buffer bounds) without a slide. */
++		kalloc_type_view_copy(type, start, end, &cur_count, false, NULL);
++		return cur_count;
++	}
++#endif
+ 
+ 	if (kc_format == KCFormatStatic) {
+ 		/*

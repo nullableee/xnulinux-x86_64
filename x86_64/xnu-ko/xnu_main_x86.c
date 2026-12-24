@@ -1043,6 +1043,10 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	xnu_hook_set_kernel_tables_verify(NULL, NULL);
 	pr_info("xnu86: vstart returned %ld\n", r);
 	debugf("run: vstart returned %ld\n", r);
+	/* A hook-requested foreign abort (including panic) is not a
+	 * successful module init. Return a Linux errno after teardown;
+	 * a genuine normal foreign return remains successful. */
+	err = r ? -ECANCELED : 0;
 
 out_xsave:
 	/* Join before freeing the stack or returning (stack_watch lives here). */

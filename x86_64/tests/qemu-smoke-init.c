@@ -32,6 +32,19 @@ static int load(const char *file, const char *args)
     return err;
 }
 
+/* Unknown sysfs errors are not evidence of an unloaded module. */
+static int xnu_module_present(void)
+{
+    if (access("/sys/module/xnu_x86", F_OK) == 0) return 1;
+    return errno == ENOENT ? 0 : -1;
+}
+
+static int world_load_matches(int abort_expected, int error, int present)
+{
+    return abort_expected ? error == ECANCELED && present == 0 :
+                            error == 0 && present == 1;
+}
+
 /* Keep the guest's FKI logger and userspace observer runnable on CPU1
  * while CPU0 runs synchronous XNU code, potentially with IRQs masked. */
 static int pin_cpu(unsigned int cpu)
@@ -157,17 +170,23 @@ int main(void)
     }
     puts("XNUSMOKE:LOADER_ENOENT");
     if (real) run_real();
-    if (access("/xnulinux-smoke-world-abort", R_OK) == 0 ||
-        access("/xnulinux-smoke-world-return", R_OK) == 0) {
+    int abort_expected = access("/xnulinux-smoke-world-abort", R_OK) == 0;
+    int return_expected = access("/xnulinux-smoke-world-return", R_OK) == 0;
+    if (abort_expected || return_expected) {
+        if (abort_expected && return_expected) end_guest(0);
         int private_stack = access("/xnulinux-smoke-world-private-stack", R_OK) == 0;
         puts("XNUSMOKE:WORLD_BEGIN");
         if (private_stack) puts("XNUSMOKE:PRIVATE_STACK_BEGIN");
         err = load("/xnu_x86.ko",
                    "image=xnulinux-smoke-world.kernel ram_mb=128 kprintf_probe=0");
-        if (err || access("/sys/module/xnu_x86", F_OK) != 0) {
-            printf("XNUSMOKE:WORLD_LOAD_FAILED errno=%d\n", err);
+        printf("XNUSMOKE:WORLD_LOAD_RETURN errno=%d\n", err);
+        int present = xnu_module_present();
+        if (!world_load_matches(abort_expected, err, present)) {
+            printf("XNUSMOKE:WORLD_LOAD_FAILED errno=%d present=%d\n", err, present);
             end_guest(0);
         }
+        puts(abort_expected ? "XNUSMOKE:WORLD_ABORT_ECANCELED" :
+                             "XNUSMOKE:WORLD_RETURN_OK");
         /* Logger is asynchronous. Require both completed tags and the
          * reconstructed scalar LOG_WORD line; relay evidence to serial. */
         static char trace[64*1024];
@@ -191,6 +210,19 @@ int main(void)
         puts(trace);
         puts("XNUSMOKE:WORLD_TRACE_END");
         if (!ready) end_guest(0);
+        /* Failed module init automatically unwinds in Linux. A true
+         * normal return leaves the module loaded: explicitly remove it,
+         * without force, to exercise teardown too. */
+        if (return_expected &&
+            syscall(SYS_delete_module, "xnu_x86", O_NONBLOCK) != 0) {
+            printf("XNUSMOKE:WORLD_UNLOAD_FAILED errno=%d\n", errno);
+            end_guest(0);
+        }
+        if (xnu_module_present() != 0) {
+            puts("XNUSMOKE:WORLD_UNLOAD_FAILED module not absent");
+            end_guest(0);
+        }
+        puts("XNUSMOKE:WORLD_UNLOADED");
         puts("XNUSMOKE:WORLD_COMPLETE");
     }
     end_guest(1);
