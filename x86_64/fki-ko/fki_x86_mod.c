@@ -515,6 +515,7 @@ static const char *fki_phase_name(unsigned long p)
 static unsigned int fki_trace_drain(void);
 static unsigned int fki_trace_seq_snap(void);
 static unsigned int fki_trace_drained_snap(void);
+static unsigned int fki_trace_dropped_snap(void);
 
 /*
  * An emergency reboot loses page-cache-only writes, which made a freshly
@@ -544,14 +545,15 @@ static int fki_phase_logger(void *unused)
 			char buf[256];
 			int n = snprintf(buf, sizeof(buf),
 			    "phase: %lu %s arg=0x%lx pre=0x%lx upcalls=%lu "
-			    "last=0x%lx tag=0x%lx stage=%lu ring=%u/%u\n",
+			    "last=0x%lx tag=0x%lx stage=%lu ring=%u/%u dropped=%u\n",
 			    p, fki_phase_name(p), READ_ONCE(fki_x86_phase_arg),
 			    READ_ONCE(xnu_site3_hook_pre),
 			    READ_ONCE(xnu_upcall_count),
 			    READ_ONCE(xnu_upcall_last),
 			    READ_ONCE(xnu_upcall_tag),
 			    READ_ONCE(fki_x86_hook_stage),
-			    fki_trace_seq_snap(), fki_trace_drained_snap());
+			    fki_trace_seq_snap(), fki_trace_drained_snap(),
+			    fki_trace_dropped_snap());
 
 			if (n > 0)
 				fki_debug_log(buf, min_t(int, n, sizeof(buf) - 1));
@@ -601,58 +603,36 @@ static int fki_debug_log_file(const char *s, unsigned long len)
  * now only reserves a slot and memcpy()s; the logger drains the ring in
  * ordinary context. Nothing here can sleep.
  */
-#define FKI_TRACE_SLOTS	1024
-#define FKI_TRACE_LINE	256
-static char fki_trace_lines[FKI_TRACE_SLOTS][FKI_TRACE_LINE];
-static u16 fki_trace_lens[FKI_TRACE_SLOTS];
-static u8 fki_trace_ready[FKI_TRACE_SLOTS];
-static atomic_t fki_trace_seq = ATOMIC_INIT(0);
-static unsigned int fki_trace_drained;
+#include "fki_trace_ring.h"
+static struct fki_trace_ring fki_trace = {
+	.head = ATOMIC_INIT(0),
+	.dropped = ATOMIC_INIT(0),
+};
 
 void fki_trace_push(const char *s, unsigned long len)
 {
-	unsigned int slot;
-
-	if (!s || !len)
-		return;
-	slot = (unsigned int)atomic_inc_return(&fki_trace_seq);
-	slot &= FKI_TRACE_SLOTS - 1;
-	if (len >= FKI_TRACE_LINE)
-		len = FKI_TRACE_LINE - 1;
-	memcpy(fki_trace_lines[slot], s, len);
-	fki_trace_lens[slot] = (u16)len;
-	smp_wmb();
-	WRITE_ONCE(fki_trace_ready[slot], 1);
+	fki_trace_ring_push(&fki_trace, s, len);
 }
 EXPORT_SYMBOL(fki_trace_push);
 
 static unsigned int fki_trace_drain(void)
 {
-	unsigned int end = (unsigned int)atomic_read(&fki_trace_seq);
-	unsigned int n = 0;
-
-	while (fki_trace_drained < end) {
-		unsigned int slot = fki_trace_drained & (FKI_TRACE_SLOTS - 1);
-
-		if (!READ_ONCE(fki_trace_ready[slot]))
-			break;
-		fki_debug_log_file(fki_trace_lines[slot],
-		    fki_trace_lens[slot]);
-		WRITE_ONCE(fki_trace_ready[slot], 0);
-		fki_trace_drained++;
-		n++;
-	}
-	return n;
+	return fki_trace_ring_drain(&fki_trace, fki_debug_log_file);
 }
 
 static unsigned int fki_trace_seq_snap(void)
 {
-	return (unsigned int)atomic_read(&fki_trace_seq);
+	return (unsigned int)atomic_read(&fki_trace.head);
 }
 
 static unsigned int fki_trace_drained_snap(void)
 {
-	return READ_ONCE(fki_trace_drained);
+	return READ_ONCE(fki_trace.tail);
+}
+
+static unsigned int fki_trace_dropped_snap(void)
+{
+	return (unsigned int)atomic_read(&fki_trace.dropped);
 }
 
 int fki_debug_log(const char *s, unsigned long len)
@@ -662,11 +642,11 @@ int fki_debug_log(const char *s, unsigned long len)
 	/*
 	 * World-switch code can call this with preemption/IRQs disabled;
 	 * mutex_lock() and kernel_write() would schedule there and panic the
-	 * host with panic_on_warn. Emit to printk instead; the file trace is
-	 * only for callers in ordinary context.
+	 * host with panic_on_warn. Queue to the nonblocking ring instead; the
+	 * file trace is only written by callers in ordinary context.
 	 */
 	if (preempt_count() || irqs_disabled()) {
-		printk(KERN_INFO "fki-x86: %.*s\n", (int)len, s);
+		fki_trace_push(s, len);
 		return 0;
 	}
 	return fki_debug_log_file(s, len);
@@ -1122,11 +1102,12 @@ static int fki_live_show(struct seq_file *m, void *v)
 {
 	seq_printf(m,
 	    "phase=%lu phase_arg=0x%lx hook_stage=%lu "
-	    "upcalls=%lu last=0x%lx tag=0x%lx ring=%u/%u\n",
+	    "upcalls=%lu last=0x%lx tag=0x%lx ring=%u/%u dropped=%u\n",
 	    READ_ONCE(fki_x86_phase), READ_ONCE(fki_x86_phase_arg),
 	    READ_ONCE(fki_x86_hook_stage), READ_ONCE(xnu_upcall_count),
 	    READ_ONCE(xnu_upcall_last), READ_ONCE(xnu_upcall_tag),
-	    fki_trace_seq_snap(), fki_trace_drained_snap());
+	    fki_trace_seq_snap(), fki_trace_drained_snap(),
+	    fki_trace_dropped_snap());
 	return 0;
 }
 
@@ -1156,7 +1137,7 @@ static int __init fki_x86_init(void)
 	/* The file is append-only, so tag each run with the build that wrote it. */
 	{
 		const char *mark =
-		    "fki-x86: BUILD v2 tag/ring phase trace\n";
+		    "fki-x86: BUILD v3 bounded ring phase trace\n";
 
 		fki_debug_log(mark, strlen(mark));
 		/* Make the freshly created file survive an emergency reboot. */
@@ -1171,6 +1152,9 @@ static int __init fki_x86_init(void)
 	if (logger_cpu < nr_cpu_ids)
 		fki_phase_thread = fki_thread_start(fki_phase_logger, NULL,
 		    logger_cpu, "fki-phase");
+	/* A real first queued record lets the guest smoke test validate that
+	 * the Linux logger drains slot zero before any XNU execution. */
+	fki_trace_push("fki-x86: trace ring ready\n", sizeof("fki-x86: trace ring ready\n") - 1);
 	fki_x86_phase_set(1, 0);
 	pr_info("fki-x86: FKI-X86 v%d ready\n", FKI_X86_VERSION);
 	return 0;

@@ -65,6 +65,7 @@ static struct xnu_region {
  * a larger contiguous allocation; the backing region owns the pages.
  */
 static struct fki_region ba_backing, efi_backing, dt_backing;
+static struct fki_region efi_region;
 
 static struct xnu_image_x86 img;
 static struct linux64_host_map host_map_store;
@@ -165,6 +166,10 @@ static int xnu_stack_watchdog(void *unused)
  * one is installed only in XNU's world state.
  */
 #define XNU_VM_MIN_KERNEL 0xffffff8000000000ULL
+/* Current builder installs exactly one page directory (512 x 2 MiB)
+ * for each low/high bootstrap window. Do not silently spill into the next table. */
+#define BOOT_PT_WINDOW (1ULL << 30)
+#define KC_EXTRA_BYTES (8ULL << 20)
 #define PML4_KERNEL_INDEX 511
 #define PML4_DBLMAP_INDEX 493
 #define XNU_DBLMAP_SIZE   0xc4000ULL /* __HIB vmsize in this firmware */
@@ -343,26 +348,32 @@ static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
     u64_t vmhigh, u64_t map_top, u64_t xnu_stack_va, u64_t stack_size,
     u64_t *out_phys)
 {
-	u64_t alias_top = map_top;
-	const unsigned long id_n_pde = DIV_ROUND_UP(map_top, 2UL << 20);
-	const unsigned long k_pages = DIV_ROUND_UP(vmhigh - vmlow, PAGE_SIZE);
-	const unsigned long k_first_pt = (vmlow >> PAGE_SHIFT) & 0x1ffUL;
-	/*
-	 * XNU expects the booter to have installed the "static map"
-	 * 0xffffff8000000000 + pa -> pa for all low physical memory: its
-	 * ml_static_ptovirt() uses that alias for boot_args, the EFI map, the
-	 * device tree and the page tables allocated from physfree.  One PTE
-	 * page covers 2 MiB.  The DT can be allocated above ram_mb, so extend
-	 * the alias only as far as its last byte.
-	 */
-	if (mem.dt.pa && mem.dt.size)
-		alias_top = max_t(u64_t, alias_top,
-		    ALIGN(mem.dt.pa + mem.dt.size, 2UL << 20));
-	const unsigned long k_n_pte = DIV_ROUND_UP(alias_top, 2UL << 20);
-	/* __HIB is 0xc4000 bytes in this firmware: 49 pages, one PTE page. */
-	const unsigned long dm_base = PT_PTE_K + k_n_pte;
+	u64_t alias_top;
+	unsigned long id_n_pde, k_pages, k_first_pt, k_n_pte, dm_base;
 	unsigned long pt_size, i, n;
 	u64_t pa;
+
+	if (!map_top || map_top > BOOT_PT_WINDOW || vmlow < XNU_VM_MIN_KERNEL ||
+	    (vmlow & (PAGE_SIZE - 1)) || vmhigh <= vmlow ||
+	    vmhigh - XNU_VM_MIN_KERNEL > BOOT_PT_WINDOW)
+		return -ERANGE;
+
+	/* All low PAs which XNU dereferences via its bootstrap static alias
+	 * must fit the one installed directory. boot_args and EFI can be
+	 * placed higher than the DT; do not infer their extent from the DT. */
+	alias_top = max_t(u64_t, map_top, vmhigh - XNU_VM_MIN_KERNEL);
+	alias_top = max_t(u64_t, alias_top, mem.ba.pa + mem.ba.size);
+	alias_top = max_t(u64_t, alias_top, efi_region.pa + efi_region.size);
+	alias_top = max_t(u64_t, alias_top, mem.dt.pa + mem.dt.size);
+	if (alias_top > BOOT_PT_WINDOW)
+		return -ERANGE;
+	alias_top = ALIGN(alias_top, 2UL << 20);
+	id_n_pde = alias_top >> 21;
+	k_n_pte = id_n_pde;
+	k_pages = DIV_ROUND_UP(vmhigh - vmlow, PAGE_SIZE);
+	/* A PTE index alone wraps every 2 MiB. Include the PDE index. */
+	k_first_pt = (vmlow - XNU_VM_MIN_KERNEL) >> PAGE_SHIFT;
+	dm_base = PT_PTE_K + k_n_pte;
 
 	memset(pt, 0, sizeof(*pt));
 	pt_size = (dm_base + 3) * PAGE_SIZE;
@@ -483,7 +494,6 @@ static int shared_alloc_above(u64_t pa_min, unsigned long size,
 
 #define MAX_EFI_RANGES 32
 static struct x86_efi_memory_range efi_map[MAX_EFI_RANGES];
-static struct fki_region efi_region;
 static unsigned int efi_count;
 
 static int build_efi_map(u64_t total, u64_t pa_min)
@@ -1414,7 +1424,7 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | mem.ba.pa),
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | mem.dt.pa),
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | efi_region.pa));
-	err = build_init_pt(&pt, kc_pa, vmlow, vmlow + kc_size, ram_mb << 20,
+	err = build_init_pt(&pt, kc_pa, vmlow, vmlow + kc_size, (u64_t)ram_mb << 20,
 	    stack_va, stack_size, &cr3_phys);
 	if (err) {
 		pr_err("xnu86: cannot build initial page tables (%d)\n", err);
@@ -1507,14 +1517,13 @@ static int __init xnu_x86_init(void)
 	const void *data = NULL;
 	unsigned long size = 0;
 	void *blob = NULL;
-	u64_t total, map_top, pa_min;
+	u64_t total, pa_min;
 	u64_t ba_phys;
 	struct x86_boot_args *ba;
 	int err;
 
-	if (!a_vstart) {
-		/* resolved after the image is loaded below */
-	}
+	if (ram_mb < 1 || ram_mb > (BOOT_PT_WINDOW >> 20) || nr_cpus < 1)
+		return -EINVAL;
 	err = fki_blob_get(image, &data, &size, &blob);
 	if (err) {
 		pr_err("xnu86: cannot load %s from firmware (%d)\n", image, err);
@@ -1553,16 +1562,21 @@ static int __init xnu_x86_init(void)
 	}
 
 	total = (u64_t)ram_mb << 20;
-	map_top = ALIGN(total, 2UL << 20);
+	if (img.vmlow < XNU_VM_MIN_KERNEL || (img.vmlow & (PAGE_SIZE - 1)) ||
+	    img.vmhigh > XNU_VM_MIN_KERNEL + BOOT_PT_WINDOW - KC_EXTRA_BYTES) {
+		pr_err("xnu86: image exceeds bootstrap page-table window\n");
+		fki_blob_put(blob);
+		return -ERANGE;
+	}
 	/*
 	 * build_init_pt() maps the kernel image at its unslid link VAs, which
 	 * overwrites every ml_static_ptovirt() PTE for PA < the image's link
 	 * range. boot_args, the EFI map and the DT must therefore sit above it.
 	 */
-	pa_min = ALIGN(img.vmhigh - XNU_VM_MIN_KERNEL + PAGE_SIZE, PAGE_SIZE);
+	pa_min = ALIGN(img.vmhigh - XNU_VM_MIN_KERNEL + KC_EXTRA_BYTES, PAGE_SIZE);
 	debugf("loader: boot structures must be above pa=0x%llx\n",
 	    (unsigned long long)pa_min);
-	err = fki_x86_shared_alloc(img.vmhigh - img.vmlow + (8 << 20), &mem.kc);
+	err = fki_x86_shared_alloc(img.vmhigh - img.vmlow + KC_EXTRA_BYTES, &mem.kc);
 	if (err) {
 		pr_err("xnu86: cannot allocate kernel memory (%d)\n", err);
 		fki_blob_put(blob);
@@ -1583,7 +1597,6 @@ static int __init xnu_x86_init(void)
 	debugf("loader: kc pa=0x%llx va=%p size=0x%llx\n",
 	    (unsigned long long)kc_phys, mem.kc.va,
 	    (unsigned long long)(img.vmhigh - img.vmlow));
-	xnu_hook_set_translate(xnu_va_translate);
 
 	ba = kzalloc(sizeof(*ba), GFP_KERNEL);
 	if (!ba) {
@@ -1698,7 +1711,11 @@ static int __init xnu_x86_init(void)
 	debugf("loader: boot_args pa=0x%llx efi pa=0x%llx\n",
 	    (unsigned long long)ba_phys, (unsigned long long)efi_region.pa);
 
-	run_xnu(kc_phys, img.vmlow, img.vmhigh, mem.kc.size, ba_phys);
+	/* FKI must never retain a callback into an unloaded module, or a
+	 * translator for KC pages after the run has released them. */
+	xnu_hook_set_translate(xnu_va_translate);
+	err = run_xnu(kc_phys, img.vmlow, img.vmhigh, mem.kc.size, ba_phys);
+	xnu_hook_set_translate(NULL);
 
 	kfree(cmdline_copy);
 	kfree(ba);
@@ -1710,7 +1727,7 @@ static int __init xnu_x86_init(void)
 	fki_x86_shared_free(&ba_backing);
 	fki_x86_shared_free(&mem.kc);
 	fki_blob_put(blob);
-	return 0;
+	return err;
 }
 
 static void __exit xnu_x86_exit(void)

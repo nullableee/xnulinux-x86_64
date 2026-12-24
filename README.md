@@ -56,6 +56,7 @@ For the detailed engineering checklist and known gaps, see:
 - [x86_64 porting audit and stage status](x86_64/docs/audit.md)
 - [x86_64 build prerequisites](x86_64/docs/build-prereqs.md)
 - [x86_64 early-boot debug notes](x86_64/docs/boot-debug.md)
+- [Reproducible x86_64 baseline and next gate (2026-12-24)](x86_64/docs/resume-2026-12-24.md)
 
 ## Build status
 

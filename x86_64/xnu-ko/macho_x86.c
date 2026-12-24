@@ -2,7 +2,14 @@
 /* Mach-O parsing and loading for the x86_64 XNU kernel collection. */
 #include "macho_x86.h"
 
+#ifdef __KERNEL__
+#include <linux/errno.h>
 #include <linux/string.h>
+#else
+/* The userspace format test uses the same parser as the module. */
+#include <errno.h>
+#include <string.h>
+#endif
 
 #define FOR_EACH_LC(img, l) \
 	for (const struct lc *l = (const void *)((img)->file + sizeof(struct mh64)), \
@@ -10,16 +17,91 @@
 	          ((const struct mh64 *)(img)->file)->sizeofcmds); \
 	     l < _e; l = (const void *)((const char *)l + l->cmdsize))
 
+/* Guard offsets before forming pointers, including those in embedded kernels.
+ * Fileset kernel offsets for segment bytes and symbol tables are absolute
+ * offsets into the collection, not relative to the embedded header. */
+static int fits(u64_t off, u64_t len, u64_t size)
+{
+	return off <= size && len <= size - off;
+}
+
+static int check_commands(const unsigned char *file, unsigned long size,
+    u64_t header)
+{
+	const struct mh64 *mh;
+	u32_t i, left;
+	const unsigned char *p;
+
+	if ((header & 7) || !fits(header, sizeof(*mh), size))
+		return -ENOEXEC;
+	mh = (const void *)(file + header);
+	if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64 ||
+	    !fits(header + sizeof(*mh), mh->sizeofcmds, size))
+		return -ENOEXEC;
+	left = mh->sizeofcmds;
+	p = (const unsigned char *)(mh + 1);
+	for (i = 0; i < mh->ncmds; i++) {
+		const struct lc *lc;
+		if (left < sizeof(*lc))
+			return -ENOEXEC;
+		lc = (const void *)p;
+		if (lc->cmdsize < sizeof(*lc) || (lc->cmdsize & 7) ||
+		    lc->cmdsize > left)
+			return -ENOEXEC;
+		switch (lc->cmd) {
+		case LC_SEGMENT_64: {
+			const struct seg64 *seg = (const void *)p;
+			if (lc->cmdsize < sizeof(*seg) ||
+			    seg->nsects > (lc->cmdsize - sizeof(*seg)) / sizeof(struct sect64) ||
+			    seg->filesize > seg->vmsize ||
+			    !fits(seg->vmaddr, seg->vmsize, ~0ULL) ||
+			    (seg->filesize && !fits(seg->fileoff, seg->filesize, size)))
+				return -ENOEXEC;
+			break;
+		}
+		case LC_SYMTAB: {
+			const struct symtab_lc *st = (const void *)p;
+			if (lc->cmdsize < sizeof(*st) ||
+			    !fits(st->symoff, (u64_t)st->nsyms * sizeof(struct nlist64), size) ||
+			    !fits(st->stroff, st->strsize, size))
+				return -ENOEXEC;
+			break;
+		}
+		case LC_UNIXTHREAD: {
+			const u32_t *t = (const void *)(lc + 1);
+			u32_t words = (lc->cmdsize - sizeof(*lc)) / sizeof(*t);
+			while (words) {
+				if (words < 2 || t[1] > words - 2 ||
+				    (t[0] == 4 && t[1] != 42))
+					return -ENOEXEC;
+				words -= t[1] + 2;
+				t += t[1] + 2;
+			}
+			break;
+		}
+		case LC_FILESET_ENTRY: {
+			const struct fileset_entry_lc *fe = (const void *)p;
+			if (lc->cmdsize < sizeof(*fe) || fe->entry_id < sizeof(*fe) ||
+			    fe->entry_id >= fe->cmdsize ||
+			    !memchr(p + fe->entry_id, 0, fe->cmdsize - fe->entry_id))
+				return -ENOEXEC;
+			break;
+		}
+		}
+		left -= lc->cmdsize;
+		p += lc->cmdsize;
+	}
+	return left ? -ENOEXEC : 0;
+}
+
 int macho_x86_load(struct xnu_image_x86 *img, const void *file,
     unsigned long size, unsigned long extra)
 {
 	const struct mh64 *mh = file;
 	int err;
 
-	if (size < sizeof(*mh) || mh->magic != MH_MAGIC_64)
-		return -8; /* ENOEXEC */
-	if (mh->cputype != CPU_TYPE_X86_64)
-		return -8;
+	if (!img || !file || check_commands(file, size, 0))
+		return -ENOEXEC;
 
 	img->file = file;
 	img->file_size = size;
@@ -45,10 +127,18 @@ int macho_x86_load(struct xnu_image_x86 *img, const void *file,
 		} else if (l->cmd == LC_SYMTAB) {
 			img->symtab = (const void *)l;
 		} else if (l->cmd == LC_UNIXTHREAD) {
-			/* x86_thread_state64: rax..r15, rip, rflags, cs, fs, gs
-			 * (mirrors the ARM64 parser's fixed offset for now) */
+			/* x86_THREAD_STATE64 flavor, natural_t count; RIP is
+			 * the 17th 64-bit word. Other flavors may precede it. */
 			const u32_t *t = (const void *)(l + 1);
-			img->entry = *(const u64_t *)(t + 2 + 2 * 16);
+			u32_t words = (l->cmdsize - sizeof(*l)) / sizeof(*t);
+			while (words) {
+				if (t[0] == 4) {
+					memcpy(&img->entry, t + 2 + 2 * 16, sizeof(img->entry));
+					break;
+				}
+				words -= t[1] + 2;
+				t += t[1] + 2;
+			}
 		}
 	}
 	if (img->vmhigh <= img->vmlow)
@@ -66,12 +156,11 @@ int macho_x86_load(struct xnu_image_x86 *img, const void *file,
 			if (l->cmd != LC_FILESET_ENTRY)
 				continue;
 			fe = (const void *)l;
-			if (fe->entry_id >= fe->cmdsize ||
-			    strcmp((const char *)fe + fe->entry_id, "com.apple.kernel"))
+			if (strcmp((const char *)fe + fe->entry_id, "com.apple.kernel"))
 				continue;
-			if (fe->fileoff + sizeof(struct mh64) > size)
+			if (check_commands(file, size, fe->fileoff))
 				return -8;
-			img->kernel_mh = ((u64_t)fe->vmaddr_hi << 32) | fe->vmaddr_lo;
+			img->kernel_mh = fe->vmaddr;
 			kh = (const void *)((const char *)file + fe->fileoff);
 			kl = (const void *)(kh + 1);
 			for (i = 0; i < kh->ncmds; i++,
@@ -85,11 +174,16 @@ int macho_x86_load(struct xnu_image_x86 *img, const void *file,
 	if (extra == ~0UL)
 		return 0; /* parse only */
 
+	if (!fits(img->vmhigh - img->vmlow, extra, ~0UL))
+		return -EOVERFLOW;
 	err = fki_region_alloc(img->vmhigh - img->vmlow + extra, &img->region);
 	if (err)
 		return err;
 	img->slide = (u64_t)img->region.va - img->vmlow;
-	return macho_x86_copy(img, img->region.va);
+	err = macho_x86_copy(img, img->region.va);
+	if (err)
+		fki_region_free(&img->region);
+	return err;
 }
 
 int macho_x86_copy(struct xnu_image_x86 *img, void *dst)
@@ -102,7 +196,7 @@ int macho_x86_copy(struct xnu_image_x86 *img, void *dst)
 		if (!s->vmsize || !s->filesize ||
 		    !strncmp(s->segname, "__PAGEZERO", 16))
 			continue;
-		if (s->fileoff + s->filesize > img->file_size)
+		if (!fits(s->fileoff, s->filesize, img->file_size))
 			return -8;
 		memcpy((char *)dst + (s->vmaddr - img->vmlow),
 		    img->file + s->fileoff, s->filesize);
@@ -117,7 +211,7 @@ u64_t macho_x86_sym(struct xnu_image_x86 *img, const char *name)
 	const char *strs;
 	unsigned int i;
 
-	if (!st || st->symoff + st->nsyms * sizeof(struct nlist64) > img->file_size)
+	if (!st)
 		return 0;
 	nl = (const void *)(img->file + st->symoff);
 	strs = (const char *)img->file + st->stroff;
@@ -125,7 +219,8 @@ u64_t macho_x86_sym(struct xnu_image_x86 *img, const char *name)
 		if ((nl[i].n_type & 0x0e) != 0x0e ||
 		    nl[i].n_strx >= st->strsize)
 			continue; /* N_SECT */
-		if (!strcmp(strs + nl[i].n_strx, name))
+		if (strlen(name) < st->strsize - nl[i].n_strx &&
+		    !memcmp(strs + nl[i].n_strx, name, strlen(name) + 1))
 			return nl[i].n_value + img->slide;
 	}
 	return 0;

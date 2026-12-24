@@ -7,23 +7,16 @@ upcall-ы на хост и доходит до раннего `i386_init()`, н�
 
 ## Правила теста
 
-- Перед каждым тестом — reboot. Модули грузуются в порядке `fki_x86.ko`, затем
-  `xnu_x86.ko`; `rmmod` после аварии не восстанавливает состояние хоста.
-- `sudo`, `insmod`, копирование прошивки и чтение `/home/spotlight/xnu-boot.log`
-  делает пользователь; лог доступен только root.
-- `/lib/firmware/xnu26.kernel` не меняем без отдельного решения. Все абсолютные
-  адреса в `world_x86.S` привязаны к этой сборке; при смене firmware трамплины
-  нужно пересобирать.
-- `panic_on_warn` включён: исправляем первопричину, а не симптом.
+- Не загружайте экспериментальные модули в ядро рабочего компьютера. Для
+  проверки используйте одноразовую x86_64 Linux VM с перехватом serial-вывода.
+  После аварии нужен новый запуск VM, а не выгрузка модулей.
+- `/lib/firmware/xnu26.kernel` на рабочем компьютере не меняем. Все абсолютные
+  адреса старых трамплинов в `world_x86.S` привязаны к конкретной сборке
+  firmware: совпадение версии XNU само по себе **не** подтверждает их пригодность.
+- Держите `panic_on_warn` включённым и храните лог отдельно для каждого запуска.
+  Проверьте уже сохранённую копию лога без привилегий (команда в конце).
 
-## Быстрый цикл
-
-```sh
-sha256sum x86_64/xnu-ko/xnu_x86.ko
-sudo insmod x86_64/fki-ko/fki_x86.ko
-sudo insmod x86_64/xnu-ko/xnu_x86.ko kprintf_probe=1
-sudo sh -c 'grep -E "upcall#|site tag done|hook:|xnu: panic|assertion failed|unhandled|xnu: fault|phase:|xnu stack|desc site" /home/spotlight/xnu-boot.log | tail -200'
-```
+## Что делают пробы
 
 `kprintf_probe=0` патчит `_kprintf` в `ret` (обходит отсутствующий COM1).
 `kprintf_probe=1` ставит 13-байтовые `movabs $target,%r11; jmp *%r11` в известные
@@ -45,7 +38,7 @@ sudo sh -c 'grep -E "upcall#|site tag done|hook:|xnu: panic|assertion failed|unh
 | `0x43`–`0x46` | 67–70 | внутри `cpu_desc_load()`: GS/cdi, маска cdi, GDT/IDT, перед LDT/TSS |
 | `0x47`, `0x48` | 71, 72 | после `lldt`, после `ltr` (подтверждено загрузкой) |
 | `0x49`–`0x4b` | 73–75 | живые дескрипторы `KERNEL_LDT` и метка перед `ltr` |
-| `0x4c`–`0x52` | 76–81 | `i386_init()`: entry, pal/tsc/rtclock, debug/mca, boot_cpu_id, timer/cpu/init_upto, `kprintf initialized` |
+| `0x4c`–`0x51` | 76–81 | `i386_init()`: entry, pal/tsc/rtclock, debug/mca, boot_cpu_id, timer/cpu/init_upto, `kprintf initialized` |
 | `0x53`–`0x5a` | 83–90 | внутри `cpu_syscall_init()`: entry, dblmap bounds, SYSENTER_EIP, SYSENTER_ESP+CPU data, EFER, вторая проверка dblmap, ветвления, LSTAR/STAR/SFMASK |
 | `0x9` | 9 | продолжение `vstart()` после описанных выше вызовов (старая метка, сейчас перекрыта `site7`) |
 | `0x2d`, `0x3e` | 45, 62 | путь `cpuid_set_info()` / stub p44 |
@@ -58,7 +51,7 @@ sudo sh -c 'grep -E "upcall#|site tag done|hook:|xnu: panic|assertion failed|unh
 
 | Фаза | Имя | Точка |
 |---|---|---|
-| `23` | `upcall_linux` | `fki_x86_leave()` вернулся, ещё на XNU-стеке |
+| `23` | `upcall_linux` | `fki_x86_leave()` вернулся, уже на стеке Linux |
 | `74` | `upcall_fields` | поля хука сохранены в world |
 | `75` | `upcall_hook` | уже на Linux-стеке, перед `xnu_hook_x86()` |
 | `76` | `upcall_hooked` | `xnu_hook_x86()` вернулся |
@@ -66,20 +59,18 @@ sudo sh -c 'grep -E "upcall#|site tag done|hook:|xnu: panic|assertion failed|unh
 | `24` | `upcall_xnu` | `fki_x86_enter()` завершён, обратно в XNU |
 
 Фазы пишутся тредом-логгером и могут не попасть в лог при полном дедлоке.
-`LINUX64_CALL_SITE_TAG` добавляет синхронные метки `hook: upcall logged`,
-`hook: verbose done` и `site tag done` — они идут **только в dmesg**
-(`KERN_DEBUG`, префикс `fki-x86:`).
+`LINUX64_CALL_SITE_TAG` кладёт метки `hook: upcall logged`,
+`hook: verbose done` и `site tag done` в ring; позднее логгер пишет их в файл. В нынешнем SITE_TAG-пути нет `printk()`.
 
-## Что видно сейчас
+## Историческая точка остановки
 
-Trace останавливается сразу после первой строки метки `0x48`:
+В ранее описанном запуске последней записанной меткой была `0x48`. Это подтверждает возврат из `ltr` в той сборке, но не причину остановки и не результат запуска текущего HEAD:
 
 ```text
 upcall#78 a1=0x48     /* ltr вернулся, дальше нет ни фазы 76, ни 24 */
 ```
 
-Фаза `75` (`upcall_hook`) видна, фазы `76`/`24` — нет: хук не возвращался.
-Причина — **`fki_debug_lock`**: `xnu_hook_x86()` делал `fki_debug_log()` в
+В том снимке видна фаза `75` (`upcall_hook`), следующая `76`/`24` в файл не попала. Это выборка, а не строгий журнал переходов. Один из найденных источников блокировки — **`fki_debug_lock`**: `xnu_hook_x86()` делал `fki_debug_log()` в
 atomic-контексте world switch, а тред-логгер в это же время мог держать тот же
 mutex внутри `kernel_write()`. Повторная запись в хуке блокировалась на этом
 mutex и замораживала единственный CPU, на котором шёл XNU. Удаление `fsync()`
@@ -87,16 +78,17 @@ mutex и замораживала единственный CPU, на котор�
 `fsync()` полностью оказалось ошибкой: после аварийного ребута свежесозданный
 файл оставался пустым, потому что данные жили только в page cache.
 
-Теперь **любая** запись из upcall-а идёт через `fki_trace_push()`: это
-lock-free ring (`atomic_inc_return` + `memcpy`), тред-логгер разбирает его в
-обычном контексте и пишет в файл. В хуке больше нет ни mutex, ни `kernel_write()`,
-ни `printk()` в SITE_TAG-пути: дедлок на `0x48` случался между строкой `upcall#`
-(уже в ring) и `hook: upcall logged`, то есть в `KERN_DEBUG printk()`, который
-выполнялся перед записью маркера в ring.
-Следующий trace должен показать `0x48 → 0x42 → 0x53…0x5a → 0x8 → 0x4c…0x52`.
+Файловая трассировка из upcall-а идёт через `fki_trace_push()`: это
+ограниченный ring; тред-логгер разбирает опубликованные записи в
+обычном контексте и пишет в файл. Первая запись занимает слот 0; при заполнении очередь считает `dropped`, не перезаписывая данные. В хуке SITE_TAG нет ни mutex, ни `kernel_write()`,
+ни `printk()` в SITE_TAG-пути. В прежнем коде между записью `upcall#` и
+`hook: upcall logged` ещё выполнялся `KERN_DEBUG printk()`; в системе с
+отложенной записью отсутствие второй строки само по себе не доказывает
+дедлок именно в этом вызове.
+Если загрузка продолжится, ожидаемый порядок меток: `0x48 → 0x42 → 0x53…0x5a → 0x8 → 0x4c…0x51`.
 
 `xnu-boot.log` по-прежнему содержит `upcall#`/`KPRINTF`/`phase:`/`hook:`
-(с небольшой задержкой, пока логгер разбирает ring). В начале каждого запуска
+(с небольшой задержкой, пока логгер разбирает ring). При инициализации модуля FKI
 в файл пишется строка `fki-x86: BUILD …` — по ней видно, какая сборка создала
 хвост лога (файл дописывается, а не перезаписывается). `vfs_fsync()` вернулся,
 но только в тред-логгере: он сбрасывает файл после каждой пачки строк из ring
@@ -112,7 +104,7 @@ phase: 75 upcall_hook ... stage=6
 `stage`: `1` вход в хук, `2` строка upcall в ring, `3` `hook: upcall logged`,
 `4` `hook: verbose done`, `5` вход в `case SITE_TAG`, `6` `site tag done`.
 
-Если логгер сам встал, то же состояние читается из `/proc` без всякого I/O:
+Если логгер сам встал, то же состояние читается из `/proc` без записи в лог (внутри тестовой VM):
 
 ```sh
 cat /proc/fki_x86_live
@@ -143,9 +135,9 @@ cat /proc/fki_x86_live
 - `0x4e` без `0x4f` — `kernel_debug_string_early("i386_init")` или
   `mca_cpu_init()`;
 - `0x4f` без `0x50` — `kernel_debug_string_early("kernel_startup_bootstrap")`;
-- `0x50` без `0x52` — `kernel_startup_bootstrap()`, `timer_call_init()`,
+- `0x50` без `0x51` — `kernel_startup_bootstrap()`, `timer_call_init()`,
   `cpu_init()` или `kernel_startup_initialize_upto()`;
-- `0x52` плюс `KPRINTF: kprintf initialized` — цель достигнута.
+- `0x51` — последняя метка **перед** вызовом, сама по себе не подтверждает вывод. Запись `call=998 … kp=[kprintf initialized` подтверждает, что формат дошёл до хоста. Метка `0x52` (82) не установлена.
 
 Следующая цель после этого — продолжение `i386_init()` и первые реальные
 upcall-ы к устройствам хоста.
@@ -159,3 +151,20 @@ upcall-ы к устройствам хоста.
   `/System/Library/KernelCollections`.
 - Инъекция IRQ/timer, полный ring-3 и графика (i915/framebuffer) — отдельные
   задачи после успешного раннего старта.
+
+## Разбор сохранённого лога без загрузки модулей
+
+На обычном Linux можно проверить **ранее сохранённую** доступную для чтения копию:
+```sh
+python3 x86_64/scripts/summarize-boot-trace.py xnu-boot.log
+python3 x86_64/scripts/summarize-boot-trace.py --json --require-kprintf xnu-boot.log
+python3 -B x86_64/tests/test_boot_trace.py
+```
+По умолчанию учитывается только хвост после последнего `fki-x86: BUILD`: файл может
+содержать несколько запусков. Анализатор отдельно показывает последний SITE_TAG
+на входе, последнюю запись обработчика `site tag done`, выборочную фазу и
+факт upcall-а `kprintf initialized`. Записи ring сбрасываются позже снимков фазы,
+а последняя строка не доказывает причину остановки. `--require-kprintf` возвращает
+1, если такого сообщения нет; лог без заголовка отвергается (2). Для известного
+фрагмента одного запуска разрешён явный `--fragment`. Даже успешная проверка не
+означает завершённую загрузку XNU или macOS.

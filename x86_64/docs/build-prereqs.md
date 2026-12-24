@@ -1,4 +1,28 @@
-# x86_64 build prerequisites (this machine)
+# x86_64 build prerequisites
+
+## Reproduce the Linux module build without loading code
+
+Use a prepared **guest** x86_64 kernel header tree including `Module.symvers`.
+Its release must match the disposable VM kernel, not necessarily the machine
+running the compiler. A kernel image alone is insufficient. Supply the guest
+kernel release independently if you know it:
+
+```sh
+KDIR=/path/to/prepared/guest/headers EXPECTED_RELEASE=7.3.9-arch1-1 \
+  bash x86_64/scripts/build-linux-modules.sh
+```
+
+The script builds FKI first, passes its symbols to the XNU module and verifies
+ELF architecture, guest release in both modules, and the FKI dependency.
+Requires make, the target kernel toolchain, binutils (`readelf`), kmod
+(`modinfo`) and, on BTF-enabled Arch builds, the matching `pahole`. It never
+installs packages, copies firmware, loads modules or boots XNU. The AMD64
+`modules` CI job runs that same check with the current Arch container headers.
+Objtool warnings in the assembly remain important; a build does **not** prove
+that the context switch is safe. Run all runtime tests in a disposable VM,
+not on your workstation.
+
+## Historical developer-machine notes
 
 Checked on: Arch Linux, `Linux nullable 7.3.4-arch1-2`, x86_64.
 
@@ -36,7 +60,7 @@ make -C $KDIR M=$PWD/x86_64/xnu-ko  modules   # xnu_x86.ko, 442K
 are inherent to a ring-0 world switch (indirect entry call, hand-written return
 path) and are not errors.
 
-To load (needs root):
+Historical module-loading commands (**disposable VM only; not on the host**):
 
 ```fish
 sudo insmod x86_64/fki-ko/fki_x86.ko
@@ -123,7 +147,7 @@ something this repo can synthesize.
 4. Uploads `xnu-hosted.kernel` as the `xnu-hosted-kernel` artifact.
 
 Trigger it from the Actions tab (`workflow_dispatch`) or push any change under
-`x86_64/`. On the Linux host, download the artifact and install it:
+`x86_64/`. For runtime tests, stage the artifact only in the disposable guest:
 
 ```fish
 sudo cp ~/Downloads/xnu-hosted.kernel /lib/firmware/xnu26.kernel

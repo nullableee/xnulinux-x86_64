@@ -25,6 +25,33 @@ jobs:
         run: |
           test "$(modinfo -F license fki-ko/fki.ko)" = GPL
           test "$(modinfo -F license xnu-ko/xnu.ko)" = Proprietary
+  amd64:
+    # Build-only CI for the x86 port; do not load modules on the runner.
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Install build dependencies in the disposable container
+        run: pacman -Syu --noconfirm --needed git linux-headers kmod pahole python
+      - uses: actions/checkout@v4
+      - name: Build and verify AMD64 modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          configs=(/usr/lib/modules/*/build/include/config/kernel.release)
+          test "${#configs[@]}" -eq 1
+          export KDIR="${configs[0]%/include/config/kernel.release}"
+          bash x86_64/scripts/build-linux-modules.sh
+      - name: Unprivileged AMD64 regression tests
+        shell: bash
+        run: |
+          bash x86_64/tests/test-trace-ring.sh
+          bash x86_64/tests/world-stack.sh
+          bash x86_64/scripts/test-macho-loader.sh
+          python3 -B x86_64/tests/test_boot_trace.py
   spdx:
     runs-on: ubuntu-24.04
     steps:

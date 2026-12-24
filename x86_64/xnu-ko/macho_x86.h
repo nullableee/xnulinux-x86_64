@@ -34,7 +34,12 @@ struct sect64 {
 };
 struct symtab_lc { u32_t cmd, cmdsize, symoff, nsyms, stroff, strsize; };
 struct nlist64 { u32_t n_strx; unsigned char n_type, n_sect; unsigned short n_desc; u64_t n_value; };
-struct fileset_entry_lc { u32_t cmd, cmdsize, vmaddr_lo, vmaddr_hi, fileoff, reserved, entry_id; };
+struct fileset_entry_lc {
+	u32_t cmd, cmdsize;
+	u64_t vmaddr, fileoff;
+	u32_t entry_id, reserved;
+};
+_Static_assert(sizeof(struct fileset_entry_lc) == 32, "Mach-O fileset entry layout");
 
 struct xnu_image_x86 {
 	const unsigned char *file;

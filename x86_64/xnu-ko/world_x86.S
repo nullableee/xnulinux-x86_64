@@ -171,24 +171,20 @@ xnu_world_upcall_x86:
 	movq	%r11, XW_HOOK_A1(%r15)
 	movq	%r12, XW_HOOK_A2(%r15)
 
-	/* Linux world: interrupts and preemption may be on during the hook. */
+	/* Park the complete XNU frame before fki_x86_leave(): its final
+	 * local_irq_restore()/preempt_enable() can run Linux IRQ handlers or
+	 * schedule this task. Those paths require this task's Linux stack,
+	 * not the private XNU frame. The trampoline has restored Linux CR3.
+	 */
+	movq	%rsp, XW_XNU_RSP(%r15)
+	movq	XW_LINUX_RSP(%r15), %rsp
 	movq	XW_HOOK_COOKIE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	leaq	XW_XNU_STATE(%r15), %rdx
 	call	fki_x86_leave
 	movq	$23, fki_x86_phase(%rip)
-
-	/* Fine-grained breadcrumbs for the return path. The last trace stopped
-	 * at SITE_TAG 0x46 in phase 23, never reached phase 24 and never
-	 * entered lldt(), so split the short window between fki_x86_leave()
-	 * and fki_x86_enter(). The phase logger samples every 5 ms and also
-	 * repeats a stable phase every 100 ms. */
-	movq	$74, fki_x86_phase(%rip)	/* fields saved, still on XNU frame */
-
-	/* Run the host hook on Linux's stack, not on an XNU kernel stack. */
-	movq	%rsp, XW_XNU_RSP(%r15)
-	movq	XW_LINUX_RSP(%r15), %rsp
-	movq	$75, fki_x86_phase(%rip)	/* Linux stack, before host hook */
+	movq	$74, fki_x86_phase(%rip)	/* fields saved, on Linux stack */
+	movq	$75, fki_x86_phase(%rip)	/* about to run host hook */
 	movq	XW_HOOK_CALL(%r15), %rdi
 	movq	XW_HOOK_A1(%r15), %rsi
 	movq	XW_HOOK_A2(%r15), %rdx
@@ -197,13 +193,14 @@ xnu_world_upcall_x86:
 	testq	%rax, %rax
 	jne	.Lxnu_upcall_abort
 
-	/* XNU world again, back on the XNU frame we saved above. */
-	movq	XW_XNU_RSP(%r15), %rsp
+	/* Enter on the mapped Linux stack, as for the initial downcall.
+	 * Only resume the XNU frame once Linux IRQs/preemption are off. */
 	leaq	XW_XNU_STATE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	call	fki_x86_enter
 	movq	%rax, XW_HOOK_COOKIE(%r15)
 	movq	$24, fki_x86_phase(%rip)
+	movq	XW_XNU_RSP(%r15), %rsp
 
 	addq	$8, %rsp
 	popq	%r15
