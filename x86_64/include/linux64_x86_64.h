@@ -119,6 +119,9 @@ void linux64_aes_cbc_chunk(unsigned int key_len, unsigned int decrypt,
  * 0 for exact bytes or a positive ENXIO/EINVAL; errors never copy data. */
 __UINT64_TYPE__ linux64_ramdisk_size(void);
 int linux64_ramdisk_read(__UINT64_TYPE__ offset, void *output, unsigned int len);
+/* Exact, acknowledged native root lifetime in the isolated exec fixture. */
+void linux64_pmap_lifecycle_pair(enum linux64_call call,
+    __UINT64_TYPE__ full_pa, __UINT64_TYPE__ restricted_pa);
 
 static inline void
 linux64_count(enum linux64_counter c)

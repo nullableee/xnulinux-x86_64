@@ -45,6 +45,8 @@ enum linux64_call {
 	LINUX64_CALL_FAULT          = 843,	/* a1 = struct linux64_x86_fault: unhandled kernel fault, ends the run */
 	LINUX64_CALL_DESC_READY     = 844,	/* a1 = 1, a2 = 0; validate final BSP descriptor owner */
 	LINUX64_CALL_AES_CBC        = 845,	/* a1 = key bytes | decrypt flag, a2 = block count; fixed image mailbox */
+	LINUX64_CALL_PMAP_REGISTER  = 846,	/* a1 = full root PA, a2 = restricted root PA; verified fixture only */
+	LINUX64_CALL_PMAP_UNREGISTER = 847,	/* exact inactive root pair, before native release */
 	LINUX64_CALL_CONSOLE_READ   = 993,
 	LINUX64_CALL_RAMDISK_RW     = 994,	/* a1 = byte offset, a2 = 1..512 read bytes; fixed read-only mailbox */
 	LINUX64_CALL_RAMDISK_SIZE   = 995,	/* a1 = 8, a2 = 0; u64 byte size, zero means no disk */
@@ -91,6 +93,11 @@ enum linux64_call {
 #define LINUX64_RAMDISK_DATA_OFFSET 16u
 #define LINUX64_RAMDISK_ENXIO 6
 #define LINUX64_RAMDISK_EINVAL 22
+
+/* Pmap lifecycle acknowledgement: two LE u64 root PAs, exact echo of
+ * scalar arguments, then completion (call << 32)|16. No mapping request
+ * or host pointer is passed; unacknowledged lifecycle calls are fatal. */
+#define LINUX64_PMAP_PAIR_BYTES 16u
 
 /* x86-only scalar console message. Low byte is a count (0..8).
  * FLUSH terminates the current line even without a newline. */

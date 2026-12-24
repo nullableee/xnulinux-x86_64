@@ -15,6 +15,7 @@
 #include "fki_aes_bounce.h"
 #include "fki_disk_bounce.h"
 #include "fki_smoke_exec.h"
+#include "fki_task_roots.h"
 #include <crypto/aes.h>
 #include <crypto/sha2.h>
 
@@ -61,6 +62,7 @@ static union {
 		uint64_t tables_root;
 		unsigned int desc_stage;
 		const unsigned char *smoke_disk;
+		struct xnu_task_root_registry *task_roots;
 	} state;
 	unsigned char page[PAGE_SIZE];
 } kernel_tables_registration __aligned(PAGE_SIZE);
@@ -245,6 +247,7 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
     const struct xnu_kernel_tables_snapshot *ledger)
 {
 	struct xnu_kernel_tables_snapshot *copy;
+	struct xnu_task_root_registry *task_roots = NULL;
 	const unsigned char *disk;
 	int err;
 	_Static_assert(sizeof(*copy) <= PAGE_SIZE, "KERNEL_TABLES ledger size");
@@ -260,6 +263,8 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		WRITE_ONCE(kernel_tables_registration.state.ledger, NULL);
 		disk = READ_ONCE(kernel_tables_registration.state.smoke_disk);
 		WRITE_ONCE(kernel_tables_registration.state.smoke_disk, NULL);
+		task_roots = READ_ONCE(kernel_tables_registration.state.task_roots);
+		WRITE_ONCE(kernel_tables_registration.state.task_roots, NULL);
 		kernel_tables_registration.state.tables_root = 0;
 		kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_BOOT;
 		fki_desc_private_reset();
@@ -270,16 +275,20 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		if (copy && fki_rng_bounce_layout_valid(copy))
 			memzero_explicit((unsigned char *)copy->kc_va + copy->rng_offset,
 			    LINUX64_REPLY_PAGE_SIZE);
+		xnu_tr_reset_quiescent(task_roots);
+		vfree(task_roots);
 		fki_smoke_disk_close(disk);
 		vfree(copy);
 		return 0;
 	}
 	if (!xnu_kernel_tables_layout_valid(ledger) || !ledger->verify_desc ||
-	    !fki_rng_bounce_layout_valid(ledger) || !fki_disk_policy_valid(ledger))
+	    !fki_rng_bounce_layout_valid(ledger) || !fki_disk_policy_valid(ledger) ||
+	    (ledger->smoke_exec_ramdisk && xnu_tr_layout_check(ledger, ledger->arena_va)))
 		return -EINVAL;
 	if (READ_ONCE(kernel_tables_registration.state.verify) ||
 	    READ_ONCE(kernel_tables_registration.state.ledger) ||
-	    READ_ONCE(kernel_tables_registration.state.smoke_disk))
+	    READ_ONCE(kernel_tables_registration.state.smoke_disk) ||
+	    READ_ONCE(kernel_tables_registration.state.task_roots))
 		return -EBUSY;
 	copy = vzalloc(sizeof(*copy));
 	if (!copy)
@@ -292,9 +301,24 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		vfree(copy);
 		return -EACCES;
 	}
+	if (copy->smoke_exec_ramdisk) {
+		task_roots = vzalloc(sizeof(*task_roots));
+		if (!task_roots) {
+			vfree(copy);
+			return -ENOMEM;
+		}
+		/* One extra host-only page, never added to guest host_map. */
+		if (!kernel_tables_page_private(copy, task_roots)) {
+			pr_err("xnu: task root registry overlaps explicit shared mappings\n");
+			vfree(task_roots);
+			vfree(copy);
+			return -EACCES;
+		}
+	}
 	err = fki_smoke_disk_open(copy, &disk);
 	if (err) {
 		pr_err("xnu: synthetic smoke ramdisk rejected (%d)\n", err);
+		vfree(task_roots);
 		vfree(copy);
 		return err;
 	}
@@ -305,6 +329,7 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		pr_info("xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n",
 		    FKI_SMOKE_DISK_BYTES);
 	WRITE_ONCE(kernel_tables_registration.state.smoke_disk, disk);
+	WRITE_ONCE(kernel_tables_registration.state.task_roots, task_roots);
 	fki_desc_private_reset();
 	kernel_tables_registration.state.tables_root = 0;
 	kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_BOOT;
@@ -314,15 +339,110 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 }
 EXPORT_SYMBOL(xnu_hook_set_kernel_tables_verify);
 
+/* Classify only the private captured hardware root (or the trusted
+ * loader initial state). Never accept a guest-provided CR3 as proof of
+ * actual execution. A canonical proof root is returned solely for old
+ * descriptor and mailbox leaf validators; actual hardware state is not
+ * rewritten. No restricted/user root or non-kernel CS can enter a host
+ * callback in this stage. */
+static int fki_root_proof_pa(const struct fki_x86_state *state,
+    uint64_t *proof_pa)
+{
+    const struct xnu_kernel_tables_snapshot *ledger =
+        READ_ONCE(kernel_tables_registration.state.ledger);
+    struct xnu_task_root_registry *roots =
+        READ_ONCE(kernel_tables_registration.state.task_roots);
+    unsigned int stage = kernel_tables_registration.state.desc_stage;
+    uint64_t kernel_root = kernel_tables_registration.state.tables_root;
+    struct xnu_task_root_cert cert;
+    int err;
+
+    if (!ledger || !state || !proof_pa || state->cs != 0x08U ||
+        !state->cr3 || (state->cr3 & ~XNU_TR_PFN))
+        return -EINVAL;
+    if ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1))
+        return -EINVAL;
+    if (stage == XNU_DESC_STAGE_BOOT) {
+        if (kernel_root || (roots && roots->phase) ||
+            (state->cr3 != ledger->desc.boot_pt_pa &&
+            (!ledger->desc.smoke_root ||
+            ledger->desc.smoke_root >= ledger->desc.image_size ||
+            state->cr3 != ledger->kc_pa + ledger->desc.smoke_root)))
+            return -EACCES;
+        *proof_pa = state->cr3;
+        return 0;
+    }
+    if (!kernel_root || stage > XNU_DESC_STAGE_READY)
+        return -EINVAL;
+    if (roots && roots->phase == XNU_TR_READY) {
+        if (stage != XNU_DESC_STAGE_READY ||
+            roots->view.kernel_root != kernel_root)
+            return -EINVAL;
+        err = xnu_tr_certify(roots, state->cr3, &cert);
+        if (err)
+            return err;
+        *proof_pa = cert.canonical_root;
+        return 0;
+    }
+    if (state->cr3 != kernel_root)
+        return -EACCES;
+    if (roots) {
+        if (roots->phase != XNU_TR_PINNED ||
+            roots->view.kernel_root != kernel_root)
+            return -EINVAL;
+        err = xnu_tr_pinned_kernel_live(roots);
+        if (err)
+            return err;
+    }
+    *proof_pa = kernel_root;
+    return 0;
+}
+
+/* Return the exact private capture for bootstrap/canonical callers. Only a
+ * positively certified full task root can use a separate canonical proof
+ * copy. This copy is never handed to the hardware resume path. */
+static const struct fki_x86_state *fki_bounded_capture(
+    struct fki_x86_state *proof)
+{
+    const struct fki_x86_state *capture = fki_desc_last_guest();
+    uint64_t proof_pa;
+    if (!proof || fki_root_proof_pa(capture, &proof_pa))
+        return NULL;
+    if (proof_pa == capture->cr3)
+        return capture;
+    *proof = *capture;
+    proof->cr3 = proof_pa;
+    return proof;
+}
+
 int fki_desc_check_guest(struct fki_x86_state *state)
 {
     const struct xnu_kernel_tables_snapshot *ledger =
         READ_ONCE(kernel_tables_registration.state.ledger);
+    unsigned int stage = kernel_tables_registration.state.desc_stage;
+    uint64_t kernel_root = kernel_tables_registration.state.tables_root;
+    struct fki_x86_state proof;
+    uint64_t proof_pa;
+    int err;
+
     if (!ledger || !ledger->verify_desc)
         return -EINVAL;
-    return ledger->verify_desc(ledger, state,
-        kernel_tables_registration.state.tables_root,
-        kernel_tables_registration.state.desc_stage);
+    err = fki_root_proof_pa(state, &proof_pa);
+    if (err)
+        return err;
+    if (proof_pa == state->cr3)
+        return ledger->verify_desc(ledger, state, kernel_root, stage);
+
+    proof = *state;
+    proof.cr3 = proof_pa;
+    err = ledger->verify_desc(ledger, &proof, kernel_root, stage);
+    if (!err) {
+        /* Only the two validated descriptor-reload outputs may change.
+         * The exact captured task CR3 and all other state remain intact. */
+        state->gdt_rw_base = proof.gdt_rw_base;
+        state->tss_access = proof.tss_access;
+    }
+    return err;
 }
 
 /* The two standard XSAVE areas are Linux-owned and deliberately absent from
@@ -376,7 +496,8 @@ static long fki_bounded_reply(unsigned long call, unsigned long a1, unsigned lon
 {
 	const struct xnu_kernel_tables_snapshot *ledger =
 	    READ_ONCE(kernel_tables_registration.state.ledger);
-	const struct fki_x86_state *capture = fki_desc_last_guest();
+	struct fki_x86_state proof;
+	const struct fki_x86_state *capture = fki_bounded_capture(&proof);
 	const char *name = call == LINUX64_CALL_RANDOM ? "RANDOM" : "WALLCLOCK";
 	char trace[96];
 	int err;
@@ -430,7 +551,8 @@ static long fki_bounded_aes(unsigned long a1, unsigned long a2)
 {
 	const struct xnu_kernel_tables_snapshot *ledger =
 	    READ_ONCE(kernel_tables_registration.state.ledger);
-	const struct fki_x86_state *capture = fki_desc_last_guest();
+	struct fki_x86_state proof;
+	const struct fki_x86_state *capture = fki_bounded_capture(&proof);
 	const struct fki_aes_ops ops = {
 		.prepare = fki_aes_prepare, .encrypt = fki_aes_encrypt_block,
 		.decrypt = fki_aes_decrypt_block, .clear = fki_aes_clear,
@@ -460,7 +582,8 @@ static long fki_bounded_disk(unsigned long call, unsigned long a1, unsigned long
 {
 	const struct xnu_kernel_tables_snapshot *ledger =
 	    READ_ONCE(kernel_tables_registration.state.ledger);
-	const struct fki_x86_state *capture = fki_desc_last_guest();
+	struct fki_x86_state proof;
+	const struct fki_x86_state *capture = fki_bounded_capture(&proof);
 	const unsigned char *disk =
 	    READ_ONCE(kernel_tables_registration.state.smoke_disk);
 	char trace[88];
@@ -476,6 +599,90 @@ static long fki_bounded_disk(unsigned long call, unsigned long a1, unsigned long
 		fki_trace_push(trace, min_t(int, n, sizeof(trace) - 1));
 	pr_err("xnu: bounded RAMDISK rejected (%d)\n", err);
 	return 1;
+}
+
+/* Positive acknowledgement is mandatory: the old host default case
+ * returned zero for unknown calls. Verify the fixed mailbox before changing
+ * any private task registry state, and publish the exact pair only after
+ * success. No guest pointer or new host mapping is introduced. */
+static long fki_task_pair(unsigned long call, unsigned long a1, unsigned long a2)
+{
+    const struct xnu_kernel_tables_snapshot *ledger =
+        READ_ONCE(kernel_tables_registration.state.ledger);
+    struct xnu_task_root_registry *roots =
+        READ_ONCE(kernel_tables_registration.state.task_roots);
+    const struct fki_x86_state *actual = fki_desc_last_guest();
+    struct fki_x86_state proof;
+    const struct fki_x86_state *capture = fki_bounded_capture(&proof);
+    unsigned int stage = kernel_tables_registration.state.desc_stage;
+    uint64_t kernel_root = kernel_tables_registration.state.tables_root;
+    const char *name = call == LINUX64_CALL_PMAP_REGISTER ?
+        "PMAP_REGISTER" : "PMAP_UNREGISTER";
+    unsigned char *page;
+    __le64 reply[2];
+    char trace[192];
+    int err = -EINVAL, n;
+
+    if (!ledger || !roots || !actual || !capture ||
+        stage != XNU_DESC_STAGE_READY ||
+        (call != LINUX64_CALL_PMAP_REGISTER &&
+        call != LINUX64_CALL_PMAP_UNREGISTER))
+        goto reject;
+    err = fki_reply_slot(ledger, capture, kernel_root, stage, &page);
+    if (err)
+        goto reject;
+    if (call == LINUX64_CALL_PMAP_REGISTER) {
+        bool first = roots->phase == XNU_TR_PINNED;
+        if (first) {
+            err = xnu_tr_init(roots, ledger, ledger->arena_va, kernel_root,
+                actual->cr3, stage);
+            if (err)
+                goto reject;
+        }
+        /* The synchronous world has one captured, pending-resume CR3.
+         * There is no separate guest-controlled queued resume root. */
+        err = xnu_tr_register(roots, actual->cr3, actual->cr3, a1, a2);
+        if (err && first) {
+            /* init changed only these two private fields. The pair update
+             * is transactional on failure; retain the exact boot pin. */
+            roots->high[XNU_TR_KEXT - 256] = 0;
+            roots->phase = XNU_TR_PINNED;
+        }
+    } else {
+        err = xnu_tr_unregister(roots, actual->cr3, actual->cr3, a1, a2);
+    }
+    if (err)
+        goto reject;
+    _Static_assert(sizeof(reply) == LINUX64_PMAP_PAIR_BYTES,
+        "pair acknowledgement size");
+    reply[0] = cpu_to_le64(a1);
+    reply[1] = cpu_to_le64(a2);
+    memcpy(page + LINUX64_REPLY_HEADER_SIZE, reply, sizeof(reply));
+    __atomic_store_n((uint64_t *)page,
+        ((uint64_t)call << 32) | sizeof(reply), __ATOMIC_RELEASE);
+    if (call == LINUX64_CALL_PMAP_REGISTER) {
+        n = snprintf(trace, sizeof(trace),
+            "xnu: PMAP_REGISTER verified full=0x%lx restricted=0x%lx caller=0x%llx kernel=0x%llx generation=%llu\n",
+            a1, a2, (unsigned long long)actual->cr3,
+            (unsigned long long)kernel_root,
+            (unsigned long long)roots->last_generation);
+    } else {
+        n = snprintf(trace, sizeof(trace),
+            "xnu: PMAP_UNREGISTER verified full=0x%lx restricted=0x%lx caller=0x%llx kernel=0x%llx\n",
+            a1, a2, (unsigned long long)actual->cr3,
+            (unsigned long long)kernel_root);
+    }
+    if (n > 0) {
+        fki_trace_push(trace, min_t(int, n, sizeof(trace) - 1));
+        pr_info("%s", trace);
+    }
+    return 0;
+reject:
+    n = snprintf(trace, sizeof(trace), "xnu: %s rejected (%d)\n", name, err);
+    if (n > 0)
+        fki_trace_push(trace, min_t(int, n, sizeof(trace) - 1));
+    pr_err("xnu: %s rejected (%d)\n", name, err);
+    return 1;
 }
 
 /* SITE_TAG markers go only to the lock-free ring; the logger thread writes
@@ -511,6 +718,20 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	int n;
 	int log_upcall = 1;
 	int site_tag = call == LINUX64_CALL_SITE_TAG;
+	uint64_t proof_pa;
+	int root_err;
+
+	/* Validate the actual private capture before any hook side-effect,
+	 * especially the legacy KPRINTF/hx pointer path below. call210 is the
+	 * one BOOT-to-TABLES transition; its separate exact proof happens in
+	 * the scalar case (no pointer dereference). */
+	if (call != LINUX64_CALL_KERNEL_TABLES) {
+		root_err = fki_root_proof_pa(fki_desc_last_guest(), &proof_pa);
+		if (root_err) {
+			pr_err("xnu: captured root rejected (%d)\n", root_err);
+			return 1;
+		}
+	}
 
 	xnu_upcall_last = call;
 	xnu_upcall_count++;
@@ -714,6 +935,10 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	}
 
 	case LINUX64_CALL_USER_ENTER:
+		if (READ_ONCE(kernel_tables_registration.state.task_roots)) {
+			pr_err("xnu: native user entry is not enabled by task root registration\n");
+			return 1;
+		}
 		n_user_enter++;
 		if (n_user_enter == 1)
 			pr_info("xnu: first user entry at 0x%lx\n", a1);
@@ -724,16 +949,29 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		    smp_load_acquire(&kernel_tables_registration.state.verify);
 		const struct xnu_kernel_tables_snapshot *ledger =
 		    READ_ONCE(kernel_tables_registration.state.ledger);
+		struct xnu_task_root_registry *roots =
+		    READ_ONCE(kernel_tables_registration.state.task_roots);
 
 		/* a1 is a raw CR3 value, not a dereferenceable guest pointer.
 		 * The loader owns the only bounded verification view. */
         const struct fki_x86_state *capture = fki_desc_last_guest();
-		if (!verify || !ledger || a2 || !capture || capture->cr3 != a1 ||
+		if (!verify || !ledger || a2 || !capture || capture->cs != 0x08U ||
+            capture->cr3 != a1 ||
+            ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1)) ||
             kernel_tables_registration.state.desc_stage != XNU_DESC_STAGE_BOOT ||
             verify(ledger, a1)) {
 			pr_err("xnu: invalid KERNEL_TABLES request\n");
 			return 1;
 		}
+        if (roots) {
+            int err = xnu_tr_pin_boot(roots, ledger, ledger->arena_va, a1,
+                capture->cr3, XNU_DESC_STAGE_TABLES);
+            if (err) {
+                pr_err("xnu: task root registry pin rejected (%d)\n", err);
+                return 1;
+            }
+            pr_info("xnu: task root registry pinned kernel=0x%lx\n", a1);
+        }
         kernel_tables_registration.state.tables_root = a1;
         kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_TABLES;
         return 0;
@@ -757,6 +995,10 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
         pr_info("xnu: descriptor readiness verified live GDT/IDT/TSS/LDT\n");
         return 0;
     }
+
+	case LINUX64_CALL_PMAP_REGISTER:
+	case LINUX64_CALL_PMAP_UNREGISTER:
+		return fki_task_pair(call, a1, a2);
 
 	case LINUX64_CALL_CPU_START:
 	case LINUX64_CALL_CPU_HALT:

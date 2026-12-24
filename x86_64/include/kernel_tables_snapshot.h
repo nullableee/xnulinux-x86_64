@@ -34,6 +34,9 @@ typedef int (*xnu_hook_rng_verify_fn)(
 
 struct xnu_kernel_tables_snapshot {
 	const void *kc_va;
+	/* Immutable host-only base of the exact exposed carved arena, not
+	 * a guest pointer or a physical-to-virtual conversion. */
+	const void *arena_va;
 	uint64_t kc_pa, kc_size, tail_offset;
 	uint64_t arena_pa, arena_size;
 	struct linux64_host_map expected;

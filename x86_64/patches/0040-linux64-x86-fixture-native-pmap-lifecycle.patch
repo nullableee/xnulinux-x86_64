@@ -1,0 +1,369 @@
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+@@ -44,6 +44,8 @@
+ 	LINUX64_CALL_CPU_HALT       = 842,	/* a1 = APIC ID: park a secondary CPU until CPU_START */
+ 	LINUX64_CALL_FAULT          = 843,	/* a1 = struct linux64_x86_fault: unhandled kernel fault, ends the run */
+ 	LINUX64_CALL_AES_CBC        = 845,	/* a1 = key bytes | decrypt flag, a2 = block count; fixed image mailbox */
++	LINUX64_CALL_PMAP_REGISTER  = 846,	/* a1 = full root PA, a2 = restricted root PA; verified fixture only */
++	LINUX64_CALL_PMAP_UNREGISTER = 847,	/* exact inactive root pair, before native release */
+ 	LINUX64_CALL_CONSOLE_READ   = 993,
+ 	LINUX64_CALL_RAMDISK_RW     = 994,	/* a1 = byte offset, a2 = 1..512 read bytes; fixed read-only mailbox */
+ 	LINUX64_CALL_RAMDISK_SIZE   = 995,	/* a1 = 8, a2 = 0; u64 byte size, zero means no disk */
+@@ -77,6 +79,11 @@
+ #define LINUX64_RAMDISK_DATA_OFFSET 16u
+ #define LINUX64_RAMDISK_ENXIO 6
+ #define LINUX64_RAMDISK_EINVAL 22
++
++/* Pmap lifecycle acknowledgement: two LE u64 root PAs, exact echo of
++ * scalar arguments, then completion (call << 32)|16. No mapping request
++ * or host pointer is passed; unacknowledged lifecycle calls are fatal. */
++#define LINUX64_PMAP_PAIR_BYTES 16u
+ 
+ /* x86-only scalar console message. Low byte is a count (0..8).
+  * FLUSH terminates the current line even without a newline. */
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+@@ -119,6 +119,9 @@
+  * 0 for exact bytes or a positive ENXIO/EINVAL; errors never copy data. */
+ __UINT64_TYPE__ linux64_ramdisk_size(void);
+ int linux64_ramdisk_read(__UINT64_TYPE__ offset, void *output, unsigned int len);
++/* Exact, acknowledged native root lifetime in the isolated exec fixture. */
++void linux64_pmap_lifecycle_pair(enum linux64_call call,
++    __UINT64_TYPE__ full_pa, __UINT64_TYPE__ restricted_pa);
+ 
+ static inline void
+ linux64_count(enum linux64_counter c)
+diff --git a/osfmk/i386/linux64_x86.c b/osfmk/i386/linux64_x86.c
+--- a/osfmk/i386/linux64_x86.c
++++ b/osfmk/i386/linux64_x86.c
+@@ -349,6 +349,60 @@
+ 	}
+ }
+ 
++/* A native pmap is registered before any use and retired only after
++ * native last-reference/TLB handling. The pair is an opaque scalar
++ * acknowledgement, not authority to change or map memory on either side. */
++_Static_assert(LINUX64_PMAP_PAIR_BYTES == 2 * sizeof(__UINT64_TYPE__),
++    "Linux64 pmap pair reply ABI");
++
++void
++linux64_pmap_lifecycle_pair(enum linux64_call call, __UINT64_TYPE__ full_pa,
++    __UINT64_TYPE__ restricted_pa)
++{
++	const __UINT64_TYPE__ frame_mask = 0x000ffffffffff000ULL;
++	unsigned int slot, prior_vif, i;
++	__UINT64_TYPE__ token;
++	boolean_t valid;
++
++	if (!linux64_hook ||
++	    (call != LINUX64_CALL_PMAP_REGISTER && call != LINUX64_CALL_PMAP_UNREGISTER) ||
++	    full_pa == 0 || restricted_pa == 0 || full_pa == restricted_pa ||
++	    ((full_pa | restricted_pa) & ~frame_mask) != 0) {
++		panic("LINUX64: invalid native pmap lifecycle pair");
++	}
++	token = ((__UINT64_TYPE__)call << 32) | LINUX64_PMAP_PAIR_BYTES;
++	slot = linux64_cpu_slot();
++	prior_vif = __atomic_exchange_n(&linux64_vint[slot], 0, __ATOMIC_ACQ_REL);
++	if (prior_vif > 1 || __atomic_exchange_n(&linux64_reply_busy, 1, __ATOMIC_ACQUIRE)) {
++		panic("LINUX64: recursive native pmap lifecycle request");
++	}
++	if (__atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) != 0) {
++		__atomic_store_n(&linux64_reply_busy, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&linux64_vint[slot], prior_vif, __ATOMIC_RELEASE);
++		panic("LINUX64: stale native pmap lifecycle reply");
++	}
++
++	linux64_call2(call, full_pa, restricted_pa);
++	valid = __atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) == token;
++	for (i = 0; i < LINUX64_PMAP_PAIR_BYTES; i++) {
++		__UINT64_TYPE__ value = i < 8 ? full_pa : restricted_pa;
++		unsigned char expected = (unsigned char)(value >> ((i % 8) * 8));
++		if (linux64_rng_bounce.bytes[i] != expected) {
++			valid = FALSE;
++		}
++		linux64_rng_bounce.bytes[i] = 0;
++	}
++	__atomic_store_n(&linux64_rng_bounce.completed, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_reply_busy, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_vint[slot], prior_vif, __ATOMIC_RELEASE);
++	__asm__ volatile ("" ::: "memory");
++	/* Older hosts can return from an unrecognized call, but cannot
++	 * acknowledge this root pair. Never proceed on that return alone. */
++	if (!valid) {
++		panic("LINUX64: missing or incorrect native pmap lifecycle reply");
++	}
++}
++
+ __UINT64_TYPE__
+ linux64_ramdisk_size(void)
+ {
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -147,6 +147,10 @@
+ #include <libkern/kernel_mach_header.h>
+ 
+ #include <pexpert/i386/efi.h>
++#if DEVELOPMENT
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#endif
+ #include <libkern/section_keywords.h>
+ #if MACH_ASSERT
+ int pmap_stats_assert = 1;
+@@ -599,6 +603,169 @@
+ 	return limit;
+ }
+ 
++#if DEVELOPMENT
++/* Only the verified original executable fixture uses the task-root
++ * lifecycle protocol at this stage. Native and restricted roots keep their
++ * existing policy. Freeze the exact acknowledged bootstrap PML4 entries,
++ * not just slot indices; hardware A/D bits may change. */
++#define LINUX64_PML4_SLOTS 512U
++#define LINUX64_PML4_BITMAP_WORDS (LINUX64_PML4_SLOTS / 64U)
++#define LINUX64_PML4_AD (INTEL_PTE_REF | INTEL_PTE_MOD)
++static SECURITY_READ_ONLY_LATE(boolean_t) linux64_task_root_fixture_enabled = FALSE;
++static SECURITY_READ_ONLY_LATE(pml4_entry_t) linux64_task_bridge_entries[LINUX64_PML4_SLOTS];
++
++static boolean_t
++linux64_task_root_fixture_requested(void)
++{
++	DTEntry entry;
++	const void *value;
++	unsigned int size;
++	uint32_t flag;
++
++	if (!PE_parse_boot_argn("linux64-smoke-exec", NULL, 0)) {
++		return FALSE;
++	}
++	if (PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0) ||
++	    SecureDTLookupEntry(0, "/efi/platform", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "Linux64SmokeExecRamdisk", &value, &size) != kSuccess ||
++	    value == NULL || size != sizeof(flag)) {
++		panic("Linux64 task-root fixture requires verified loader evidence");
++	}
++	memcpy(&flag, value, sizeof(flag));
++	if (flag != 1) {
++		panic("Invalid Linux64 task-root fixture evidence");
++	}
++	return TRUE;
++}
++
++static boolean_t
++linux64_bridge_physmap_range_valid(void)
++{
++	return kernPhysPML4EntryCount > 0 &&
++	       kernPhysPML4EntryCount <= KERNEL_PHYSMAP_PML4_COUNT_MAX &&
++	       kernPhysPML4Index == KERNEL_KEXTS_INDEX - kernPhysPML4EntryCount;
++}
++
++static boolean_t
++linux64_bridge_native_slot(unsigned int slot)
++{
++	return (slot >= KERNEL_PML4_INDEX &&
++	        slot < KERNEL_PML4_INDEX + KERNEL_PML4_COUNT) ||
++	       slot == KERNEL_KEXTS_INDEX || slot == KERNEL_DBLMAP_PML4_INDEX ||
++	       (slot >= (unsigned int)KERNEL_PHYSMAP_PML4_INDEX &&
++	        slot < (unsigned int)(KERNEL_PHYSMAP_PML4_INDEX + KERNEL_PHYSMAP_PML4_COUNT)) ||
++	       (slot >= KERNEL_KASAN_PML4_FIRST && slot <= KERNEL_KASAN_PML4_LAST);
++}
++
++static boolean_t
++linux64_bridge_entry_valid(pml4_entry_t entry)
++{
++	const uint64_t allowed = PG_FRAME | INTEL_PTE_VALID | INTEL_PTE_WRITE | LINUX64_PML4_AD;
++	return (entry & PG_FRAME) != 0 &&
++	       (entry & (INTEL_PTE_VALID | INTEL_PTE_WRITE)) ==
++	       (INTEL_PTE_VALID | INTEL_PTE_WRITE) && (entry & ~allowed) == 0;
++}
++
++static boolean_t
++linux64_freeze_host_bridge_entries(const linux64_host_map_t *map,
++    const pml4_entry_t *kpml4, pml4_entry_t *entries)
++{
++	uint64_t selected[LINUX64_PML4_BITMAP_WORDS] = { 0 };
++	unsigned int i, j, slot;
++
++	if (map == NULL || kpml4 == NULL || entries == NULL ||
++	    ((uintptr_t)kpml4 & PAGE_MASK) != 0 ||
++	    !linux64_bridge_physmap_range_valid() ||
++	    map->count == 0 || map->count > LINUX64_HOST_MAP_MAX || map->pad != 0) {
++		return FALSE;
++	}
++	/* Idle_PTs_init created sparse mappings into zeroed, owned
++	 * bootstrap tables; the host verified these exact boot aliases.
++	 * 0032 excluded them from later allocator claims. Do not follow a
++	 * host PA or modify any of those mappings here. */
++	for (i = 0; i < map->count; i++) {
++		uint64_t va = map->va[i], pa = map->pa[i];
++
++		if (va < 0xffff800000000000ULL || va > UINT64_MAX - PAGE_SIZE ||
++		    (va & PAGE_MASK) != 0 || pa == 0 || (pa & ~PG_FRAME) != 0) {
++			return FALSE;
++		}
++		for (j = 0; j < i; j++) {
++			if (map->va[j] == va) {
++				return FALSE;
++			}
++		}
++		slot = (unsigned int)((va >> PML4SHIFT) & (LINUX64_PML4_SLOTS - 1U));
++		/* Native shared kernel slots already preserve those aliases.
++		 * Other native slots, including the restricted DBLMAP, cannot
++		 * be repurposed as host bridge slots. */
++		if (slot < LINUX64_PML4_SLOTS / 2U ||
++		    (slot != KERNEL_PML4_INDEX && linux64_bridge_native_slot(slot)) ||
++		    !linux64_bridge_entry_valid(kpml4[slot])) {
++			return FALSE;
++		}
++		selected[slot / 64U] |= 1ULL << (slot % 64U);
++	}
++	for (slot = 0; slot < LINUX64_PML4_SLOTS; slot++) {
++		if (entries[slot] != 0) {
++			return FALSE;
++		}
++	}
++	for (slot = LINUX64_PML4_SLOTS / 2U; slot < LINUX64_PML4_SLOTS; slot++) {
++		if ((selected[slot / 64U] & (1ULL << (slot % 64U))) != 0) {
++			entries[slot] = kpml4[slot] & ~LINUX64_PML4_AD;
++		}
++	}
++	return TRUE;
++}
++
++static boolean_t
++linux64_copy_host_bridge_entries(pml4_entry_t *pml4,
++    const pml4_entry_t *kpml4, const pml4_entry_t *entries)
++{
++	unsigned int slot;
++	boolean_t any = FALSE;
++
++	if (pml4 == NULL || kpml4 == NULL || pml4 == kpml4 || entries == NULL ||
++	    (((uintptr_t)pml4 | (uintptr_t)kpml4) & PAGE_MASK) != 0 ||
++	    !linux64_bridge_physmap_range_valid()) {
++		return FALSE;
++	}
++	/* Check every frozen frame and its permissions before writing any
++	 * extra slot. Native 511 was copied by the native loop above. */
++	for (slot = 0; slot < LINUX64_PML4_SLOTS; slot++) {
++		pml4_entry_t expected = entries[slot];
++
++		if (expected == 0) {
++			continue;
++		}
++		any = TRUE;
++		if (slot < LINUX64_PML4_SLOTS / 2U ||
++		    !linux64_bridge_entry_valid(kpml4[slot]) ||
++		    (kpml4[slot] & ~LINUX64_PML4_AD) != expected) {
++			return FALSE;
++		}
++		if (slot == KERNEL_PML4_INDEX) {
++			if (!linux64_bridge_entry_valid(pml4[slot]) ||
++			    (pml4[slot] & ~LINUX64_PML4_AD) != expected) {
++				return FALSE;
++			}
++		} else if (linux64_bridge_native_slot(slot) || pml4[slot] != 0) {
++			return FALSE;
++		}
++	}
++	if (!any) {
++		return FALSE;
++	}
++	for (slot = LINUX64_PML4_SLOTS / 2U; slot < LINUX64_PML4_SLOTS; slot++) {
++		if (slot != KERNEL_PML4_INDEX && entries[slot] != 0) {
++			pml4[slot] = kpml4[slot];
++		}
++	}
++	return TRUE;
++}
++#endif /* DEVELOPMENT */
++
+ /*
+  *	Bootstrap the system enough to run with virtual memory.
+  *	Map the kernel's code and data, and allocate the system page table.
+@@ -650,6 +817,16 @@
+ 		 * allocator and kmem_init consume this separate exclusive cap. */
+ 		virtual_end = linux64_hosted_virtual_end(PE_state.bootArgs,
+ 		    virtual_avail, virtual_end);
++#if DEVELOPMENT
++		if (linux64_task_root_fixture_requested()) {
++			const boot_args *host_args = PE_state.bootArgs;
++			if (!linux64_freeze_host_bridge_entries(&host_args->host_map,
++			    kernel_pmap->pm_pml4, linux64_task_bridge_entries)) {
++				panic("Invalid Linux64 native task bridge entries");
++			}
++			linux64_task_root_fixture_enabled = TRUE;
++		}
++#endif
+ 		printf("LINUX64: kernel allocator range [0x%lx,0x%lx) excludes host mappings\n",
+ 		    (unsigned long)virtual_avail, (unsigned long)virtual_end);
+ 	}
+@@ -1884,6 +2061,13 @@
+ 			pml4[i] = kpml4[i];
+ 		}
+ #endif
++#if DEVELOPMENT
++		if (linux64_hook && linux64_task_root_fixture_enabled &&
++		    !linux64_copy_host_bridge_entries(pml4, kpml4, linux64_task_bridge_entries)) {
++			panic("Invalid Linux64 native task bridge copy");
++		}
++#endif
++		/* Leave the restricted root's native DBLMAP-only high half intact. */
+ 		pml4_entry_t    *pml4u = pmap64_user_pml4(p, 0ULL);
+ 		pml4u[KERNEL_DBLMAP_PML4_INDEX] = kpml4[KERNEL_DBLMAP_PML4_INDEX];
+ 	}
+@@ -1893,6 +2077,17 @@
+ 	p->pmap_pid = 0;
+ 	strlcpy(p->pmap_procname, "<nil>", sizeof(p->pmap_procname));
+ #endif /* MACH_ASSERT */
++
++#if DEVELOPMENT
++	/* No caller can use this newly created pmap until this exact
++	 * full/restricted pair has been acknowledged. EPT and normal native
++	 * creation are not part of this fixture protocol. */
++	if (linux64_hook && linux64_task_root_fixture_enabled &&
++	    !(flags & PMAP_CREATE_EPT)) {
++		linux64_pmap_lifecycle_pair(LINUX64_CALL_PMAP_REGISTER,
++		    p->pm_cr3, p->pm_ucr3);
++	}
++#endif
+ 
+ 	PMAP_TRACE(PMAP_CODE(PMAP__CREATE) | DBG_FUNC_END,
+ 	    VM_KERNEL_ADDRHIDE(p));
+@@ -1970,6 +2165,34 @@
+ 	 *	pmap structure.
+ 	 */
+ 	int inuse_ptepages = 0;
++
++#if DEVELOPMENT
++	/* The final native reference, TLB flush and PCID cleanup are already
++	 * complete, and the pmap lock is no longer held. Retire only the
++	 * inactive exact pair, before either anchor page can be recycled. */
++	if (linux64_hook && linux64_task_root_fixture_enabled && p->pm_eptp == 0) {
++		cpu_data_t *cdp = current_cpu_datap();
++		cpu_data_t *shadow = cpu_shadowp(cpu_number());
++		const uint64_t active_roots[] = {
++			get_cr3_base(), cdp->cpu_task_cr3 & PG_FRAME,
++			cdp->cpu_ucr3 & PG_FRAME, shadow->cpu_shadowtask_cr3 & PG_FRAME,
++			shadow->cpu_ucr3 & PG_FRAME,
++		};
++
++		if (p == kernel_pmap) {
++			panic("Cannot retire the Linux64 kernel root");
++		}
++		/* A root must not remain in hardware or in this BSP's native
++		 * return-to-task/shadow root state when its storage is recycled. */
++		for (unsigned int i = 0; i < sizeof(active_roots) / sizeof(active_roots[0]); i++) {
++			if (active_roots[i] == p->pm_cr3 || active_roots[i] == p->pm_ucr3) {
++				panic("Cannot retire an active Linux64 native task root");
++			}
++		}
++		linux64_pmap_lifecycle_pair(LINUX64_CALL_PMAP_UNREGISTER,
++		    p->pm_cr3, p->pm_ucr3);
++	}
++#endif
+ 
+ 	zfree(pmap_anchor_zone, p->pm_pml4);
+ 	zfree(pmap_uanchor_zone, p->pm_upml4);

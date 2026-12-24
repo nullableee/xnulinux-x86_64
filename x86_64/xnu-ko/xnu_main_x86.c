@@ -157,13 +157,26 @@ static int verify_kernel_tables(const struct xnu_kernel_tables_snapshot *snapsho
 static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *desc)
 {
 	struct xnu_kernel_tables_snapshot *snapshot;
-	uint64_t image_size, rng_va;
+	uint64_t image_size, rng_va, owner_offset;
 	int err;
 
 	if (!mem.kc.va || img.vmhigh <= img.vmlow ||
 	    img.vmhigh - img.vmlow > mem.kc.size ||
 	    !host_map_store.count || host_map_store.count > LINUX64_HOST_MAP_MAX)
 		return -EINVAL;
+	/* Derive the only host view of the entire carved arena from its genuine
+	 * Linux-owned allocation. Never infer a host pointer from a guest PA. */
+	if (!ram_owner.va || !ram_owner.handle || ram_layout.pa < ram_owner.pa ||
+	    ram_owner.size > (uint64_t)(~(uintptr_t)0) - (uintptr_t)ram_owner.va)
+		return -EINVAL;
+	owner_offset = ram_layout.pa - ram_owner.pa;
+	if (owner_offset > ram_owner.size ||
+	    ram_layout.size > ram_owner.size - owner_offset ||
+	    mem.kc.pa < ram_layout.pa || mem.kc.size > ram_layout.size ||
+	    mem.kc.pa - ram_layout.pa > ram_layout.size - mem.kc.size ||
+	    (uintptr_t)mem.kc.va != (uintptr_t)ram_owner.va + owner_offset +
+	    (mem.kc.pa - ram_layout.pa))
+		return -ERANGE;
 	image_size = img.vmhigh - img.vmlow;
 	if (image_size > ~(uint64_t)0 - (PAGE_SIZE - 1) ||
 	    mem.kc.size < PAGE_SIZE ||
@@ -173,6 +186,7 @@ static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *d
 	if (!snapshot)
 		return -ENOMEM;
 	snapshot->kc_va = mem.kc.va;
+	snapshot->arena_va = (const unsigned char *)ram_owner.va + owner_offset;
 	snapshot->kc_pa = mem.kc.pa;
 	snapshot->kc_size = mem.kc.size;
 	snapshot->tail_offset = ALIGN(image_size, PAGE_SIZE);

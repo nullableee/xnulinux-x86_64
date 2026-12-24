@@ -17,6 +17,7 @@ def extract(prefix):
     start = hook.index(prefix)
     return hook[start:hook.index("\n}",start)+2]
 dispatch = "\n".join(extract(prefix) for prefix in (
+    "static int fki_root_proof_pa(", "static const struct fki_x86_state *fki_bounded_capture(",
     "static int fki_aes_prepare(", "static void fki_aes_encrypt_block(",
     "static void fki_aes_decrypt_block(", "static void fki_aes_clear(",
     "static long fki_bounded_aes(",
@@ -36,6 +37,7 @@ source = r'''
 #include <stdbool.h>
 #include <stdarg.h>
 #include "fki_aes_bounce.h"
+#include "fki_task_roots.h"
 #define KOFF 8u
 #define IOFF 40u
 #define DOFF 56u
@@ -97,7 +99,7 @@ static const struct fki_aes_ops ops={prepare,encrypt,decrypt,clear};
 #define min_t(T,a,b) ((T)(a)<(T)(b)?(T)(a):(T)(b))
 struct aes_key { unsigned char raw[32]; unsigned int len; };
 static struct { struct { const struct xnu_kernel_tables_snapshot *ledger;
-    uint64_t tables_root; unsigned int desc_stage; } state; } kernel_tables_registration;
+    uint64_t tables_root; unsigned int desc_stage; struct xnu_task_root_registry *task_roots; } state; } kernel_tables_registration;
 static unsigned int trace_count, error_count;
 static const struct fki_x86_state *fki_desc_last_guest(void) { return &capture; }
 static int aes_preparekey(struct aes_key *k,const unsigned char *key,size_t len) {
@@ -142,7 +144,7 @@ static long dispatch_aes(unsigned long a1,unsigned long a2,uint64_t root,unsigne
 }
 static unsigned char *page(void) { return host+RNG_PAGE*PG; }
 static void aes_reset(void) {
-    reset(); memset(&ctx,0,sizeof(ctx)); prepares=encrypts=decrypts=clears=0; fail_prepare=false;
+    reset(); capture.cs=8; memset(&ctx,0,sizeof(ctx)); prepares=encrypts=decrypts=clears=0; fail_prepare=false;
 }
 static unsigned int hexval(char c) {
     if(c>='0'&&c<='9') return (unsigned int)(c-'0');
