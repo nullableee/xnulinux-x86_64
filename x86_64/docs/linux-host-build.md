@@ -15,10 +15,14 @@ nor a successful link alone proves that XNU boots or macOS userland works.
   has SHA256 `3898466e5f4ba16c6e2ea291987e097792349a0b34dda89191c4b5e8da29118c`.
   Source: <https://github.com/apple-oss-distributions/xnu/tree/xnu-12377.121.6>.
 * Apply the repository's existing `x86_64/patches/0001-*` through `0013-*`
-  in lexical order. The extra [`host-setup.patch`](../scripts/linux/host-setup.patch)
-  is for native Linux build compatibility, **not** part of the shared hosted-XNU
-  patch series used by the macOS workflow. It implements ELF host-utility
-  rules and separates target deployment version from SDK version.
+  in lexical order, then apply [`host-setup.patch`](../scripts/linux/host-setup.patch)
+  and [`driverkit-export.patch`](../scripts/linux/driverkit-export.patch).
+  Neither Linux-only patch belongs to the shared hosted-XNU series used by
+  the macOS workflow. The former provides native ELF host utilities, separates
+  target deployment version from SDK version, and preserves the x86 UD1
+  trap wire encoding under upstream Clang. The latter restores real DriverKit
+  header exports only on Linux with `XNU_REAL_IIG=1`, which the Linux wrapper
+  sets after IIG verification.
 * The existing locally built open-source ravynOS toolchain and SDK supply
   the Darwin tools, headers, and `libcc_kext.a`. Its SDK metadata says 10.15;
   it is not the Apple macOS 26 SDK. Keep `SDKVERSION=10.15` for that SDK and
@@ -46,10 +50,20 @@ nor a successful link alone proves that XNU boots or macOS userland works.
   builds pinned open LLVM `58c46bae21181fb4240cf964461bea738d96d50e` with the
   actual [UniXNU implementation](https://github.com/UniXNU/UniXNU/tree/6a8a3639b16b2bae452034e3701b03d8d9a4b111)
   (not constant-valued builtin macros), then verifies the resulting compiler.
-  The initial Ubuntu compiler CI is
-  [run 51573173059](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51573173059)
-  (commit `c049d2b0a87d2a5afb4639cfe1109fd468902832`); its Build stage started
-  11:14:31 UTC. It had not completed when this note was written.
+  The verified compiler artifact came from Ubuntu
+  [run 51576192996](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51576192996).
+* DriverKit interface generation requires real IIG header and implementation
+  output. The old local `iig-linux` emits unprocessed DSL and placeholders;
+  it is **not** a supported generator. There are two mutually exclusive routes:
+  a verified Xcode-generated source bundle, or an explicit, source-built
+  provisional native generator. The tested [Nyktis/iig-port](https://github.com/Nyktis/iig-port/tree/ea6d147d668ca15d490da638012243fcd705f30d)
+  is MIT-licensed, pinned at `ea6d147d668ca15d490da638012243fcd705f30d`
+  (DriverKit-440); its `iig.cpp` SHA256 is
+  `d0184312dfa77dc83c41f5cead494ddde9bf822597a38e79e22d476ae68ad194`.
+  [`build-linux-iig.sh`](../scripts/build-linux-iig.sh) builds and verifies
+  it in a private prefix using native C++17 and libclang. This independent
+  implementation is not Apple's IIG and complete DriverKit ABI equivalence
+  has not been established.
 
 The Linux workflow is inspired by the public comparator's [pinned toolchain
 recipe](https://github.com/4sakenme/xnulinux-x86_64/blob/fe983eed5a5a969e6258801a04a8aab1f000969e/scripts/x86_64/build-toolchain-x86_64.sh)
@@ -73,18 +87,30 @@ sdk="$base/SDKs/ravynOS.sdk"
 linker="$HOME/w/DarwinOS-fork/build/boot/ravyn-toolchain/Default.xctoolchain/usr"
 libs="$HOME/w/DarwinOS-fork/build/ps2-test"
 mig="$root/mig-bootstrap/install/bin"
+prefix="$root/compiler-ci-51576192996/xnu-clang"
+x86_64/scripts/build-xnu-clang-linux.sh --verify --output "$prefix"
+export TARGET_CLANG="$prefix/bin/clang"
+export TARGET_CLANGXX="$prefix/bin/clang++"
 export TARGET_LD="$linker/bin/ld64"
 export TARGET_LD_LIBRARY_PATH="$linker/lib:$libs:$libs/host-lib/usr/lib"
 export MIG_TOOL="$mig/mig" MIGCOM_TOOL="$mig/migcom"
 export XNU_HOST_MACHO_HEADERS="$HOME/w/DarwinOS-fork/Developer/Default.xctoolchain/include"
 export XNU_HOST_MACHO_LIBDIR="$tc/lib"
 export HOST_TCSH="$root/tcsh-tool/root/usr/bin/tcsh"
+
+# Explicit native IIG candidate already verified on this workstation.
+unset IIG_BUNDLE
+export IIG_TOOL="$root/iig-bootstrap/bin/iig"
+export IIG_TOOL_SHA256=20b3399d28db800a0aa9d78012e1667ed7f14f97c643a68cf1a194c42535e9ff
+export IIG_REFERENCE_KERNEL="$HOME/w/build/xnulinux-hosted-51558739923/xnu-hosted.kernel"
+export IIG_REFERENCE_KERNEL_SHA256=3285747841aab0ed85d8e70a4b424849c5c68945198290b437be1a8c132ceff3
 nice -n 15 ionice -c3 x86_64/scripts/build-xnu-on-linux.sh --check \
     "$root/source" "$root/preflight" "$tc" "$sdk"
 ```
 
-Verified result with the above inputs and system Clang: **one blocker, exit 3**.
-The following passed:
+Verified result with these exact inputs and patched Clang 24: **all preflight
+gates passed**, including native IIG and allocator traits. The following is
+prerequisite evidence, not proof of a complete kernel build or boot:
 
 * Native x86_64 ELF host compiler; separate Mach-O target compiler.
 * Kernel-shaped Mach-O high-address `__HIB`/`__TEXT`, `LC_UNIXTHREAD`,
@@ -102,11 +128,24 @@ The following passed:
   headers and sanitizer denylists. Actual `doconf` processed all eight
   DEVELOPMENT_X86_64 subsystem configurations.
 
-The remaining observed blocker is the required XNU allocator builtins in both
-C and C++. Logs: `~/w/build/xnulinux-linux-cross/preflight/linux-xnu.u9bGYtCJ/`
-(`inputs.txt` and `probe/*.log`). There may be further source/SDK compatibility
-issues when the full XNU build is first attempted; the preflight cannot
-establish that an older open Darwin SDK covers every dependency.
+* Patched Clang provides the required allocator builtins in both C and C++;
+  the explicit x86 UD1 trap fixture preserves all tested trap IDs and decoder
+  layout.
+* Strict plist conversion and symbol-set checks use a native `plistlib`
+  implementation independent of Apple tooling.
+* Native IIG generated 19 real header/implementation pairs (18 DriverKit and
+  one TestDextRematch). All 107 distinct emitted RPC ID constants were found
+  in the SHA256-verified reference kernel from run 51558739923. Independent
+  syntax checks passed for all 19 pairs; OSAction and IOUserServer compiled
+  objects had the same defined external symbol sets as the reference, with
+  38 OSAction vtable slots. Actual DriverKit export copied all 18 generated
+  headers byte-for-byte, rather than exporting the older external stubs.
+
+Evidence: `~/w/build/xnulinux-linux-cross/preflight/linux-xnu.VyIvi2N3/`
+(`inputs.txt` and `probe/*.log`). Full native XNU compilation is still under
+test; earlier compile attempts exposed source/SDK compatibility issues not
+covered by the preflight. In particular matching IIG IDs, syntax and sampled
+symbols does not establish the full RPC wire ABI.
 
 For a fresh prepared source tree from the same authorized official archive,
 use a new directory, verify the recorded hash, unpack once, and apply patches
@@ -119,9 +158,15 @@ printf '%s  %s\n' \
 repo="$PWD"
 prepared=$(mktemp -d "$root/source.XXXXXXXX")
 tar -xzf "$root/xnu-12377.121.6.tar.gz" -C "$prepared" --strip-components=1
-for p in "$repo"/x86_64/patches/0*.patch "$repo"/x86_64/scripts/linux/host-setup.patch; do
-    git -C "$prepared" apply --check "$p" && git -C "$prepared" apply "$p" || break
-done
+(
+    set -e
+    for p in "$repo"/x86_64/patches/0*.patch \
+        "$repo"/x86_64/scripts/linux/host-setup.patch \
+        "$repo"/x86_64/scripts/linux/driverkit-export.patch; do
+        git -C "$prepared" apply --check "$p"
+        git -C "$prepared" apply "$p"
+    done
+)
 ```
 
 The Linux MIG bootstrap can be reproduced separately using
@@ -129,7 +174,64 @@ The Linux MIG bootstrap can be reproduced separately using
 it fetches the pinned public source, builds with one job, and runs its MIG
 compatibility checks. Do not fetch an arbitrary prebuilt MIG.
 
-## Full build, after the compiler artifact is available
+## Prepare IIG inputs
+
+### Preferred exact Xcode-generated source replay
+
+The macOS workflow publishes `xnu-iig-generated` separately from the kernel
+and build log. It records the exact XNU tag and revision, architecture and
+configuration, common patch digests, workflow run/revision, Xcode/SDK/IIG
+provenance and SHA256 values for every definition, header and generated
+implementation. It uploads **generated source only**, no Xcode executables
+or SDK files. This is a fallback to genuine generation without running Apple
+IIG on Linux; the collector's first run is
+[51586219845](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51586219845).
+Use a successful, trusted artifact from the corresponding workflow revision.
+
+Unpack the artifact into a private directory containing `manifest.json` and
+the `iokit/` tree. Use that exact directory:
+
+```bash
+bundle="$root/xnu-iig-generated"
+x86_64/scripts/linux/iig-replay.py --verify "$root/source" "$bundle"
+unset IIG_TOOL IIG_TOOL_SHA256 IIG_REFERENCE_KERNEL IIG_REFERENCE_KERNEL_SHA256
+export IIG_BUNDLE="$bundle"
+```
+
+The importer verifies the source and patch hashes, all 19 expected pairs,
+genuine generation markers and required RPC constructs. It rejects missing,
+extra, changed, raw/stub or symlinked entries and restricts replay to matching
+outputs in the private object directory. The manifest digest is frozen at
+preflight. A changed input requires a new genuine generated bundle.
+
+### Independent native generator, provisional ABI
+
+For a fresh Linux generator installation (native libclang development headers
+and libraries must already be available), use the pinned bootstrap in a new
+private prefix:
+
+```bash
+iig_prefix="$root/iig-native-new"
+x86_64/scripts/build-linux-iig.sh --output "$iig_prefix"
+x86_64/scripts/build-linux-iig.sh --output "$iig_prefix" --verify
+unset IIG_BUNDLE
+export IIG_TOOL="$iig_prefix/bin/iig"
+export IIG_TOOL_SHA256="$(awk '$2 == "bin/iig" {print $1}' "$iig_prefix/install.sha256")"
+# Keep the independently authenticated reference kernel variables above.
+```
+
+The bootstrap supports `--source /path/to/verified-pinned-source-bundle` for
+offline source reuse, and records the exact revision, MIT license, source
+hashes, build information and installed binary hash. Its semantic fixture is
+an independent tool check; the kernel wrapper additionally re-generates
+all 19 actual interfaces and compares their RPC IDs against the authenticated
+same-tag Mach-O. Use the actual verified binary SHA256 for the installed
+prefix, not the digest of a different compiled binary. If a separate libclang
+resource directory is needed, set `IIG_RESOURCE_DIR` to the corresponding
+host resource directory. Neither route allows fallback to the old placeholder
+IIG or a raw generated header.
+
+## Full build, with verified compiler and IIG inputs
 
 Verify the successful compiler CI run's identity and artifact checksum before
 extracting only the compiler package into a private user directory. The
@@ -138,10 +240,8 @@ compiler workflow uploads `xnu-clang-linux-x86_64.tar.gz` and its SHA256 with
 must pass the script's compiler verification (including semantic traits):
 
 ```bash
-prefix="$root/xnu-clang"
+# Use the exports from the preflight and the chosen IIG route above.
 x86_64/scripts/build-xnu-clang-linux.sh --verify --output "$prefix"
-export TARGET_CLANG="$prefix/bin/clang"
-export TARGET_CLANGXX="$prefix/bin/clang++"
 x86_64/scripts/build-xnu-on-linux.sh --check "$root/source" "$root/preflight" "$tc" "$sdk"
 ```
 

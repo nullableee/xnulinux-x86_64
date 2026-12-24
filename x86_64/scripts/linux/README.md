@@ -1,13 +1,16 @@
 # Native Linux host setup utilities
 
-This is a **build-host** compatibility patch, not an XNU runtime patch. Keep
-`host-setup.patch` outside `x86_64/patches/0*.patch`; the macOS CI path must not
-apply it. Apply after the project's normal 0001–0013 series to an isolated
-copy of the exact official `xnu-12377.121.6` tree:
+These are Linux-only build compatibility patches. Keep both
+`host-setup.patch` and `driverkit-export.patch` outside `x86_64/patches/0*.patch`;
+the macOS CI path must not apply them. Apply both, in this order, after the
+project's normal 0001–0013 series to an isolated copy of the exact official
+`xnu-12377.121.6` tree:
 
 ```sh
 git -C "$XNU_SRC" apply --check "$REPO/x86_64/scripts/linux/host-setup.patch"
 git -C "$XNU_SRC" apply "$REPO/x86_64/scripts/linux/host-setup.patch"
+git -C "$XNU_SRC" apply --check "$REPO/x86_64/scripts/linux/driverkit-export.patch"
+git -C "$XNU_SRC" apply "$REPO/x86_64/scripts/linux/driverkit-export.patch"
 ```
 
 Linux `SETUP` executables are built as native ELF AMD64 with the ordinary Linux
@@ -35,6 +38,31 @@ SDK's version. `DOCONF_CMD` invokes the selected tcsh directly on Linux; no
 native `config` and `unifdef` generate the DEVELOPMENT_X86_64 subsystem
 Makefiles. See `../../docs/linux-host-build.md` for the integrated tool routing
 and build instructions.
+
+## Real DriverKit header export
+
+The separate `driverkit-export.patch` restores DriverKit to the exported
+headers when both `XNU_HOST_PLATFORM=Linux` and `XNU_REAL_IIG=1` are set.
+This prevents using the incomplete earlier external-header fallback in actual
+kernel compilation. The integrated Linux wrapper sets the latter selector
+only after passing its full IIG preflight: either validated Xcode-generated
+sources (`IIG_BUNDLE`), or an explicitly verified native generator
+(`IIG_TOOL`, `IIG_TOOL_SHA256`, `IIG_REFERENCE_KERNEL`,
+`IIG_REFERENCE_KERNEL_SHA256`). Never set it to bypass the gate or use the
+old placeholder `iig-linux`.
+
+The exact-tag test with pinned open-source Nyktis/iig-port produced 19 genuine
+native generated pairs, all 107 emitted RPC IDs found in the separately
+authenticated Apple-built kernel, and all 18 real DriverKit headers exported
+byte-for-byte. The native implementation remains provisional; this is not
+proof that the full generated RPC ABI matches Apple IIG.
+
+If independently validating export rules with genuine generated outputs,
+disable GNU make's implicit rules (`make -r`); the normal top-level build does
+this already. See [the integrated Linux build instructions](../../docs/linux-host-build.md)
+for exact IIG input preparation, pinned tool/bootstrap, SHA256 and verification
+commands. The host-utility-only test below does not invoke IIG and deliberately
+sets its tool command empty.
 
 ## Independently verifying the host utilities
 
