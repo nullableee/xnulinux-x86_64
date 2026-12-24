@@ -88,6 +88,10 @@ long fki_net_recv(void *buf, unsigned long len);
 long fki_net_pending(void);
 /* Keep the calling task on one CPU. */
 int fki_bind_cpu(int cpu);
+/* Pin the current task for a synchronous hosted run and restore its
+ * original affinity using an opaque, FKI-owned mask. */
+int fki_bind_cpu_saved(int cpu, void **saved);
+int fki_restore_cpu_binding(void *saved);
 /* CPUs: how many are online (from ordinary Linux context). */
 int fki_num_cpus(void);
 /* Make the foreign kernel on a CPU look at its pending work: wake its idle call, or interrupt it (interrupts may be off) */

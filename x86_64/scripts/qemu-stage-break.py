@@ -64,7 +64,21 @@ def parse_expect(spec, symbols):
             f"unsafe u32 offset/value: {spec}")
     return (spec, addr, value)
 
-def gdb_commands(sock, addr, expectations):
+def parse_read(spec, symbols, width):
+    """Bounded observation of guest data relative to an authenticated symbol."""
+    require(width in (4, 8), "invalid observation width")
+    match = re.fullmatch(r"(_[A-Za-z0-9_.$]+)(?:\+(0x[0-9a-fA-F]+|[0-9]+))?(?::([0-9]+))?", spec)
+    require(match, f"invalid --read-u{width * 8}: {spec}")
+    name, disp, amount = match.groups()
+    offset = int(disp, 16 if disp.startswith("0x") else 10) if disp else 0
+    count = int(amount) if amount else 1
+    addr = resolve(symbols, name) + offset
+    require(1 <= count <= 64 and offset + width * count <= 4096 and
+            addr % width == 0 and addr + width * count <= END,
+            f"unsafe observation range: {spec}")
+    return (spec, addr, width, count)
+
+def gdb_commands(sock, addr, expectations, reads=()):
     # No quit/detach/continue after the breakpoint! The orchestration process
     # holds stdin open and destroys the VM over QMP before releasing GDB.
     require(re.fullmatch(r"/tmp/[A-Za-z0-9_/.-]+", str(sock)), "unsafe UNIX socket path")
@@ -73,6 +87,9 @@ def gdb_commands(sock, addr, expectations):
              f"target remote {sock}", f"hbreak *0x{addr:x}", "continue",
              f"if $rip != 0x{addr:x}", r"  echo \nXNUSTAGE:WRONG_RIP\n",
              "else", "  info registers", "  set $xnustage_ok = 1"]
+    for spec, a, width, count in reads:
+        # Numeric, bounded GDB examine command only; no assignment/guest mutation.
+        lines.append(f"  x/{count}{'w' if width == 4 else 'g'}x 0x{a:x}")
     for spec, a, v in expectations:
         lines += [f"  x/wx 0x{a:x}", f"  if *(unsigned int*)0x{a:x} != {v}",
                   "    set $xnustage_ok = 0", "  end"]
@@ -207,9 +224,14 @@ def interrupted(signum, frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="validate inputs/symbols only; no VM or compilation")
+    parser.add_argument("--trace", action="store_true", help="optional interrupt/guest-error trace (64 MiB child file limit)")
     parser.add_argument("--symbol", default="_i386_vm_init", help="exact XNU text symbol (default stops before VM allocation)")
     parser.add_argument("--expect-u32", action="append", default=[], metavar="SYMBOL[+OFFSET]=VALUE",
                         help="read and compare a guest uint32 while stopped (repeatable)")
+    parser.add_argument("--read-u32", action="append", default=[], metavar="SYMBOL[+OFFSET][:COUNT]",
+                        help="observe 1..64 guest uint32 words while stopped, read-only (repeatable)")
+    parser.add_argument("--read-u64", action="append", default=[], metavar="SYMBOL[+OFFSET][:COUNT]",
+                        help="observe 1..64 guest uint64 words while stopped, read-only (repeatable)")
     parser.add_argument("hosted_kernel", type=Path)
     parser.add_argument("sha256")
     parser.add_argument("linux_bzimage", type=Path)
@@ -232,7 +254,13 @@ def main():
     require(sha(firmware) == expected, "hosted kernel SHA changed during symbol lookup")
     addr = resolve(symbols, opts.symbol, True)
     expectations = [parse_expect(spec, symbols) for spec in opts.expect_u32]
+    reads = ([parse_read(spec, symbols, 4) for spec in opts.read_u32] +
+             [parse_read(spec, symbols, 8) for spec in opts.read_u64])
+    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) <= 4096,
+            "guest observation exceeds 4096 total bytes")
     print(f"Breakpoint: {opts.symbol}=0x{addr:x}", flush=True)
+    for spec, a, width, count in reads:
+        print(f"Read-only {spec}: {count} u{width * 8} at 0x{a:x}", flush=True)
     for spec, a, v in expectations:
         print(f"Expected {spec} at 0x{a:x}", flush=True)
     if opts.check:
@@ -253,12 +281,13 @@ def main():
     sock = work/"gdb.sock"
     qmp_path = work/"qmp.sock"
     commands = work/"break.gdb"
-    commands.write_text(gdb_commands(sock, addr, expectations))
+    commands.write_text(gdb_commands(sock, addr, expectations, reads))
     evidence = {"kernel_sha256": expected, "symbol": opts.symbol, "address": hex(addr),
-                "expectations": expectations}
+                "expectations": expectations, "reads": reads}
     vm = gdb = qmp = marker = None
     try:
         stop = time.monotonic() + 120
+        trace_args = ["-d", "int,cpu_reset,guest_errors", "-D", work/"qemu-debug.log"] if opts.trace else []
         with (work/"serial.log").open("wb") as serial:
             vm = spawn(["qemu-system-x86_64", "-no-user-config", "-nodefaults",
                 "-machine", "q35,accel=tcg", "-cpu", "Haswell-noTSX", "-smp", "2", "-m", "768M",
@@ -266,7 +295,7 @@ def main():
                 "-kernel", linux, "-initrd", initramfs,
                 "-append", "console=ttyS0,115200 rdinit=/init loglevel=7 panic=1 panic_on_warn=1 no5lvl",
                 "-S", "-gdb", f"unix:{sock},server=on,wait=off", "-qmp", f"unix:{qmp_path},server=on,wait=off",
-                "-d", "int,cpu_reset,guest_errors", "-D", work/"qemu-debug.log"],
+                *trace_args],
                 env=env, stdin=sp.DEVNULL, stdout=serial, stderr=sp.STDOUT)
         wait_socket(qmp_path, vm, stop)
         qmp = QMP(qmp_path)

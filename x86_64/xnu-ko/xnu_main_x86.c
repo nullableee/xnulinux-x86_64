@@ -10,6 +10,7 @@
 #include "world_x86.h"
 #include "stack_watch_window.h"
 #include "boot_pt_verify.h"
+#include "ram_arena.h"
 
 #include "../include/linux64_abi_x86_64.h"
 #include "../include/boot_args_x86_64.h"
@@ -64,15 +65,11 @@ static struct xnu_region {
 	struct fki_region linux_xsave;
 } mem;
 
-/*
- * boot_args, the EFI map and the device tree must live at physical addresses
- * above the kernel image's unslid link range. XNU converts their PAs with
- * ml_static_ptovirt(); below that range the static-alias PTEs are overwritten
- * by the kernel image overlay in build_init_pt(), so XNU would read kernel
- * data instead of the structures we prepared. Each of these is carved out of
- * a larger contiguous allocation; the backing region owns the pages.
- */
-static struct fki_region ba_backing, efi_backing, dt_backing;
+/* One allocation owns all guest RAM. KC/BA/DT/EFI are non-owning views;
+ * bridge stacks, XSAVE and initial host-built PTs are separate allocations,
+ * never advertised as conventional guest memory. */
+static struct fki_region ram_owner;
+static struct xnu_ram_layout ram_layout;
 static struct fki_region efi_region;
 
 static struct xnu_image_x86 img;
@@ -115,24 +112,26 @@ static void debugf(const char *fmt, ...)
 		fki_debug_log(buf, min_t(int, n, sizeof(buf) - 1));
 }
 
-static int verify_kernel_tables(unsigned long requested_cr3)
+/* This is copied into FKI-owned private memory before entering XNU. Never
+ * consult the live module's mem/img/host_map_store for verifier bounds: they
+ * can share writable pages with the mapped worlds[] array. */
+_Static_assert(sizeof(struct xnu_kernel_tables_snapshot) <= PAGE_SIZE,
+    "KERNEL_TABLES registration snapshot must fit one page");
+
+static int verify_kernel_tables(const struct xnu_kernel_tables_snapshot *snapshot,
+    unsigned long requested_cr3)
 {
-	uint64_t bad_va = 0, image_size, captured_cr3;
+	uint64_t bad_va = 0, captured_cr3;
 	int err;
 
 	/* This loader enters one world (worlds[0]). The assembly captured
 	 * its actual guest CR3 before switching to Linux; leave preserves it.
 	 * All table pages must be in the reserved, contiguous KC scratch
 	 * allocation beyond the copied image, never arbitrary host PAs. */
-	if (!READ_ONCE(xnu_run_active) || !mem.kc.va ||
-	    img.vmhigh <= img.vmlow ||
-	    img.vmhigh - img.vmlow > mem.kc.size)
-		return -EINVAL;
-	image_size = img.vmhigh - img.vmlow;
 	captured_cr3 = READ_ONCE(worlds[0].xnu_state.cr3);
-	err = xnu_verify_boot_tables(mem.kc.va, mem.kc.pa, mem.kc.size,
-	    ALIGN(image_size, PAGE_SIZE), captured_cr3, requested_cr3,
-	    &host_map_store, &bad_va);
+	err = xnu_verify_boot_tables(snapshot->kc_va, snapshot->kc_pa,
+	    snapshot->kc_size, snapshot->tail_offset, captured_cr3, requested_cr3,
+	    &snapshot->expected, &bad_va);
 	if (err) {
 		pr_err("xnu86: KERNEL_TABLES rejected cr3=0x%lx captured=0x%llx va=0x%llx (%d)\n",
 		    requested_cr3, (unsigned long long)captured_cr3,
@@ -140,8 +139,41 @@ static int verify_kernel_tables(unsigned long requested_cr3)
 		return err;
 	}
 	pr_info("xnu86: KERNEL_TABLES verified live cr3=0x%lx, %u bootstrap mappings (read-only)\n",
-	    requested_cr3, host_map_store.count);
+	    requested_cr3, snapshot->expected.count);
 	return 0;
+}
+
+/* All of these fields are read while Linux still owns the world and while the
+ * loader allocations are live. FKI copies the snapshot before returning;
+ * the temporary is freed before the first foreign instruction executes. */
+static int register_kernel_tables_snapshot(void)
+{
+	struct xnu_kernel_tables_snapshot *snapshot;
+	uint64_t image_size;
+	int err;
+
+	if (!mem.kc.va || img.vmhigh <= img.vmlow ||
+	    img.vmhigh - img.vmlow > mem.kc.size ||
+	    !host_map_store.count || host_map_store.count > LINUX64_HOST_MAP_MAX)
+		return -EINVAL;
+	image_size = img.vmhigh - img.vmlow;
+	if (image_size > ~(uint64_t)0 - (PAGE_SIZE - 1) ||
+	    mem.kc.size < PAGE_SIZE ||
+	    ALIGN(image_size, PAGE_SIZE) > mem.kc.size - PAGE_SIZE)
+		return -EINVAL;
+	snapshot = kzalloc(sizeof(*snapshot), GFP_KERNEL);
+	if (!snapshot)
+		return -ENOMEM;
+	snapshot->kc_va = mem.kc.va;
+	snapshot->kc_pa = mem.kc.pa;
+	snapshot->kc_size = mem.kc.size;
+	snapshot->tail_offset = ALIGN(image_size, PAGE_SIZE);
+	snapshot->arena_pa = ram_layout.pa;
+	snapshot->arena_size = ram_layout.size;
+	snapshot->expected = host_map_store;
+	err = xnu_hook_set_kernel_tables_verify(verify_kernel_tables, snapshot);
+	kfree(snapshot);
+	return err;
 }
 
 /*
@@ -216,11 +248,8 @@ wait:
  * low physical memory for vstart()'s early code. Linux keeps its own CR3; this
  * one is installed only in XNU's world state.
  */
-#define XNU_VM_MIN_KERNEL 0xffffff8000000000ULL
-/* Current builder installs exactly one page directory (512 x 2 MiB)
- * for each low/high bootstrap window. Do not silently spill into the next table. */
-#define BOOT_PT_WINDOW (1ULL << 30)
-#define KC_EXTRA_BYTES (8ULL << 20)
+#define XNU_VM_MIN_KERNEL XNU_RAM_KERNEL_VA
+#define BOOT_PT_WINDOW XNU_RAM_LIMIT
 #define PML4_KERNEL_INDEX 511
 #define PML4_DBLMAP_INDEX 493
 #define XNU_DBLMAP_SIZE   0xc4000ULL /* __HIB vmsize in this firmware */
@@ -447,33 +476,32 @@ static int map_host_code(struct init_pt *pt, u64_t pt_pa,
 }
 
 static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
-    u64_t vmhigh, u64_t map_top, u64_t xnu_stack_va, u64_t stack_size,
+    u64_t vmhigh, u64_t arena_base, u64_t arena_end,
+    u64_t xnu_stack_va, u64_t stack_size,
     u64_t *out_phys)
 {
-	u64_t alias_top;
+	u64_t kc_image_end;
 	unsigned long id_n_pde, k_pages, k_first_pt, k_n_pte, dm_base;
 	unsigned long pt_size, i, n;
 	u64_t pa;
 	int err;
 
-	if (!map_top || map_top > BOOT_PT_WINDOW || vmlow < XNU_VM_MIN_KERNEL ||
+	if (arena_base >= arena_end || arena_end > BOOT_PT_WINDOW ||
+	    ((arena_base | arena_end) & (XNU_RAM_ALIGN - 1)) ||
+	    vmlow < XNU_VM_MIN_KERNEL ||
 	    (vmlow & (PAGE_SIZE - 1)) || vmhigh <= vmlow ||
-	    vmhigh - XNU_VM_MIN_KERNEL > BOOT_PT_WINDOW)
+	    vmhigh - XNU_VM_MIN_KERNEL > arena_base ||
+	    kc_pa < arena_base || kc_pa >= arena_end)
 		return -ERANGE;
 
-	/* All low PAs which XNU dereferences via its bootstrap static alias
-	 * must fit the one installed directory. boot_args and EFI can be
-	 * placed higher than the DT; do not infer their extent from the DT. */
-	alias_top = max_t(u64_t, map_top, vmhigh - XNU_VM_MIN_KERNEL);
-	alias_top = max_t(u64_t, alias_top, mem.ba.pa + mem.ba.size);
-	alias_top = max_t(u64_t, alias_top, efi_region.pa + efi_region.size);
-	alias_top = max_t(u64_t, alias_top, mem.dt.pa + mem.dt.size);
-	if (alias_top > BOOT_PT_WINDOW)
-		return -ERANGE;
-	alias_top = ALIGN(alias_top, 2UL << 20);
-	id_n_pde = alias_top >> 21;
-	k_n_pte = id_n_pde;
+	/* Table coverage uses the owned arena's physical endpoint, not its
+	 * byte count. The linked image lies below its physical static aliases. */
 	k_pages = DIV_ROUND_UP(vmhigh - vmlow, PAGE_SIZE);
+	if (k_pages > (arena_end - kc_pa) >> PAGE_SHIFT)
+		return -ERANGE;
+	kc_image_end = kc_pa + ((u64_t)k_pages << PAGE_SHIFT);
+	id_n_pde = arena_end >> 21;
+	k_n_pte = id_n_pde;
 	/* A PTE index alone wraps every 2 MiB. Include the PDE index. */
 	k_first_pt = (vmlow - XNU_VM_MIN_KERNEL) >> PAGE_SHIFT;
 	dm_base = PT_PTE_K + k_n_pte;
@@ -505,10 +533,11 @@ static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
 
 	memset(pt->region.va, 0, pt_size);
 
-	/* identity map of low physical memory (2 MiB pages) */
+	/* Identity map ONLY the aligned, physically owned arena. vstart's
+	 * physical boot_args and bounded bump allocations live here. */
 	pt->pml4[0] = pt_page_pa(pa, PT_PDPT_ID) | PT_E_PRESENT | PT_E_WRITABLE;
 	pt->pdpt_id[0] = pt_page_pa(pa, PT_PDE_ID) | PT_E_PRESENT | PT_E_WRITABLE;
-	for (i = 0; i < id_n_pde; i++)
+	for (i = arena_base >> 21; i < id_n_pde; i++)
 		pt->pde_id[i] = (i << 21) | PT_E_PRESENT | PT_E_WRITABLE | PT_E_LARGE;
 
 	/* XNU kernel half -> copied KC physical pages (4 KiB pages) */
@@ -519,11 +548,16 @@ static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
 		pt->pde_k[i] =
 		    pt_page_pa(pa, PT_PTE_K + i) | PT_E_PRESENT | PT_E_WRITABLE;
 
-	/* ml_static_ptovirt() alias: kernel-half VA == low PA. */
-	for (i = 0; i < (alias_top >> PAGE_SHIFT); i++) {
+	/* ml_static_ptovirt() aliases for owned guest frames only. Do not
+	 * map the KC image at both its actual PA's static alias and the
+	 * canonical linked VA. Prefix metadata and scratch/free RAM retain
+	 * their static aliases until XNU rebuilds the bootstrap mappings. */
+	for (i = arena_base >> PAGE_SHIFT; i < (arena_end >> PAGE_SHIFT); i++) {
 		unsigned long pd = i >> 9;
 		unsigned long pt_i = i & 0x1ffUL;
 
+		if ((i << PAGE_SHIFT) >= kc_pa && (i << PAGE_SHIFT) < kc_image_end)
+			continue;
 		pt->pte_k[pd][pt_i] =
 		    (i << PAGE_SHIFT) | PT_E_PRESENT | PT_E_WRITABLE;
 	}
@@ -534,8 +568,6 @@ static int build_init_pt(struct init_pt *pt, u64_t kc_pa, u64_t vmlow,
 		unsigned long pd = idx >> 9;
 		unsigned long pt_i = idx & 0x1ffUL;
 
-		if (pd >= k_n_pte)
-			break;
 		pt->pte_k[pd][pt_i] =
 		    (kc_pa + n * PAGE_SIZE) | PT_E_PRESENT | PT_E_WRITABLE;
 	}
@@ -572,65 +604,71 @@ static void free_init_pt(struct init_pt *pt)
 		fki_x86_shared_free(&pt->region);
 }
 
-/*
- * Allocate a small region whose physical address is at or above @pa_min.
- * alloc_contig_pages() cannot choose a PFN range, so reserve enough pages to
- * span @pa_min and carve the usable part out of them. The caller keeps both
- * regions alive until the hosted run ends.
- */
-static int shared_alloc_above(u64_t pa_min, unsigned long size,
-    struct fki_region *out, struct fki_region *backing)
+/* Only create bounded non-owning views according to the validated layout.
+ * The alignment slack of ram_owner is not part of the guest arena. */
+static void ram_view(struct fki_region *out, u64_t offset, u64_t bytes)
 {
-	u64_t off = 0;
+	u64_t owner_offset = ram_layout.pa - ram_owner.pa + offset;
 
-	if (fki_x86_shared_alloc(size + (unsigned long)pa_min, backing))
-		return -ENOMEM;
-	if (backing->pa < pa_min)
-		off = ALIGN(pa_min - backing->pa, PAGE_SIZE);
-	if (off + size > backing->size) {
-		fki_x86_shared_free(backing);
-		return -ENOMEM;
-	}
-	out->va = (void *)((char *)backing->va + off);
-	out->pa = backing->pa + off;
-	out->size = size;
-	out->handle = NULL; /* backing owns the pages */
+	out->va = (char *)ram_owner.va + owner_offset;
+	out->pa = ram_layout.pa + offset;
+	out->size = bytes;
+	out->handle = NULL;
+}
+
+static int acquire_guest_ram(u64_t total)
+{
+	int err = xnu_ram_acquire(total, img.vmhigh - img.vmlow,
+	    img.vmlow, img.vmhigh, &ram_owner, &ram_layout);
+
+	if (err)
+		return err;
+	/* Only the carved aligned arena is guest-visible. Clear it explicitly
+	 * before copying the image or constructing boot metadata. */
+	memset((char *)ram_owner.va + (ram_layout.pa - ram_owner.pa),
+	    0, ram_layout.size);
+	ram_view(&mem.ba, XNU_RAM_BA_OFFSET, XNU_RAM_BA_SIZE);
+	ram_view(&efi_region, XNU_RAM_EFI_OFFSET, XNU_RAM_PAGE);
+	ram_view(&mem.dt, XNU_RAM_DT_OFFSET, XNU_RAM_PAGE);
+	ram_view(&mem.kc, ram_layout.kc_offset, ram_layout.kc_size);
+	pr_info("xnu86: owned arena pa=0x%llx..0x%llx (%llu MiB), KC=0x%llx, scratch=0x%llx, free tail=%llu MiB\n",
+	    (unsigned long long)ram_layout.pa,
+	    (unsigned long long)(ram_layout.pa + ram_layout.size),
+	    (unsigned long long)(ram_layout.size >> 20),
+	    (unsigned long long)mem.kc.pa,
+	    (unsigned long long)(ram_layout.pa + ram_layout.scratch_offset),
+	    (unsigned long long)((ram_layout.size - ram_layout.free_offset) >> 20));
 	return 0;
+}
+
+static void release_guest_ram(void)
+{
+	/* The four views do not own any pages. Clear them before freeing the
+	 * original allocation, so neither hook nor teardown can reuse them. */
+	mem.kc = (struct fki_region){ 0 };
+	mem.ba = (struct fki_region){ 0 };
+	mem.dt = (struct fki_region){ 0 };
+	efi_region = (struct fki_region){ 0 };
+	ram_layout = (struct xnu_ram_layout){ 0 };
+	xnu_ram_release(&ram_owner);
 }
 
 /* ---- EFI memory map ------------------------------------------------------- */
 
-#define MAX_EFI_RANGES 32
+#define MAX_EFI_RANGES 2
 static struct x86_efi_memory_range efi_map[MAX_EFI_RANGES];
 static unsigned int efi_count;
 
-static int build_efi_map(u64_t total, u64_t pa_min)
+static int build_efi_map(void)
 {
-	static const u32_t types[] = {
-		X86_EFI_RESERVED_MEMORY_TYPE,
-		X86_EFI_LOADER_CODE,
-		X86_EFI_BOOT_SERVICES_CODE,
-		X86_EFI_CONVENTIONAL_MEMORY,
-		X86_EFI_ACPI_RECLAIM_MEMORY,
-	};
-	unsigned int i;
-	u64_t cursor = 0, per = DIV_ROUND_UP(total, ARRAY_SIZE(types));
+	int err;
 
-	if (shared_alloc_above(pa_min, sizeof(efi_map),
-	    &efi_region, &efi_backing))
-		return -ENOMEM;
-	for (i = 0; i < ARRAY_SIZE(types); i++) {
-		u64_t pages = DIV_ROUND_UP(per, PAGE_SIZE);
-
-		efi_map[i].type = types[i];
-		efi_map[i].physical_start = cursor;
-		efi_map[i].virtual_start = XNU_VM_MIN_KERNEL | cursor;
-		efi_map[i].number_of_pages = pages;
-		efi_map[i].attribute = 0xf; /* EFI_MEMORY_UC|WC|WB|WT */
-		cursor += pages << PAGE_SHIFT;
-	}
-	efi_count = ARRAY_SIZE(types);
-	memcpy(efi_region.va, efi_map, sizeof(efi_map));
+	if (!efi_region.va || efi_region.size < sizeof(efi_map))
+		return -EINVAL;
+	err = xnu_ram_efi_map(&ram_layout, efi_map, ARRAY_SIZE(efi_map), &efi_count);
+	if (err)
+		return err;
+	memcpy(efi_region.va, efi_map, efi_count * sizeof(efi_map[0]));
 	return 0;
 }
 
@@ -734,7 +772,7 @@ _Static_assert(sizeof(struct linux64_dt_root) == 392,
 
 #define LINUX64_DT_SIZE sizeof(struct linux64_dt_root)
 
-static int build_device_tree(u64_t pa_min)
+static int build_device_tree(void)
 {
 	struct linux64_dt_root *dt;
 	struct linux64_dt_chosen *chosen;
@@ -755,9 +793,8 @@ static int build_device_tree(u64_t pa_min)
 		return -EINVAL;
 	}
 
-	if (shared_alloc_above(pa_min, LINUX64_DT_SIZE,
-	    &mem.dt, &dt_backing))
-		return -ENOMEM;
+	if (!mem.dt.va || mem.dt.size < LINUX64_DT_SIZE)
+		return -EINVAL;
 	dt = mem.dt.va;
 	memset(dt, 0, LINUX64_DT_SIZE);
 
@@ -810,7 +847,7 @@ static int build_device_tree(u64_t pa_min)
 
 static void *xnu_va_to_host(u64_t va)
 {
-	if (va < img.vmlow || va >= img.vmlow + mem.kc.size)
+	if (va < img.vmlow || va >= img.vmhigh)
 		return NULL;
 	return (void *)((char *)mem.kc.va + (va - img.vmlow));
 }
@@ -890,8 +927,9 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	u64_t stack_va, stack_top, xsave_va, linux_xsave_va, cr3_phys;
 	u64_t apic;
 	void *stack_host;
+	void *affinity_cookie = NULL;
 	long r;
-	int cpu, err, i;
+	int cpu, err;
 
 	/*
 	 * The bootstrap stack is vmalloc-backed and mapped in both worlds.
@@ -920,47 +958,9 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	memset((char *)mem.kc.va + image_size, 0, kc_size - image_size);
 
 	host_map_store.count = 0;
-	/*
-	 * Idle_PTs_init() overlays the copied image from &_mh_execute_header
-	 * (__TEXT) onward. __HIB sits below __TEXT and is left pointing at the
-	 * identity alias of low physical memory, so after the CR3 switch calls
-	 * into hw_lock_init/memcpy/the trap stubs execute host RAM instead of
-	 * the image. Reinstall those pages through host_map, which
-	 * Idle_PTs_init() copies into the new tables before switching.
-	 *
-	 * macho_x86_copy() places segment file bytes at (vmaddr - vmlow), so
-	 * __HIB's VA base is vmlow, not XNU_VM_MIN_KERNEL. Using the latter
-	 * remapped the wrong 1 MB range and left _hw_lock_init untouched.
-	 */
-	{
-		static const unsigned int hib_data_pages[] = {
-		    0x79, 0x99, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa,
-		    0xba, 0xbb, 0xbf, 0xc0, 0xc2, 0xc3,
-		};
-		unsigned int p, i;
-
-		for (p = 0; p < 0x40; p++) {
-			u64_t off = (u64_t)p << PAGE_SHIFT;
-			if (off >= img.text_vmaddr - vmlow)
-				break;
-			err = record_host_map(vmlow + off, kc_pa + off);
-			if (err)
-				goto out_stack_failure;
-		}
-		for (i = 0; i < ARRAY_SIZE(hib_data_pages); i++) {
-			u64_t off = (u64_t)hib_data_pages[i] << PAGE_SHIFT;
-			if (off >= img.text_vmaddr - vmlow)
-				continue;
-			err = record_host_map(vmlow + off, kc_pa + off);
-			if (err)
-				goto out_stack_failure;
-		}
-		debugf("loader: remapped __HIB va=0x%llx pa=0x%llx (%u pages)\n",
-		    (unsigned long long)vmlow, (unsigned long long)kc_pa,
-		    host_map_store.count);
-	}
-	/* Preserve the static aliases of our boot structures across CR3 switches.
-	 * Recorded last so they win over any overlapping __HIB page. */
+	/* The guest reconstructs the complete canonical KC and HIB itself.
+	 * Only preserve already-correct metadata aliases in the reserved
+	 * arena prefix and explicit Linux-owned bridge mappings. */
 	err = record_host_map(XNU_VM_MIN_KERNEL | mem.ba.pa, mem.ba.pa);
 	if (!err)
 		err = record_host_map(XNU_VM_MIN_KERNEL | mem.dt.pa, mem.dt.pa);
@@ -972,7 +972,8 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | mem.ba.pa),
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | mem.dt.pa),
 	    (unsigned long long)(XNU_VM_MIN_KERNEL | efi_region.pa));
-	err = build_init_pt(&pt, kc_pa, vmlow, vmlow + kc_size, (u64_t)ram_mb << 20,
+	err = build_init_pt(&pt, kc_pa, vmlow, vmhigh,
+	    ram_layout.pa, ram_layout.pa + ram_layout.size,
 	    stack_va, stack_size, &cr3_phys);
 	if (err)
 		goto out_stack_failure;
@@ -985,25 +986,28 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	 * seed them with a real FPU/SIMD state now. The Linux-side buffer also
 	 * lets fki_x86_leave() restore our own FPU state after each upcall.
 	 */
-	xsave_va = 0;
-	linux_xsave_va = 0;
-	if (!fki_x86_shared_alloc(4096, &mem.xsave)) {
-		xsave_va = (u64_t)mem.xsave.va;
-		fki_x86_fpstate_save(mem.xsave.va);
-	}
-	if (!fki_x86_shared_alloc(4096, &mem.linux_xsave)) {
-		linux_xsave_va = (u64_t)mem.linux_xsave.va;
-		fki_x86_fpstate_save(mem.linux_xsave.va);
-	}
+	err = fki_x86_shared_alloc(4096, &mem.xsave);
+	if (err)
+		goto out_xsave;
+	xsave_va = (u64_t)mem.xsave.va;
+	fki_x86_fpstate_save(mem.xsave.va);
+	err = fki_x86_shared_alloc(4096, &mem.linux_xsave);
+	if (err)
+		goto out_xsave;
+	linux_xsave_va = (u64_t)mem.linux_xsave.va;
+	fki_x86_fpstate_save(mem.linux_xsave.va);
 
-	cpu = smp_processor_id();
-	fki_bind_cpu(cpu); /* keep the whole downcall on one CPU */
-
-	nr_cpus = min(nr_cpus, MAX_XNU_CPUS);
-	nr_cpus = min(nr_cpus, fki_x86_num_cpus());
-	for (i = 0; i < nr_cpus; i++)
-		setup_world(&worlds[i], i, cr3_phys, stack_top, xsave_va,
-		    mem.xsave.size, linux_xsave_va, mem.linux_xsave.size);
+	cpu = get_cpu();
+	put_cpu();
+	err = fki_bind_cpu_saved(cpu, &affinity_cookie);
+	if (err) {
+		pr_err("xnu86: cannot bind hosted BSP to CPU %d (%d)\n", cpu, err);
+		goto out_xsave;
+	}
+	err = setup_world(&worlds[0], 0, cr3_phys, stack_top, xsave_va,
+	    mem.xsave.size, linux_xsave_va, mem.linux_xsave.size);
+	if (err)
+		goto out_xsave;
 
 	/* Upcalls rediscover the world from CPUID, not from "CPU 0". */
 	if (fki_x86_cpu_apic_id(cpu, &apic)) {
@@ -1016,6 +1020,11 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	err = write_xnu_globals();
 	if (err)
 		goto out_xsave;
+	err = register_kernel_tables_snapshot();
+	if (err) {
+		pr_err("xnu86: cannot register KERNEL_TABLES snapshot (%d)\n", err);
+		goto out_xsave;
+	}
 	debugf("run: globals ok hook=0x%llx xsave=0x%llx/0x%llx\n",
 	    (unsigned long long)xnu_upcall_va,
 	    (unsigned long long)xsave_va, (unsigned long long)linux_xsave_va);
@@ -1031,6 +1040,7 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	WRITE_ONCE(xnu_run_active, 1);
 	r = xnu_world_call_x86(&worlds[0], a_vstart, ba_phys);
 	WRITE_ONCE(xnu_run_active, 0);
+	xnu_hook_set_kernel_tables_verify(NULL, NULL);
 	pr_info("xnu86: vstart returned %ld\n", r);
 	debugf("run: vstart returned %ld\n", r);
 
@@ -1038,6 +1048,15 @@ out_xsave:
 	/* Join before freeing the stack or returning (stack_watch lives here). */
 	if (stack_thread)
 		kthread_stop(stack_thread);
+	if (affinity_cookie) {
+		int restore_err = fki_restore_cpu_binding(affinity_cookie);
+
+		if (restore_err) {
+			pr_err("xnu86: cannot restore Linux CPU affinity (%d)\n", restore_err);
+			if (!err)
+				err = restore_err;
+		}
+	}
 	fki_x86_shared_free(&mem.linux_xsave);
 	fki_x86_shared_free(&mem.xsave);
 	free_init_pt(&pt);
@@ -1060,7 +1079,7 @@ static int __init xnu_x86_init(void)
 	const void *data = NULL;
 	unsigned long size = 0;
 	void *blob = NULL;
-	u64_t total, pa_min;
+	u64_t total;
 	u64_t ba_phys;
 	struct x86_boot_args *ba;
 	int err;
@@ -1069,8 +1088,10 @@ static int __init xnu_x86_init(void)
 		pr_err("xnu86: only conservative hosted boot is supported (conservative_boot=1 kprintf_probe=0 allow_unhosted=0)\n");
 		return -EINVAL;
 	}
-	if (ram_mb < 1 || ram_mb > (BOOT_PT_WINDOW >> 20))
+	if (ram_mb < 1 || (ram_mb & 1) || ram_mb > (BOOT_PT_WINDOW >> 20)) {
+		pr_err("xnu86: ram_mb must be a positive even MiB count within bootstrap coverage\n");
 		return -EINVAL;
+	}
 	if (nr_cpus != 1) {
 		pr_err("xnu86: hosted BSP-only mode requires nr_cpus=1 (requested %d)\n",
 		    nr_cpus);
@@ -1113,34 +1134,18 @@ static int __init xnu_x86_init(void)
 	}
 
 	total = (u64_t)ram_mb << 20;
-	if (img.vmlow < XNU_VM_MIN_KERNEL || (img.vmlow & (PAGE_SIZE - 1)) ||
-	    img.vmhigh > XNU_VM_MIN_KERNEL + BOOT_PT_WINDOW - KC_EXTRA_BYTES) {
-		pr_err("xnu86: image exceeds bootstrap page-table window\n");
-		fki_blob_put(blob);
-		return -ERANGE;
-	}
-	/*
-	 * build_init_pt() maps the kernel image at its unslid link VAs, which
-	 * overwrites every ml_static_ptovirt() PTE for PA < the image's link
-	 * range. boot_args, the EFI map and the DT must therefore sit above it.
-	 */
-	pa_min = ALIGN(img.vmhigh - XNU_VM_MIN_KERNEL + KC_EXTRA_BYTES, PAGE_SIZE);
-	debugf("loader: boot structures must be above pa=0x%llx\n",
-	    (unsigned long long)pa_min);
-	err = fki_x86_shared_alloc(img.vmhigh - img.vmlow + KC_EXTRA_BYTES, &mem.kc);
+	err = acquire_guest_ram(total);
 	if (err) {
-		pr_err("xnu86: cannot allocate kernel memory (%d)\n", err);
-		fki_blob_put(blob);
-		return err;
+		pr_err("xnu86: cannot acquire requested %d MiB owned guest arena (%d)\n",
+		    ram_mb, err);
+		goto out_blob;
 	}
 	/* The initial page tables map the kernel at its unslid link addresses. */
 	img.slide = 0;
 	err = macho_x86_copy(&img, mem.kc.va);
 	if (err) {
 		pr_err("xnu86: image copy failed (%d)\n", err);
-		fki_x86_shared_free(&mem.kc);
-		fki_blob_put(blob);
-		return err;
+		goto out_arena;
 	}
 	kc_phys = mem.kc.pa;
 	kc_virt = (u64_t)mem.kc.va;
@@ -1151,77 +1156,35 @@ static int __init xnu_x86_init(void)
 
 	ba = kzalloc(sizeof(*ba), GFP_KERNEL);
 	if (!ba) {
-		fki_x86_shared_free(&mem.kc);
-		fki_blob_put(blob);
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto out_arena;
 	}
 	cmdline_copy = kstrdup(boot_line, GFP_KERNEL);
-	if (shared_alloc_above(pa_min, sizeof(*ba) + PAGE_SIZE,
-	    &mem.ba, &ba_backing)) {
-		kfree(cmdline_copy);
-		kfree(ba);
-		fki_x86_shared_free(&mem.kc);
-		fki_blob_put(blob);
-		return -ENOMEM;
+	if (!cmdline_copy) {
+		err = -ENOMEM;
+		goto out_ba;
 	}
-	err = build_efi_map(total, pa_min);
+	err = build_efi_map();
 	if (err) {
 		pr_err("xnu86: cannot build EFI map (%d)\n", err);
-		kfree(cmdline_copy);
-		kfree(ba);
-		fki_x86_shared_free(&mem.ba);
-		fki_x86_shared_free(&ba_backing);
-		fki_x86_shared_free(&mem.kc);
-		fki_blob_put(blob);
-		return err;
+		goto out_cmdline;
 	}
-	err = build_device_tree(pa_min);
+	err = build_device_tree();
 	if (err) {
 		pr_err("xnu86: cannot build device tree (%d)\n", err);
-		kfree(cmdline_copy);
-		kfree(ba);
-		fki_x86_shared_free(&efi_region);
-		fki_x86_shared_free(&efi_backing);
-		fki_x86_shared_free(&mem.ba);
-		fki_x86_shared_free(&ba_backing);
-		fki_x86_shared_free(&mem.kc);
-		fki_blob_put(blob);
-		return err;
-	}
-	if ((u64_t)(u32_t)mem.dt.pa != mem.dt.pa) {
-		pr_err("xnu86: device tree PA 0x%llx is not 32-bit\n",
-		    (unsigned long long)mem.dt.pa);
-		err = -EFBIG;
-		kfree(cmdline_copy);
-		kfree(ba);
-		fki_x86_shared_free(&mem.dt);
-		fki_x86_shared_free(&dt_backing);
-		fki_x86_shared_free(&efi_region);
-		fki_x86_shared_free(&efi_backing);
-		fki_x86_shared_free(&mem.ba);
-		fki_x86_shared_free(&ba_backing);
-		fki_x86_shared_free(&mem.kc);
-		fki_blob_put(blob);
-		return err;
+		goto out_cmdline;
 	}
 
-	/*
-	 * KC_hdrs_vaddr is passed through ml_static_ptovirt() by vstart(). The
-	 * static alias of the kernel's link offset is exactly the unslid VA that
-	 * build_init_pt() overlays with our copied image, so use the link offset
-	 * rather than the arbitrary physical address of the allocation.
-	 */
-	/*
-	 * Idle_PTs_init() remaps the image starting at &_mh_execute_header
-	 * (__TEXT), not at the lowest KC segment (__HIB).  Report kaddr/ksize
-	 * relative to __TEXT so its KPTphys overlay lands on the same bytes we
-	 * copied.  kaddr + ksize stays kc_phys + image size, so physfree and
-	 * kdata_end are unaffected.
-	 */
+	/* Report kaddr/ksize relative to __TEXT. HIB starts lower in the
+	 * canonical image at the congruently aligned physical KC base. The
+	 * hosted guest derives its exact aligned arena from BootMemStart,
+	 * BootMemSize and PhysicalMemorySize, not an imaginary zero-based
+	 * host physical address range. */
 	{
 		u64_t text_delta = img.text_vmaddr - img.vmlow;
 
-		if (!text_delta || text_delta >= img.vmhigh - img.vmlow) {
+		if (!text_delta || (text_delta & (PAGE_SIZE - 1)) ||
+		    text_delta >= img.vmhigh - img.vmlow) {
 			pr_err("xnu86: bad __TEXT offset 0x%llx\n",
 			    (unsigned long long)text_delta);
 			err = -EINVAL;
@@ -1230,7 +1193,7 @@ static int __init xnu_x86_init(void)
 			    (u32_t)(img.vmhigh - img.text_vmaddr),
 			    img.text_vmaddr - XNU_VM_MIN_KERNEL, cmdline_copy,
 			    (u32_t)efi_region.pa, efi_map, efi_count,
-			    sizeof(efi_map[0]), total, 0, 0);
+			    sizeof(efi_map[0]), ram_layout.size, 0, 0);
 			debugf("loader: kaddr=0x%llx ksize=0x%llx (delta=0x%llx)\n",
 			    (unsigned long long)(kc_phys + text_delta),
 			    (unsigned long long)(img.vmhigh - img.text_vmaddr),
@@ -1239,46 +1202,36 @@ static int __init xnu_x86_init(void)
 	}
 	if (err) {
 		pr_err("xnu86: boot_args init failed (%d)\n", err);
-		kfree(cmdline_copy);
-		kfree(ba);
-		fki_x86_shared_free(&mem.dt);
-		fki_x86_shared_free(&dt_backing);
-		fki_x86_shared_free(&efi_region);
-		fki_x86_shared_free(&efi_backing);
-		fki_x86_shared_free(&mem.ba);
-		fki_x86_shared_free(&ba_backing);
-		fki_x86_shared_free(&mem.kc);
-		fki_blob_put(blob);
-		return err;
+		goto out_cmdline;
 	}
-	debugf("loader: boot_args dt before=0x%x/%u\n",
-	    ba->device_tree_p, ba->device_tree_length);
+	ba->boot_mem_start = ram_layout.pa + ram_layout.scratch_offset;
+	ba->boot_mem_size = ram_layout.size - ram_layout.scratch_offset;
 	ba->device_tree_p = (u32_t)mem.dt.pa;
 	ba->device_tree_length = LINUX64_DT_SIZE;
-	debugf("loader: dt pa=0x%llx size=%u\n",
-	    (unsigned long long)mem.dt.pa, (unsigned)LINUX64_DT_SIZE);
 	memcpy(mem.ba.va, ba, sizeof(*ba));
 	ba_phys = mem.ba.pa;
-	debugf("loader: boot_args pa=0x%llx efi pa=0x%llx\n",
-	    (unsigned long long)ba_phys, (unsigned long long)efi_region.pa);
+	debugf("loader: boot_args pa=0x%llx efi pa=0x%llx dt=0x%llx boot mem=0x%llx+0x%llx\n",
+	    (unsigned long long)ba_phys, (unsigned long long)efi_region.pa,
+	    (unsigned long long)mem.dt.pa,
+	    (unsigned long long)ba->boot_mem_start,
+	    (unsigned long long)ba->boot_mem_size);
 
 	/* FKI must never retain a callback into an unloaded module, or a
 	 * translator for KC pages after the run has released them. */
-	xnu_hook_set_translate(xnu_va_translate);
-	xnu_hook_set_kernel_tables_verify(verify_kernel_tables);
+	err = xnu_hook_set_translate(xnu_va_translate);
+	if (err)
+		goto out_cmdline;
 	err = run_xnu(kc_phys, img.vmlow, img.vmhigh, mem.kc.size, ba_phys);
-	xnu_hook_set_kernel_tables_verify(NULL);
 	xnu_hook_set_translate(NULL);
 
+out_cmdline:
 	kfree(cmdline_copy);
+	cmdline_copy = NULL;
+out_ba:
 	kfree(ba);
-	fki_x86_shared_free(&mem.dt);
-	fki_x86_shared_free(&dt_backing);
-	fki_x86_shared_free(&efi_region);
-	fki_x86_shared_free(&efi_backing);
-	fki_x86_shared_free(&mem.ba);
-	fki_x86_shared_free(&ba_backing);
-	fki_x86_shared_free(&mem.kc);
+out_arena:
+	release_guest_ram();
+out_blob:
 	fki_blob_put(blob);
 	return err;
 }
@@ -1286,7 +1239,7 @@ static int __init xnu_x86_init(void)
 static void __exit xnu_x86_exit(void)
 {
 	stop_run = 1;
-	xnu_hook_set_kernel_tables_verify(NULL);
+	xnu_hook_set_kernel_tables_verify(NULL, NULL);
 	xnu_hook_set_translate(NULL);
 }
 

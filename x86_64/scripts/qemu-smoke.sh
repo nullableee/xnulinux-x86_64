@@ -168,6 +168,12 @@ log="$work/serial.log"
 # No KVM, external firmware, network, guest disks, shared directories or user QEMU config.
 cpu=max
 memory=512M
+# Both synthetic world fixtures and real XNU now reserve a genuine 128MiB
+# contiguous arena in Linux. Leave enough guest RAM for the Linux kernel
+# and its allocations; do not silently shrink the requested XNU arena.
+if [[ $world != none ]]; then
+    memory=768M
+fi
 extra=()
 if [[ $world == real ]]; then
     cpu=Haswell-noTSX

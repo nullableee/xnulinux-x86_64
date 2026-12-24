@@ -24,6 +24,8 @@
 #include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/jiffies.h>
+#include <linux/mm.h>
+#include <linux/vmalloc.h>
 
 MODULE_LICENSE("GPL");
 
@@ -39,7 +41,17 @@ MODULE_LICENSE("GPL");
 static unsigned long n_fault, n_user_enter, n_panic, n_assert;
 static unsigned long last_kprintf_log, n_upcall_trace;
 static xnu_hook_translate_fn hook_translate;
-static xnu_hook_kernel_tables_fn hook_kernel_tables_verify;
+/* Separate this host-only registration page from the explicitly shared
+ * fki_x86_phase globals. FKI allocates the context after the loader has
+ * built the guest VA map, and never hands its VA to XNU. This is not a
+ * malicious-ring-0 isolation boundary (physical mappings remain shared). */
+static union {
+	struct {
+		xnu_hook_kernel_tables_fn verify;
+		const struct xnu_kernel_tables_snapshot *ledger;
+	} state;
+	unsigned char page[PAGE_SIZE];
+} kernel_tables_registration __aligned(PAGE_SIZE);
 extern volatile unsigned long fki_x86_hook_stage;
 
 /* Seen by the phase logger even when KPRINTF lines are rate-limited. */
@@ -107,10 +119,58 @@ int xnu_hook_set_translate(xnu_hook_translate_fn fn)
 }
 EXPORT_SYMBOL(xnu_hook_set_translate);
 
-void xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn)
+static bool kernel_tables_page_private(
+    const struct xnu_kernel_tables_snapshot *ledger, const void *ptr)
 {
-	/* Registered for the same synchronous hosted run as hook_translate. */
-	WRITE_ONCE(hook_kernel_tables_verify, fn);
+	unsigned long va = (unsigned long)ptr & PAGE_MASK;
+	struct page *page;
+
+	if (is_vmalloc_or_module_addr((void *)va))
+		page = vmalloc_to_page((void *)va);
+	else if (virt_addr_valid((void *)va))
+		page = virt_to_page((void *)va);
+	else
+		return false;
+	return page && !xnu_kernel_tables_page_shared(ledger, va,
+	    page_to_phys(page));
+}
+
+int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
+    const struct xnu_kernel_tables_snapshot *ledger)
+{
+	struct xnu_kernel_tables_snapshot *copy;
+	_Static_assert(sizeof(*copy) <= PAGE_SIZE, "KERNEL_TABLES ledger size");
+
+	/* Register only before the synchronous, single-BSP run begins, and
+	 * unregister only after it has quiesced. No upcall can be in flight
+	 * during allocation or free. Never retain a caller-owned pointer. */
+	if (!fn) {
+		if (ledger)
+			return -EINVAL;
+		WRITE_ONCE(kernel_tables_registration.state.verify, NULL);
+		copy = (void *)READ_ONCE(kernel_tables_registration.state.ledger);
+		WRITE_ONCE(kernel_tables_registration.state.ledger, NULL);
+		vfree(copy);
+		return 0;
+	}
+	if (!xnu_kernel_tables_layout_valid(ledger))
+		return -EINVAL;
+	if (READ_ONCE(kernel_tables_registration.state.verify) ||
+	    READ_ONCE(kernel_tables_registration.state.ledger))
+		return -EBUSY;
+	copy = vzalloc(sizeof(*copy));
+	if (!copy)
+		return -ENOMEM;
+	*copy = *ledger;
+	if (!kernel_tables_page_private(copy, &kernel_tables_registration) ||
+	    !kernel_tables_page_private(copy, copy)) {
+		pr_err("xnu: KERNEL_TABLES ledger overlaps explicit shared mappings\n");
+		vfree(copy);
+		return -EACCES;
+	}
+	WRITE_ONCE(kernel_tables_registration.state.ledger, copy);
+	smp_store_release(&kernel_tables_registration.state.verify, fn);
+	return 0;
 }
 EXPORT_SYMBOL(xnu_hook_set_kernel_tables_verify);
 
@@ -345,15 +405,18 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		return 0;
 
 	case LINUX64_CALL_KERNEL_TABLES: {
-		xnu_hook_kernel_tables_fn verify = READ_ONCE(hook_kernel_tables_verify);
+		xnu_hook_kernel_tables_fn verify =
+		    smp_load_acquire(&kernel_tables_registration.state.verify);
+		const struct xnu_kernel_tables_snapshot *ledger =
+		    READ_ONCE(kernel_tables_registration.state.ledger);
 
 		/* a1 is a raw CR3 value, not a dereferenceable guest pointer.
 		 * The loader owns the only bounded verification view. */
-		if (!verify || a2) {
+		if (!verify || !ledger || a2) {
 			pr_err("xnu: invalid KERNEL_TABLES request\n");
 			return 1;
 		}
-		return verify(a1) ? 1 : 0;
+		return verify(ledger, a1) ? 1 : 0;
 	}
 
 	case LINUX64_CALL_CPU_START:

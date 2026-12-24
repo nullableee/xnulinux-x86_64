@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: APSL-2.0
 """Verify the actual loader's flattened DT builder on a native x86_64 host.
 
-Extract the small allocation-independent builder and provide fixture
-implementations of kernel allocation and random seed sources. Walk every
+Extract the small allocation-independent builder and provide a preallocated
+metadata-page fixture and random seed source. Walk every
 node using XNU's 4-byte-padded flattened format, not a C struct cast.
 """
 import errno
@@ -41,20 +41,7 @@ typedef uint32_t __le32;
 
 static unsigned int tsc_khz;
 static union { uint64_t align; unsigned char bytes[4096]; } storage;
-static struct { struct { void *va; } dt; } mem;
-static unsigned int dt_backing, allocations;
-
-static int shared_alloc_above(uint64_t pa, size_t size, void *out, void *backing)
-{
-    (void)pa;
-    (void)out;
-    (void)backing;
-    assert(size <= sizeof(storage.bytes));
-    allocations++;
-    mem.dt.va = storage.bytes;
-    memset(storage.bytes, 0xab, sizeof(storage.bytes));
-    return 0;
-}
+static struct { struct { void *va; size_t size; } dt; } mem;
 
 static void get_random_bytes(unsigned char *dst, size_t size)
 {
@@ -67,12 +54,17 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     tsc_khz = (unsigned int)strtoul(argv[1], NULL, 10);
-    int rc = build_device_tree(0);
+    memset(storage.bytes, 0xab, sizeof(storage.bytes));
+    mem.dt.va = storage.bytes;
+    mem.dt.size = sizeof(storage.bytes);
+    int rc = build_device_tree();
     if (rc) {
-        assert(allocations == 0);
+        for (size_t i = 0; i < sizeof(storage.bytes); ++i)
+            assert(storage.bytes[i] == 0xab);
         return -rc;
     }
-    assert(allocations == 1);
+    for (size_t i = LINUX64_DT_SIZE; i < sizeof(storage.bytes); ++i)
+        assert(storage.bytes[i] == 0xab);
     assert(fwrite(mem.dt.va, 1, LINUX64_DT_SIZE, stdout) == LINUX64_DT_SIZE);
     return 0;
 }

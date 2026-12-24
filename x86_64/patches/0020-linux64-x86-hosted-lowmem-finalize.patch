@@ -1,0 +1,75 @@
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -134,6 +134,7 @@
+ #include <i386/tsc.h>
+ #include <i386/pmap_internal.h>
+ #include <i386/pmap_pcid.h>
++#include <linux64/linux64_x86_64.h>
+ #if CONFIG_VMX
+ #include <i386/vmx/vmx_cpu.h>
+ #endif
+@@ -1103,6 +1104,22 @@
+ 	spl_t           spl;
+ 
+ 	/*
++	 * The hosted firmware map contains one reserved metadata prefix and
++	 * one conventional arena beginning at the copied KC. The latter is
++	 * split at first_avail, with the entire KC and bootstrap scratch
++	 * already allocated in the first managed region. There is no lower
++	 * conventional region to reclaim as legacy PC identity-mapped RAM.
++	 */
++	if (linux64_hook &&
++	    (pmap_memory_region_count == 0 ||
++	    pmap_memory_regions[0].base > vm_kernel_base_page ||
++	    pmap_memory_regions[0].end < vm_kernel_base_page ||
++	    pmap_memory_regions[0].alloc_up <= pmap_memory_regions[0].end ||
++	    vm_kernel_base < LOWGLOBAL_ALIAS + PAGE_SIZE)) {
++		panic("Invalid Linux64 hosted low-memory layout");
++	}
++
++	/*
+ 	 * Free pages in pmap regions below the base:
+ 	 * rdar://6332712
+ 	 *	We can't free all the pages to VM that EFI reports available.
+@@ -1167,14 +1184,25 @@
+ 	 * the KPTphys[] array that was allocated in Idle_PTs_init(), so we can free
+ 	 * it using that address.
+ 	 */
+-	pmap_free_early_PT(released_PT_ppn, released_PT_cnt);
++	/* A sparse hosted mapping may leave no unused preallocated PT
++	 * pages. If nothing was released, do not interpret PFN zero as a
++	 * table belonging to the arena. */
++	if (!linux64_hook || released_PT_cnt != 0) {
++		pmap_free_early_PT(released_PT_ppn, released_PT_cnt);
++	}
+ 
+ 	/*
+ 	 * If text and data are both 2MB-aligned,
+ 	 * we can map text with large-pages,
+ 	 * unless the -kernel_text_ps_4K boot-arg overrides.
+ 	 */
+-	if ((stext & I386_LPGMASK) == 0 && (sdata & I386_LPGMASK) == 0) {
++	if (linux64_hook) {
++		/* Keep the validated, relocated image's 4 KiB translations.
++		 * Do not reclaim presumed identity-mapped padding or promote
++		 * text to large pages until hosted reclamation is implemented.
++		 * The write-protection path below still applies to every PTE. */
++		kernel_text_ps_4K = TRUE;
++	} else if ((stext & I386_LPGMASK) == 0 && (sdata & I386_LPGMASK) == 0) {
+ 		kprintf("Kernel text is 2MB aligned");
+ 		kernel_text_ps_4K = FALSE;
+ 		if (PE_parse_boot_argn("-kernel_text_ps_4K",
+@@ -1186,7 +1214,11 @@
+ 		}
+ 	}
+ #if     DEVELOPMENT || DEBUG
+-	(void) PE_parse_boot_argn("wpkernel", &wpkernel, sizeof(wpkernel));
++	if (linux64_hook) {
++		wpkernel = TRUE;
++	} else {
++		(void) PE_parse_boot_argn("wpkernel", &wpkernel, sizeof(wpkernel));
++	}
+ #endif
+ 	if (wpkernel) {
+ 		kprintf("Kernel text %p-%p to be write-protected\n",

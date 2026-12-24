@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../xnu-ko/boot_pt_verify.h"
+#include "../include/kernel_tables_snapshot.h"
 
 #define PAGE UINT64_C(4096)
 #define WORDS (PAGE / sizeof(uint64_t))
@@ -100,6 +101,47 @@ static void bad_view(const void *view, uint64_t base, uint64_t size,
     uint64_t tail, uint64_t captured, uint64_t requested)
 {
     check(view, base, size, tail, captured, requested, 0, 0);
+}
+
+static void test_private_ledger(void)
+{
+    const uint64_t private_va = UINT64_C(0xffffd45cc0600000);
+    const uint64_t private_pa = UINT64_C(0x19000000);
+    struct xnu_kernel_tables_snapshot loader, owned;
+    uint64_t bad = UINT64_MAX;
+
+    reset();
+    loader = (struct xnu_kernel_tables_snapshot){
+        .kc_va = kc, .kc_pa = BASE, .kc_size = SIZE,
+        .tail_offset = TAIL, .arena_pa = BASE, .arena_size = SIZE,
+        .expected = map,
+    };
+    /* FKI copies this entire value, not any pointer to the mutable map. */
+    memcpy(&owned, &loader, sizeof(owned));
+    assert(!xnu_kernel_tables_page_shared(&owned, private_va, private_pa));
+    assert(xnu_kernel_tables_layout_valid(&owned));
+    assert(xnu_kernel_tables_page_shared(&owned, private_va, ROOT));
+    assert(xnu_kernel_tables_page_shared(&owned, V0, private_pa));
+    assert(xnu_kernel_tables_page_shared(&owned, private_va, P1));
+    assert(xnu_kernel_tables_page_shared(&owned, private_va + 1, private_pa));
+    assert(xnu_kernel_tables_page_shared(&owned, private_va, 0));
+    assert(xnu_kernel_tables_page_shared(NULL, private_va, private_pa));
+    loader.kc_pa -= PAGE;
+    assert(!xnu_kernel_tables_layout_valid(&loader));
+
+    /* Simulate corruption of the loader's mapped BSS after publication. */
+    memset(&loader, 0xff, sizeof(loader));
+    memset(&map, 0xff, sizeof(map));
+    assert(xnu_kernel_tables_page_shared(&loader, private_va, private_pa));
+    assert(!xnu_kernel_tables_page_shared(&owned, private_va, private_pa));
+    assert(xnu_verify_boot_tables(owned.kc_va, owned.kc_pa, owned.kc_size,
+        owned.tail_offset, ROOT, ROOT, &owned.expected, &bad) == 0);
+    assert(bad == 0);
+    /* A changed PTE is still compared with the immutable expected PA. */
+    *entry(9, V1, 1) = private_pa | PRESENT | WRITE;
+    assert(xnu_verify_boot_tables(owned.kc_va, owned.kc_pa, owned.kc_size,
+        owned.tail_offset, ROOT, ROOT, &owned.expected, &bad) < 0);
+    assert(bad == V1);
 }
 
 int main(void)
@@ -210,6 +252,7 @@ int main(void)
 
     reset();
     good();
+    test_private_ledger();
     puts("PASS: verified call-210 PML4 walk, exact PFNs/flags, ownership/bounds and read-only validation");
     return 0;
 }

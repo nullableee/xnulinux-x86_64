@@ -12,7 +12,50 @@
 гостевой serial-лог. `kprintf_probe=1` отклоняется ещё до входа в ядро.
 Подробности: [методика проверки](resume-2026-12-24.md).
 
-## Текущая сборка 0017–0018: hosted platform, вход в VM
+## Текущая сборка 0019–0020: собственная RAM и VM bootstrap
+
+Загрузчик выделяет один настоящий непрерывный RAM arena (128 МиБ в QEMU,
+2 МиБ выравнивание, конец не выше 1000 МиБ). Резервированный префикс
+содержит BA/EFI/DT; единственная conventional запись покрывает KC, его
+bootstrap scratch и свободный хвост. `0019` проверяет контракт, ограничивает
+ALLOCPAGES 8 МиБ реально выделенным диапазоном, создаёт direct map только
+арены, единственный canonical alias образа и статические алиасы метаданных
+и реально занятых bootstrap таблиц. Нативная карта не меняется. Host call
+210 использует отдельный проверенный immutable snapshot FKI вне арены и
+shared VA/PFN; не является границей изоляции для злонамеренного ring0.
+CPU pinning проверяется, affinity восстанавливается после возврата.
+
+Тесты реального loader cleanup (13 инъекций ошибок), RAM arena/EFI,
+bootstrap bounds с guard pages, полной таблицы PTE, приватного ledger,
+DT и Mach-O прошли. Оба модуля собраны. Staged image 0019 SHA256
+`da2a8f7833bcbbc00ba54c102ec9c268eb319fcc7086f1233c8220996c8c5962`.
+GDB hardware breakpoint `pmap_bootstrap` `0xffffff80005627d0` сработал;
+арена `0x19600000..0x21600000`, `first_avail=0x1b091000`,
+`avail_end=0x215ff000`, 2 managed regions (занятый KC и свободный хвост),
+101.4 МиБ свободного хвоста; QMP выключил VM, не продолжая GDB.
+Host call 210 подтвердил 25 обязательных shared mappings. Старый synthetic
+world fixture требует обновления: он копировал CR3 через физический VA
+Linux PT; прежний 512MiB VM отказал в выделении, а 768MiB VM воспроизвёл
+#PF на таком VA. Реальная sparse карта не должна ослабляться ради теста.
+
+0020 сохраняет 4К текст с WP и не освобождает legacy identity pages;
+fixture DEVELOPMENT/DEBUG/RELEASE PASS. Staged image SHA256
+`c3e200d3d0d784aef144cacb006f62342f38cde51bb771960f7b9fe145cd3636`.
+GDB успешно остановился на `machine_startup` (0xffffff8000598cb0),
+затем `kernel_bootstrap` (0xffffff80003ab9b0). При следующем тесте до
+`machine_init` гость вывел `VM bootstrap done: 69 maps, 105 entries and 10 nodes left`,
+554 host upcalls; новый реальный panic `kalloc_type_view_parse: couldn't parse
+kalloc_type_view structs for kc_format = 2 @kalloc.c:1189` корректно
+доставлен скалярным PANIC и запуск завершился с vstart returned 1.
+Следующий этап — корректно распознать/разобрать подлинные типизированные
+kalloc секции standalone Mach-O, не отключая allocator segregation.
+Функция pmap_lowmem_finalize ещё не достигнута в реальном прогоне.
+Локальные журналы: `~/w/build/xnulinux-smoke-20261224/real-xnu/linux-native-arena-1614Z/`,
+`linux-native-machine-startup-1616Z/`, `linux-native-kernel-bootstrap-1617Z/`,
+`linux-native-vm-bootstrap-1618Z/`. Это не загрузка userland; обработка
+IRQ/NMI, CS/SS и скрытых дескрипторов всё ещё требует отдельной работы.
+
+## Сборка 0017–0018: hosted platform, вход в VM
 
 0017 передаёт ограниченное panic-сообщение скалярными LOG_WORD и завершает
 hosted запуск PANIC(0, caller), без разыменования указателя гостя Linux.

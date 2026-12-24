@@ -706,6 +706,42 @@ int fki_bind_cpu(int cpu)
 }
 EXPORT_SYMBOL(fki_bind_cpu);
 
+int fki_bind_cpu_saved(int cpu, void **saved)
+{
+	struct cpumask *mask;
+	unsigned long flags;
+	int err;
+
+	if (!saved || *saved || cpu < 0 || cpu >= nr_cpu_ids)
+		return -EINVAL;
+	mask = kmalloc(cpumask_size(), GFP_KERNEL);
+	if (!mask)
+		return -ENOMEM;
+	raw_spin_lock_irqsave(&current->pi_lock, flags);
+	cpumask_copy(mask, &current->cpus_mask);
+	raw_spin_unlock_irqrestore(&current->pi_lock, flags);
+	err = fki_bind_cpu(cpu);
+	if (err) {
+		kfree(mask);
+		return err;
+	}
+	*saved = mask;
+	return 0;
+}
+EXPORT_SYMBOL(fki_bind_cpu_saved);
+
+int fki_restore_cpu_binding(void *saved)
+{
+	int err;
+
+	if (!saved)
+		return 0;
+	err = set_cpus_allowed_ptr(current, saved);
+	kfree(saved);
+	return err;
+}
+EXPORT_SYMBOL(fki_restore_cpu_binding);
+
 void fki_msleep(unsigned int ms)
 {
 	msleep(ms);

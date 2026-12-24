@@ -1,0 +1,348 @@
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -124,6 +124,7 @@
+ #endif
+ 
+ #include <libkern/kernel_mach_header.h>
++#include <pexpert/i386/efi.h>
+ #include <mach/dyld_kernel_fixups.h>
+ 
+ 
+@@ -178,6 +179,16 @@
+ char *physfree;
+ void idt64_remap(void);
+ 
++/*
++ * Hosted boot RAM is a physically contiguous, 2 MiB-aligned owned arena.
++ * The loader's KC_EXTRA_BYTES verifier view covers 8 MiB beyond the
++ * rounded image end. Bound the early allocator to that view.
++ */
++#define HOSTED_BOOTSTRAP_BYTES (8ULL * 1024 * 1024)
++static uint64_t hosted_ram_base, hosted_ram_end;
++static uint64_t hosted_kc_base, hosted_kc_va;
++static uint64_t hosted_boot_start, hosted_boot_limit;
++
+ TUNABLE(bool, restore_boot, "-restore", false);
+ 
+ /*
+@@ -188,6 +199,11 @@
+ ALLOCPAGES(int npages)
+ {
+ 	uintptr_t tmp = (uintptr_t)physfree;
++	if (linux64_hook && (npages <= 0 ||
++	    tmp < hosted_boot_start || tmp > hosted_boot_limit ||
++	    (uint64_t)npages > (hosted_boot_limit - tmp) / PAGE_SIZE)) {
++		panic("Linux64 bootstrap allocation outside owned scratch");
++	}
+ 	bzero(physfree, npages * PAGE_SIZE);
+ 	physfree += npages * PAGE_SIZE;
+ 	tmp += VM_MIN_KERNEL_ADDRESS & ~LOW_4GB_MASK;
+@@ -245,11 +261,17 @@
+ 	}
+ 
+ 	for (i = 0; i < NPDPG; i++) {
+-		physmapL2[i] = *physStart
+-		    | INTEL_PTE_PS
+-		    | INTEL_PTE_VALID
+-		    | INTEL_PTE_NX
+-		    | INTEL_PTE_WRITE;
++		/* Hosted arena boundaries are 2 MiB aligned. Leave every
++		 * physical leaf outside that owned interval non-present. */
++		if (!linux64_hook || (*physStart >= hosted_ram_base &&
++		    *physStart < hosted_ram_end &&
++		    hosted_ram_end - *physStart >= NBPD)) {
++			physmapL2[i] = *physStart
++			    | INTEL_PTE_PS
++			    | INTEL_PTE_VALID
++			    | INTEL_PTE_NX
++			    | INTEL_PTE_WRITE;
++		}
+ 
+ 		*physStart += NBPD;
+ 	}
+@@ -308,7 +330,8 @@
+ 	 * XXX in a perfect world, we'd scan PCI buses and count the max memory requested in BARs by
+ 	 * XXX all enumerated device, then add more for hot-pluggable devices.
+ 	 */
+-	highest_physaddr = kernelBootArgs->PhysicalMemorySize + 4 * GB;
++	highest_physaddr = linux64_hook ? hosted_ram_end :
++	    kernelBootArgs->PhysicalMemorySize + 4 * GB;
+ 
+ 	/*
+ 	 * Calculate the number of PML4 entries we'll need.  The total number of entries is
+@@ -401,37 +424,113 @@
+ 	return (va - KERNEL_BASE) >> PAGE_SHIFT;
+ }
+ 
++/*
++ * Validate the exact two-descriptor loader contract before writing any
++ * page tables. The conventional span starts at the copied KC (below
++ * first_avail, it is marked allocated by i386_vm_init). The boot metadata
++ * prefix is reserved, not EFI_MEMORY_KERN_RESERVED (which is allocatable).
++ */
++static boolean_t
++hosted_span(uint64_t pa, uint64_t size, uint64_t lo, uint64_t hi)
++{
++	return size != 0 && pa >= lo && pa < hi && size <= hi - pa;
++}
++
+ static void
+-hosted_hib_map(void)
+-{
++hosted_validate_ram_layout(void)
++{
++	boot_args *args = kernelBootArgs;
+ 	kernel_segment_command_t *hib;
+-	uintptr_t kva = (uintptr_t)&_mh_execute_header;
+-	uintptr_t kpa, offset;
+-	unsigned long index, npages;
+-
+-	if (kernelBootArgs == NULL || kernelBootArgs->kaddr == 0) {
+-		panic("Missing hosted kernel physical base");
+-	}
+-	kpa = kernelBootArgs->kaddr;
++	uint64_t textva = (uintptr_t)&_mh_execute_header;
++	uint64_t delta, image_end, image_size, link_offset;
++	const EfiMemoryRange *ranges;
++
++	if (args == NULL || args->PhysicalMemorySize == 0 ||
++	    args->bootMemSize < HOSTED_BOOTSTRAP_BYTES ||
++	    args->bootMemStart > UINT64_MAX - args->bootMemSize ||
++	    ((args->bootMemStart | args->bootMemSize) & PAGE_MASK) != 0) {
++		panic("Invalid Linux64 owned RAM size");
++	}
++	hosted_ram_end = args->bootMemStart + args->bootMemSize;
++	if (args->PhysicalMemorySize > hosted_ram_end ||
++	    hosted_ram_end > (uint64_t)NKPT * PTE_PER_PAGE * PAGE_SIZE) {
++		panic("Linux64 RAM exceeds bootstrap page tables");
++	}
++	hosted_ram_base = hosted_ram_end - args->PhysicalMemorySize;
++	if (hosted_ram_base == 0 ||
++	    ((hosted_ram_base | hosted_ram_end) & I386_LPGMASK) != 0) {
++		panic("Unaligned Linux64 owned RAM");
++	}
++
+ 	hib = getsegbynamefromheader(&_mh_execute_header, "__HIB");
+-	if (hib == NULL || hib->vmaddr >= kva || kva < KERNEL_BASE ||
+-	    ((kpa | kva | hib->vmaddr) & PAGE_MASK) != 0 ||
+-	    hib->vmsize == 0) {
+-		panic("Invalid hosted HIB segment");
+-	}
+-
+-	offset = kva - hib->vmaddr;
+-	/* HIB must lie entirely below TEXT, and the PA subtraction must not
+-	 * wrap. offset is page-aligned, so rounding vmsize is also safe. */
+-	if (hib->vmsize > offset || kpa < offset) {
+-		panic("Invalid hosted HIB offset");
+-	}
+-	index = hosted_hib_pte_index(hib->vmaddr);
+-	npages = round_page_64(hib->vmsize) >> PAGE_SHIFT;
+-	if (npages > NKPT * PTE_PER_PAGE - index) {
+-		panic("Hosted HIB exceeds bootstrap page tables");
+-	}
+-	fillkpt(KPTphys, INTEL_PTE_WRITE, kpa - offset, (int)index, (int)npages);
++	if (hib == NULL || hib->vmaddr < KERNEL_BASE ||
++	    hib->vmaddr >= textva || hib->vmsize == 0 ||
++	    ((textva | hib->vmaddr | args->kaddr) & PAGE_MASK) != 0 ||
++	    args->ksize == 0) {
++		panic("Invalid Linux64 hosted image layout");
++	}
++	delta = textva - hib->vmaddr;
++	if (hib->vmsize > delta || args->kaddr < delta) {
++		panic("Invalid Linux64 hosted image offset");
++	}
++	hosted_kc_base = args->kaddr - delta;
++	hosted_kc_va = hib->vmaddr;
++	image_end = round_page_64((uint64_t)args->kaddr + args->ksize);
++	if (hosted_kc_base <= hosted_ram_base ||
++	    image_end != args->bootMemStart ||
++	    image_end <= hosted_kc_base || image_end >= hosted_ram_end ||
++	    (uintptr_t)physfree != image_end ||
++	    ((hosted_kc_base ^ hosted_kc_va) & I386_LPGMASK) != 0) {
++		panic("Linux64 image not contained in owned arena");
++	}
++	image_size = image_end - hosted_kc_base;
++	link_offset = hosted_kc_va - KERNEL_BASE;
++	if (image_size > hosted_ram_base ||
++	    link_offset > hosted_ram_base - image_size) {
++		panic("Linux64 canonical image overlaps physical arena aliases");
++	}
++
++	if (args->MemoryMapSize != 2 * sizeof(EfiMemoryRange) ||
++	    args->MemoryMapDescriptorSize != sizeof(EfiMemoryRange) ||
++	    args->MemoryMapDescriptorVersion != 1 ||
++	    (args->MemoryMap & (sizeof(uint64_t) - 1)) != 0 ||
++	    !hosted_span(args->MemoryMap, args->MemoryMapSize,
++	    hosted_ram_base, hosted_kc_base) ||
++	    !hosted_span(args->deviceTreeP, args->deviceTreeLength,
++	    hosted_ram_base, hosted_kc_base) ||
++	    !hosted_span((uintptr_t)ID_MAP_VTOP(args), sizeof(*args),
++	    hosted_ram_base, hosted_kc_base)) {
++		panic("Linux64 metadata outside reserved prefix");
++	}
++	ranges = (const EfiMemoryRange *)ml_static_ptovirt(args->MemoryMap);
++	if (ranges[0].Type != kEfiReservedMemoryType ||
++	    ranges[0].PhysicalStart != hosted_ram_base ||
++	    ranges[0].VirtualStart != 0 ||
++	    ranges[0].NumberOfPages != (hosted_kc_base - hosted_ram_base) / PAGE_SIZE ||
++	    ranges[0].Attribute != EFI_MEMORY_WB || ranges[0].Pad != 0 ||
++	    ranges[1].Type != kEfiConventionalMemory ||
++	    ranges[1].PhysicalStart != hosted_kc_base ||
++	    ranges[1].VirtualStart != 0 ||
++	    ranges[1].NumberOfPages != (hosted_ram_end - hosted_kc_base) / PAGE_SIZE ||
++	    ranges[1].Attribute != EFI_MEMORY_WB || ranges[1].Pad != 0) {
++		panic("Linux64 EFI memory map does not match owned arena");
++	}
++	hosted_boot_start = image_end;
++	hosted_boot_limit = image_end + HOSTED_BOOTSTRAP_BYTES;
++}
++
++/* The linked image has one mapping in the static kernel window. An
++ * additional KERNEL_BASE+actual-KC-PA mapping would make pmap_pv_fixup
++ * see two early VAs for the same managed page. */
++static void
++hosted_map_static_boot_image(void)
++{
++	fillkpt(KPTphys, INTEL_PTE_WRITE, hosted_ram_base,
++	    (int)(hosted_ram_base >> PAGE_SHIFT),
++	    (int)((hosted_kc_base - hosted_ram_base) >> PAGE_SHIFT));
++	fillkpt(KPTphys, INTEL_PTE_WRITE, hosted_kc_base,
++	    (int)hosted_hib_pte_index(hosted_kc_va),
++	    (int)((hosted_boot_start - hosted_kc_base) >> PAGE_SHIFT));
+ }
+ 
+ static uintptr_t
+@@ -450,6 +549,10 @@
+ {
+ 	uint64_t        rand64;
+ 	uint64_t        new_physmap_base, new_physmap_max;
++
++	if (linux64_hook) {
++		hosted_validate_ram_layout();
++	}
+ 
+ 	/* Allocate the "idle" kernel page tables: */
+ 	KPTphys  = ALLOCPAGES(NKPT);            /* level 1 */
+@@ -457,35 +560,35 @@
+ 	IdlePDPT = ALLOCPAGES(1);               /* level 3 */
+ 	IdlePML4 = ALLOCPAGES(1);               /* level 4 */
+ 
+-	// Fill the lowest level with everything up to physfree
+-	fillkpt(KPTphys,
+-	    INTEL_PTE_WRITE, 0, 0, (int)(((uintptr_t)physfree) >> PAGE_SHIFT));
+-
+-	/*
+-	 * Hosted boot: the kernel collection is copied to kernelBootArgs->kaddr,
+-	 * which is not the physical address that corresponds to its link-time
+-	 * virtual address.  The identity map above is still required for
+-	 * ml_static_ptovirt(), but the pages covering the linked image must hit
+-	 * the copied image after we switch away from the booter's page tables.
+-	 * On a normal boot kaddr matches the link address and this is a no-op.
+-	 */
+-	if (kernelBootArgs != NULL && kernelBootArgs->kaddr != 0) {
+-		uintptr_t kva = (uintptr_t)&_mh_execute_header;
+-		uintptr_t kpa = kernelBootArgs->kaddr;
+-		unsigned int n, npages = kernelBootArgs->ksize >> PAGE_SHIFT;
+-
+-		for (n = 0; n < npages; n++) {
+-			unsigned long pte_index =
+-			    (kva + n * PAGE_SIZE - KERNEL_BASE) >> PAGE_SHIFT;
+-
+-			KPTphys[pte_index] =
+-			    (kpa + n * PAGE_SIZE) | INTEL_PTE_WRITE |
+-			    INTEL_PTE_VALID;
+-		}
+-	}
+-
+ 	if (linux64_hook) {
+-		hosted_hib_map();
++		hosted_map_static_boot_image();
++	} else {
++		// Fill the lowest level with everything up to physfree
++		fillkpt(KPTphys,
++		    INTEL_PTE_WRITE, 0, 0, (int)(((uintptr_t)physfree) >> PAGE_SHIFT));
++
++		/*
++		 * Hosted boot: the kernel collection is copied to kernelBootArgs->kaddr,
++		 * which is not the physical address that corresponds to its link-time
++		 * virtual address.  The identity map above is still required for
++		 * ml_static_ptovirt(), but the pages covering the linked image must hit
++		 * the copied image after we switch away from the booter's page tables.
++		 * On a normal boot kaddr matches the link address and this is a no-op.
++		 */
++		if (kernelBootArgs != NULL && kernelBootArgs->kaddr != 0) {
++			uintptr_t kva = (uintptr_t)&_mh_execute_header;
++			uintptr_t kpa = kernelBootArgs->kaddr;
++			unsigned int n, npages = kernelBootArgs->ksize >> PAGE_SHIFT;
++
++			for (n = 0; n < npages; n++) {
++				unsigned long pte_index =
++				    (kva + n * PAGE_SIZE - KERNEL_BASE) >> PAGE_SHIFT;
++
++				KPTphys[pte_index] =
++				    (kpa + n * PAGE_SIZE) | INTEL_PTE_WRITE |
++				    INTEL_PTE_VALID;
++			}
++		}
+ 	}
+ 
+ 	/* IdlePTD */
+@@ -522,8 +625,12 @@
+ 	if (kernelBootArgs != NULL && kernelBootArgs->host_map.count != 0) {
+ 		unsigned int h, count = kernelBootArgs->host_map.count;
+ 
+-		if (count > LINUX64_HOST_MAP_MAX)
++		if (count > LINUX64_HOST_MAP_MAX) {
++			if (linux64_hook) {
++				panic("Linux64 host map truncated");
++			}
+ 			count = LINUX64_HOST_MAP_MAX;
++		}
+ 		for (h = 0; h < count; h++) {
+ 			uint64_t va = kernelBootArgs->host_map.va[h];
+ 			uint64_t pa = kernelBootArgs->host_map.pa[h];
+@@ -534,6 +641,31 @@
+ 			pt_entry_t *pdpt, *pde, *pte;
+ 			uintptr_t e;
+ 
++			if (linux64_hook) {
++				if (va < 0xffff800000000000ULL ||
++				    ((va | pa) & PAGE_MASK) != 0 || pa == 0) {
++					panic("Invalid Linux64 shared host mapping");
++				}
++				/* Redundant metadata aliases are accepted only in the
++				 * checked reserved prefix, with identical translation. */
++				if (va >= KERNEL_BASE &&
++				    va - KERNEL_BASE < (uint64_t)NKPT * PTE_PER_PAGE * PAGE_SIZE) {
++					pt_entry_t old = KPTphys[hosted_hib_pte_index(va)];
++					if (pa < hosted_ram_base || pa >= hosted_kc_base ||
++					    va != KERNEL_BASE + pa ||
++					    !(old & INTEL_PTE_VALID) || pte_to_pa(old) != pa) {
++						panic("Linux64 shared mapping overlaps static kernel window");
++					}
++					continue;
++				}
++				if ((pa >= hosted_ram_base && pa < hosted_ram_end) ||
++				    pml4_i == KERNEL_DBLMAP_PML4_INDEX ||
++				    (pml4_i >= kernPhysPML4Index &&
++				    pml4_i < kernPhysPML4Index + kernPhysPML4EntryCount)) {
++					panic("Linux64 shared mapping overlaps guest RAM or physmap");
++				}
++			}
++
+ 			e = IdlePML4[pml4_i];
+ 			if (!(e & INTEL_PTE_VALID)) {
+ 				pdpt = ALLOCPAGES(1);
+@@ -572,6 +704,11 @@
+ 	if (linux64_hook) {
+ 		doublemap_init((rand64 >> 8) & 0xFF);
+ 		idt64_remap();
++		/* Only the actually stolen page-table scratch, not the free RAM
++		 * tail. Idle_PTs_release() expects empty PTEs beyond physfree. */
++		fillkpt(KPTphys, INTEL_PTE_WRITE, hosted_boot_start,
++		    (int)(hosted_boot_start >> PAGE_SHIFT),
++		    (int)(((uintptr_t)physfree - hosted_boot_start) >> PAGE_SHIFT));
+ 	}
+ 
+ 	postcode(VSTART_SET_CR3);

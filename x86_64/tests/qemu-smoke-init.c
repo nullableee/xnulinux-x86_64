@@ -99,7 +99,7 @@ static void run_real(void)
     /* The isolated QEMU guest has a legacy UART; do not make this boot
      * line probe unmapped platform-specific MMIO UART registers. Linux
      * next_arg() recognizes and removes double quotes around the value. */
-    int err = load("/xnu_x86.ko", "image=xnulinux-hosted-real.kernel ram_mb=512 "
+    int err = load("/xnu_x86.ko", "image=xnulinux-hosted-real.kernel ram_mb=128 "
                    "nr_cpus=1 conservative_boot=1 kprintf_probe=0 allow_unhosted=0 boot_line=\"-v mmio_uart=0\"");
     printf("XNUSMOKE:REAL_LOAD_RETURN errno=%d\n", err);
     /* Let asynchronous logger/observer flush the last records before reset. */

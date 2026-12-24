@@ -43,6 +43,25 @@ class StageBreak(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             stage.gdb_commands(Path("/tmp/x\nquit"), 0xffffff8000582d30, [])
 
+    def test_read_only_words(self):
+        words = stage.parse_read("_machine_info+8:3", self.symbols, 4)
+        quads = stage.parse_read("_machine_info+8:2", self.symbols, 8)
+        self.assertEqual(words, ("_machine_info+8:3", 0xffffff8000ec0810, 4, 3))
+        self.assertEqual(quads, ("_machine_info+8:2", 0xffffff8000ec0810, 8, 2))
+        command = stage.gdb_commands(Path("/tmp/example/gdb.sock"), 0xffffff8000582d30,
+                                     [], [words, quads])
+        self.assertIn("x/3wx 0xffffff8000ec0810", command)
+        self.assertIn("x/2gx 0xffffff8000ec0810", command)
+        self.assertLess(command.index("x/2gx"), command.index("XNUSTAGE:BREAKPOINT_REACHED"))
+        self.assertEqual(command.splitlines().count("continue"), 1)
+        self.assertNotIn("detach", command)
+        self.assertNotIn("quit", command)
+        for bad in ("_machine_info:0", "_machine_info:65", "_machine_info+2",
+                    "_machine_info+4096", "_machine_info+4064:16",
+                    "_i386_vm_init", "_machine_info;quit"):
+            with self.assertRaises(RuntimeError):
+                stage.parse_read(bad, self.symbols, 8)
+
     def test_marker_exact(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "gdb.log"
