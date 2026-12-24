@@ -736,6 +736,25 @@ QMP all-stop/exit 0, PASS: 65.624s, пик 570.8 MiB, без swap в cgroup.
 завершение этого обработчика, `load_init_program`, native exec,
 проверка подписи исполняемого образа, CPL3 или настоящий launchd.
 
+## Диагностический этап 24 декабря 2026, 20:11 UTC
+
+Неизменённый образ 0041 (SHA256
+`12e2f5746a782f87b0db54d5844914d171d8072588a91d69dcc088b8f4214b3c`)
+в отдельном прогоне не достиг `_load_init_program`
+(`0xffffff800093a710`). Фактический kernel #PF: vector 14, error 0,
+CR2 `0x1c0`, RIP `0xffffff8000c033df`. Дизассемблирование точного
+образа отождествляет инструкцию с `_IOCurrentTaskHasEntitlement+0x3f`,
+косвенным вызовом `amfi` callback через `*0x1c0(%rcx)` после
+загрузки `_amfi`; адрес ошибки указывает на NULL AMFI provider.
+Конкретный native caller запроса entitlement пока не установлен.
+XNU штатно прервала hosted run через panic/upcall_abort,
+`XNUSMOKE:REAL_LOAD_RETURN errno=125`, host Linux завершил VM.
+Результат INCOMPLETE (74.002s, пик 574.4 MiB). Не было достигнуто
+целевое место; успешная загрузка Mach-O, проверка подписи, user-mode
+и launchd не подтверждены. Следующая диагностика — точный caller и
+поддерживаемая, fail-closed реализация отсутствующей зависимости;
+не отключать проверки и не подменять entitlement verdict.
+
 ## Что ещё не работает
 
 - Обычный диск (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`) ещё не
