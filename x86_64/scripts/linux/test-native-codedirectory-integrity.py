@@ -183,6 +183,40 @@ static void malformed(const uint8_t *sig,size_t n) {
 static void set32(uint8_t *buf,size_t offset,uint32_t value) {
     uint32_t be=htonl(value);memcpy(buf+offset,&be,4);
 }
+/* Each nonzero truncation occupies exactly its declared host allocation,
+ * with ASan's right redzone at the logical endpoint. For zero bytes, pass
+ * NULL explicitly; the native short-length guard must not dereference it.
+ * A second pass shortens advertised lengths too, to exercise nested
+ * parser bounds rather than only the outer length check. */
+static void test_truncations(const uint8_t *sig) {
+    malformed(NULL,0);
+    for(size_t n=1;n<SIG_BYTES;n++) {
+        uint8_t *truncated=malloc(n);
+        assert(truncated);
+        memcpy(truncated,sig,n);
+        malformed(truncated,n);
+        if(n>=sizeof(CS_GenericBlob)) {
+            set32(truncated,4,(uint32_t)n);
+            malformed(truncated,n);
+            if(n>=CD+sizeof(CS_GenericBlob)) {
+                set32(truncated,CD+4,(uint32_t)(n-CD));
+                malformed(truncated,n);
+            }
+        }
+        free(truncated);
+    }
+    for(size_t n=1;n<CD_BYTES;n++) {
+        uint8_t *truncated=malloc(n);
+        assert(truncated);
+        memcpy(truncated,sig+CD,n);
+        malformed(truncated,n);
+        if(n>=sizeof(CS_GenericBlob)) {
+            set32(truncated,4,(uint32_t)n);
+            malformed(truncated,n);
+        }
+        free(truncated);
+    }
+}
 static void bad32(const uint8_t *sig,size_t offset,uint32_t value) {
     uint8_t copy[SIG_BYTES];memcpy(copy,sig,sizeof(copy));
     set32(copy,offset,value);malformed(copy,sizeof(copy));
@@ -236,7 +270,7 @@ int main(int argc,char **argv) {
     assert(!g_crypto_funcs);
 
     /* Adversarial structural copies, never attached anywhere. */
-    for(size_t n=0;n<SIG_BYTES;n++) malformed(sig,n);
+    test_truncations(sig);
     bad32(sig,0,0);bad32(sig,4,SIG_BYTES+1);bad32(sig,4,8);
     bad32(sig,8,UINT32_MAX);bad32(sig,12,CSSLOT_ENTITLEMENTS);
     bad32(sig,12,CSSLOT_DER_ENTITLEMENTS);bad32(sig,12,99);
@@ -298,8 +332,8 @@ with tempfile.TemporaryDirectory(prefix="xnu-native-codedirectory-integrity.") a
     exe = work / "fixture"
     ccsrc = source / "osfmk/corecrypto"
     cmd = shlex.split(os.environ.get("CLANG", "clang")) + [
-        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined",
+        "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         "-I", str(source / "EXTERNAL_HEADERS"), "-I", str(source / "libkern"),
         "-I", str(source / "osfmk"), "-I", str(ccsrc),
         str(fixture), *[str(ccsrc / name) for name in crypto_files], "-o", str(exe),

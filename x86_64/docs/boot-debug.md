@@ -798,7 +798,8 @@ exit 0. PASS: 13.241s, пик 566 MiB, без swap в cgroup. Этот резу�
 `x86_64/scripts/linux/test-native-codedirectory-integrity.py` проверил
 настоящие XNU `cs_validate_blob/codedirectory/csblob`, `hashes` и
 `cs_validate_hash` из `ubc_subr.c` с реальными структурами CodeDirectory
-и SHA-256 (0039/LTC). Все 196 вариантов усечения подписи и отдельные
+и SHA-256 (0039/LTC). Все 895 проверок усечения внешних и вложенных структур (буферы
+точного размера, ASan/UBSan без восстановления после ошибки) и отдельные
 некорректные структуры отклонены; хеши обеих исходных страниц совпали,
 изменённые байты дали `CS_VALIDATE_TAINTED`, отсутствующие хеши — false,
 частичная страница с несовпадающим хешем — NX и TAINTED. Адаптеры
