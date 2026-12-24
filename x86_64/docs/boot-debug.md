@@ -780,6 +780,35 @@ provider по-прежнему отсутствует; native entitlement/code-s
 политика на этом этапе не менялась. Raw system binaries не включаются
 в исходный репозиторий.
 
+## Независимые регрессионные проверки 24 декабря 2026, 20:46 UTC
+
+Точный образ 0041 SHA256
+`12e2f5746a782f87b0db54d5844914d171d8072588a91d69dcc088b8f4214b3c`
+в отдельной diskless QEMU прошёл штатный XNU power-on self-test
+`#18 xnu.vm_tests` (`kernPOST=1 kernPOST_config=18_18`). Это native
+тест VM до BSD: GDB подтвердил выбранную запись таблицы, результат
+`retval=expected=1`, action 2, фактическое время начала/конца и
+пропуск остальных 19 тестов. QMP и FKI подтвердили kernel CR3,
+исходные таблицы/дескрипторы, отсутствие block media, rootvnode=0,
+initproc=0, AMFI=0 и отсутствие opt-in task root fixture; all-stop,
+exit 0. PASS: 13.241s, пик 566 MiB, без swap в cgroup. Этот результат
+не означает полного прохождения всех XNU POST или запуска BSD/PID 1.
+
+Отдельный host-only ASan/UBSan-тест
+`x86_64/scripts/linux/test-native-codedirectory-integrity.py` проверил
+настоящие XNU `cs_validate_blob/codedirectory/csblob`, `hashes` и
+`cs_validate_hash` из `ubc_subr.c` с реальными структурами CodeDirectory
+и SHA-256 (0039/LTC). Все 196 вариантов усечения подписи и отдельные
+некорректные структуры отклонены; хеши обеих исходных страниц совпали,
+изменённые байты дали `CS_VALIDATE_TAINTED`, отсутствующие хеши — false,
+частичная страница с несовпадающим хешем — NX и TAINTED. Адаптеры
+типов и ограниченная проекция `cs_blob` существуют только внутри
+теста; никакой production blob не создаётся, не привязывается к vnode,
+никакая политика/AMFI не регистрируется и Mach-O не исполняется.
+**Подтверждена проверка структуры и целостности, не доверие к подписи
+или разрешение exec.** Отсутствие точно совместимого настоящего
+AMFI provider остаётся блокером native загрузки PID 1.
+
 ## Что ещё не работает
 
 - Обычный диск (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`) ещё не
