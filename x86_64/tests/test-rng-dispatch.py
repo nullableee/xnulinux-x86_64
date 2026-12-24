@@ -22,13 +22,18 @@ reg_start = hook.index("static union {\n\tstruct {")
 registration = hook[reg_start:hook.index("} kernel_tables_registration __aligned(PAGE_SIZE);", reg_start) + len("} kernel_tables_registration __aligned(PAGE_SIZE);")]
 funcs = "\n".join(function(prefix) for prefix in (
     "static bool kernel_tables_page_private(",
+    "static int fki_smoke_disk_open(",
+    "static void fki_smoke_disk_close(",
     "int xnu_hook_set_kernel_tables_verify(",
     "static int fki_fill_random(",
     "static int fki_fill_wallclock(",
     "static long fki_bounded_reply(",
+    "static long fki_bounded_disk(",
 ))
 start = hook.index("\tcase LINUX64_CALL_RANDOM:", hook.index("long xnu_hook_x86("))
 cases = hook[start:hook.index("\tcase LINUX64_CALL_AES_CBC:", start)]
+start = hook.index("\tcase LINUX64_CALL_RAMDISK_SIZE:", hook.index("long xnu_hook_x86("))
+cases += hook[start:hook.index("\n\n", start)]
 assert "hx(" not in funcs and "hx(" not in cases
 
 preamble = r'''
@@ -41,6 +46,7 @@ preamble = r'''
 #include <stdarg.h>
 #include <errno.h>
 #include "fki_rng_bounce.h"
+#include "fki_disk_bounce.h"
 #define PAGE_SIZE 4096UL
 #define PAGE_MASK (~(PAGE_SIZE-1))
 #define __aligned(x) __attribute__((aligned(x)))
@@ -60,6 +66,18 @@ struct timespec64 { int64_t tv_sec; long tv_nsec; };
 struct page { uint64_t pa; };
 static uint64_t cpu_to_le64(uint64_t x) { return x; } /* x86_64 fixture */
 static _Alignas(4096) unsigned char kc[KC_BYTES], copy_page[PAGE_SIZE], desc_page[PAGE_SIZE];
+static _Alignas(4096) unsigned char disk_pages[FKI_SMOKE_DISK_BYTES];
+static struct page disk_phys[FKI_SMOKE_DISK_BYTES/PAGE_SIZE];
+static bool disk_live, fw_live, disk_alloc_fail, device_live;
+static int device_error;
+static unsigned int device_registers, device_unregisters;
+static unsigned int disk_allocs,disk_frees,fw_requests,fw_releases,disk_lookups,info_logs;
+static int missing_disk_page;
+static enum { FW_GOOD,FW_MISSING,FW_SHORT,FW_LONG,FW_WRONG_BUFFER,FW_WRONG_PATTERN,FW_NULL_HANDLE,FW_NO_OUTPUT,FW_POST_RELEASE_CORRUPTED } fw_mode;
+struct firmware { const unsigned char *data; size_t size; };static struct firmware fw;
+struct device { unsigned int initialized; }; static struct device fw_dev;
+#define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)
+#define PTR_ERR(p) ((long)(intptr_t)(p))
 static unsigned char expected[KC_BYTES];
 static struct page reg_phys={0x30000000ULL}, copy_phys={0x30001000ULL}, desc_phys={0x30002000ULL};
 static bool copy_live, alloc_fail, entropy_ready, capture_valid;
@@ -72,21 +90,71 @@ static int mapping_error;
 static char last_trace[128], last_error[128];
 '''
 source = preamble + "\n" + registration + r'''
-static bool is_vmalloc_or_module_addr(void *va) { return va==&kernel_tables_registration || va==copy_page; }
+static bool is_disk_address(const void *va) { return (uintptr_t)va>=(uintptr_t)disk_pages &&
+    (uintptr_t)va-(uintptr_t)disk_pages<sizeof(disk_pages); }
+static bool is_vmalloc_or_module_addr(void *va) { return va==&kernel_tables_registration || va==copy_page || is_disk_address(va); }
 static bool virt_addr_valid(void *va) { return va==desc_page; }
 static struct page *vmalloc_to_page(void *va) {
     if(va==&kernel_tables_registration) return &reg_phys;
     if(va==copy_page && copy_live) return &copy_phys;
+    if(is_disk_address(va) && disk_live) {
+        unsigned int i=(unsigned int)(((uintptr_t)va-(uintptr_t)disk_pages)/PAGE_SIZE);
+        assert(i<sizeof(disk_phys)/sizeof(disk_phys[0]));disk_lookups++;
+        return (int)i==missing_disk_page?NULL:&disk_phys[i];
+    }
     return NULL;
 }
 static struct page *virt_to_page(void *va) { assert(va==desc_page); return &desc_phys; }
 static uint64_t page_to_phys(struct page *p) { assert(p); return p->pa; }
 static void *vzalloc(size_t n) {
+    if(n==FKI_SMOKE_DISK_BYTES) {
+        assert(copy_live&&!disk_live&&!fw_live);
+        if(disk_alloc_fail)return NULL;
+        disk_live=true;disk_allocs++;memset(disk_pages,0,sizeof(disk_pages));return disk_pages;
+    }
     assert(!copy_live && n<=PAGE_SIZE);
     if(alloc_fail) return NULL;
     copy_live=true; copies++; memset(copy_page,0,sizeof(copy_page)); return copy_page;
 }
-static void vfree(void *p) { if(!p) return; assert(copy_live && p==copy_page); copy_live=false; frees++; }
+static void vfree(const void *p) {
+    if(!p)return;
+    if(p==disk_pages) {
+        assert(disk_live&&!fw_live&&!device_live&&!kernel_tables_registration.state.smoke_disk);
+        disk_live=false;disk_frees++;return;
+    }
+    assert(copy_live && p==copy_page&&!disk_live);copy_live=false;frees++;
+}
+static unsigned char expected_disk(unsigned int off) {return (unsigned char)((off*37u+(off>>9)*11u+0x5au)&255u);}
+static struct device *root_device_register(const char *name) {
+    assert(!strcmp(name,"xnulinux-smoke-ramdisk")&&!device_live&&!fw_live&&disk_live&&disk_lookups==16);
+    device_registers++;
+    if(device_error==1)return NULL;
+    if(device_error)return (struct device *)(intptr_t)device_error;
+    device_live=true;fw_dev.initialized=1;return &fw_dev;
+}
+static void root_device_unregister(struct device *dev) {
+    assert(dev==&fw_dev&&dev->initialized&&device_live&&!fw_live&&disk_live);
+    device_live=false;fw_dev.initialized=0;device_unregisters++;
+    if(fw_mode==FW_POST_RELEASE_CORRUPTED)disk_pages[0]^=1;
+}
+static int request_firmware_into_buf(const struct firmware **out,const char *name,struct device *dev,void *buf,size_t bytes) {
+    assert(out&&!strcmp(name,"xnulinux-smoke-ramdisk.bin")&&dev==&fw_dev&&dev->initialized&&buf==disk_pages&&bytes==sizeof(disk_pages));
+    assert(disk_live&&!fw_live&&device_live&&disk_lookups==16&&!kernel_tables_registration.state.smoke_disk);fw_requests++;
+    if(fw_mode==FW_MISSING)return -ENOENT;
+    if(fw_mode==FW_NULL_HANDLE){*out=NULL;return 0;}
+    if(fw_mode==FW_NO_OUTPUT)return 0;
+    fw_live=true;fw.data=disk_pages;fw.size=sizeof(disk_pages);
+    for(unsigned int i=0;i<sizeof(disk_pages);i++)disk_pages[i]=expected_disk(i);
+    if(fw_mode==FW_SHORT)fw.size--;
+    if(fw_mode==FW_LONG)fw.size++;
+    if(fw_mode==FW_WRONG_BUFFER)fw.data=kc;
+    if(fw_mode==FW_WRONG_PATTERN)disk_pages[sizeof(disk_pages)-1]^=1;
+    *out=&fw;return 0;
+}
+static void release_firmware(const struct firmware *p) {assert(fw_live&&device_live&&p==&fw);fw_live=false;fw_releases++;}
+static void pr_info(const char *fmt,...) {
+    assert(!strcmp(fmt,"xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n"));info_logs++;
+}
 static void *fki_desc_private_page(void) { return desc_page; }
 static void fki_desc_private_reset(void) { capture_valid=false; resets++; }
 static const struct fki_x86_state *fki_desc_last_guest(void) { return capture_valid?&capture:NULL; }
@@ -110,7 +178,7 @@ static void ktime_get_real_ts64(struct timespec64 *out) { clock_calls++; *out=cl
 static int kernel_verify(const struct xnu_kernel_tables_snapshot *p,unsigned long pa) { (void)p;(void)pa; return 0; }
 static int desc_verify(const struct xnu_kernel_tables_snapshot *p,struct fki_x86_state *s,uint64_t pa,unsigned int stage) { (void)p;(void)s;(void)pa;(void)stage; return 0; }
 static int rng_verify(const struct xnu_kernel_tables_snapshot *p,const struct fki_x86_state *s,uint64_t pa,unsigned int stage) {
-    assert(p==(const void *)copy_page && copy_live && s==&capture && pa==0 && stage==XNU_DESC_STAGE_BOOT);
+    assert(p==(const void *)copy_page && copy_live && s==&capture && pa==kernel_tables_registration.state.tables_root && stage==kernel_tables_registration.state.desc_stage);
     verifies++; return mapping_error;
 }
 ''' + funcs + r'''
@@ -121,7 +189,7 @@ static long fixture_hook(unsigned long call,unsigned long a1,unsigned long a2) {
     }
 }
 static void reset(void) {
-    assert(!copy_live && !kernel_tables_registration.state.verify && !kernel_tables_registration.state.ledger);
+    assert(!copy_live && !disk_live&&!fw_live&&!device_live&&!kernel_tables_registration.state.smoke_disk && !kernel_tables_registration.state.verify && !kernel_tables_registration.state.ledger);
     memset(kc,0xa5,sizeof(kc)); memset(kc+RNG_OFFSET,0,PAGE_SIZE);
     memset(&input,0,sizeof(input)); memset(&capture,0,sizeof(capture));
     input.kc_va=kc; input.kc_pa=KC_PA; input.kc_size=KC_BYTES; input.tail_offset=IMG_BYTES;
@@ -134,6 +202,10 @@ static void reset(void) {
     input.rng_offset=RNG_OFFSET; input.verify_desc=desc_verify; input.verify_rng=rng_verify;
     capture.cr3=BOOT_PA; capture_valid=false;
     alloc_fail=false; entropy_ready=true; entropy_seed=117; mapping_error=0;
+    disk_alloc_fail=false;missing_disk_page=-1;fw_mode=FW_GOOD;
+    device_error=0;device_registers=device_unregisters=0;
+    disk_allocs=disk_frees=fw_requests=fw_releases=disk_lookups=info_logs=0;
+    for(unsigned int i=0;i<sizeof(disk_phys)/sizeof(disk_phys[0]);i++)disk_phys[i].pa=0x30010000ULL+i*PAGE_SIZE;
     clock_value=(struct timespec64){1798131234,987654321};
     copies=frees=resets=wipes=traces=errors=entropy_calls=clock_calls=verifies=0;
     memset(last_trace,0,sizeof(last_trace)); memset(last_error,0,sizeof(last_error));
@@ -160,10 +232,33 @@ static void expect_mailbox_zero(void) {
 static void unregister_valid(void) {
     memcpy(expected,kc,sizeof(kc)); memset(expected+RNG_OFFSET,0,PAGE_SIZE);
     assert(xnu_hook_set_kernel_tables_verify(NULL,NULL)==0);
-    assert(!copy_live && copies==frees && wipes==1 && resets==2);
+    assert(!copy_live && !disk_live&&!fw_live&&!device_live&&!kernel_tables_registration.state.smoke_disk && disk_allocs==disk_frees && copies==frees && wipes==1 && resets==2);
     assert(!memcmp(kc,expected,sizeof(kc)));
     assert(!kernel_tables_registration.state.verify && !kernel_tables_registration.state.ledger);
     expect_mailbox_zero();
+}
+static void descriptor_ready(void) {
+    capture.cr3=KC_PA+IMG_BYTES;
+    kernel_tables_registration.state.tables_root=capture.cr3;
+    kernel_tables_registration.state.desc_stage=XNU_DESC_STAGE_READY;
+}
+static void disk_reply(unsigned long call,unsigned long a1,unsigned long a2,bool present,int64_t status) {
+    clear_reply();uint64_t token=((uint64_t)call<<32)|(call==LINUX64_CALL_RAMDISK_SIZE?8:8+a2);
+    memcpy(expected+RNG_OFFSET,&token,8);
+    uint64_t payload=call==LINUX64_CALL_RAMDISK_SIZE?(present?FKI_SMOKE_DISK_BYTES:0):(uint64_t)status;
+    memcpy(expected+RNG_OFFSET+8,&payload,8);
+    if(call==LINUX64_CALL_RAMDISK_RW&&!status)for(unsigned int i=0;i<a2;i++)expected[RNG_OFFSET+16+i]=expected_disk((unsigned int)a1+i);
+    unsigned int req=fw_requests,rel=fw_releases,t=traces,e=errors;
+    unsigned int dr=device_registers,du=device_unregisters;
+    assert(fixture_hook(call,a1,a2)==0);
+    assert(fw_requests==req&&fw_releases==rel&&device_registers==dr&&device_unregisters==du&&!device_live&&traces==t&&errors==e&&!memcmp(expected,kc,sizeof(kc)));
+}
+static void disk_registration_fail(int error,unsigned int allocations,unsigned int requests,unsigned int releases) {
+    assert(xnu_hook_set_kernel_tables_verify(kernel_verify,&input)==error);
+    assert(!copy_live&&!disk_live&&!fw_live&&!device_live&&!kernel_tables_registration.state.ledger&&!kernel_tables_registration.state.smoke_disk&&!kernel_tables_registration.state.verify);
+    assert(copies==frees&&disk_allocs==allocations&&disk_frees==allocations&&fw_requests==requests&&fw_releases==releases&&!wipes&&!info_logs);
+    assert(device_registers==requests+(device_error?1u:0u)&&device_unregisters==requests);
+    assert(!memcmp(expected,kc,sizeof(kc)));
 }
 int main(void) {
     reset(); expect_reject(LINUX64_CALL_RANDOM,8,0); assert(!verifies && !copies);
@@ -221,7 +316,44 @@ int main(void) {
      * every secret byte and the unused remainder, but leave neighbors intact. */
     unregister_valid(); expect_reject(LINUX64_CALL_RANDOM,8,0);
     assert(xnu_hook_set_kernel_tables_verify(NULL,NULL)==0 && wipes==1);
-    puts("PASS: actual FKI RNG/UTC status and entropy gate, private immutable ledger, failure rollback, quiescent full mailbox wipe");
+    /* Read-only backing must be positively private and match every
+     * deterministic fixture byte before publishing an immutable pointer. */
+    reset();input.smoke_ramdisk=2;disk_registration_fail(-EINVAL,0,0,0);
+    reset();input.smoke_ramdisk=1;alloc_fail=true;disk_registration_fail(-ENOMEM,0,0,0);
+    reset();input.smoke_ramdisk=1;disk_alloc_fail=true;disk_registration_fail(-ENOMEM,0,0,0);
+    reset();input.smoke_ramdisk=1;input.expected.pa[0]=disk_phys[0].pa;disk_registration_fail(-EACCES,1,0,0);
+    reset();input.smoke_ramdisk=1;input.expected.pa[0]=disk_phys[15].pa;disk_registration_fail(-EACCES,1,0,0);
+    reset();input.smoke_ramdisk=1;disk_phys[15].pa=input.arena_pa;disk_registration_fail(-EACCES,1,0,0);
+    reset();input.smoke_ramdisk=1;missing_disk_page=15;disk_registration_fail(-EACCES,1,0,0);
+    reset();input.smoke_ramdisk=1;device_error=-ENOMEM;disk_registration_fail(-ENOMEM,1,0,0);
+    reset();input.smoke_ramdisk=1;device_error=-EEXIST;disk_registration_fail(-EEXIST,1,0,0);
+    reset();input.smoke_ramdisk=1;device_error=1;disk_registration_fail(-ENODEV,1,0,0);
+    reset();input.smoke_ramdisk=1;fw_mode=FW_MISSING;disk_registration_fail(-ENOENT,1,1,0);
+    reset();input.smoke_ramdisk=1;fw_mode=FW_NULL_HANDLE;disk_registration_fail(-ENOEXEC,1,1,0);
+    reset();input.smoke_ramdisk=1;fw_mode=FW_NO_OUTPUT;disk_registration_fail(-ENOEXEC,1,1,0);
+    reset();input.smoke_ramdisk=1;fw_mode=FW_POST_RELEASE_CORRUPTED;disk_registration_fail(-ENOEXEC,1,1,1);
+    for(int m=FW_SHORT;m<=FW_WRONG_PATTERN;m++) {
+        reset();input.smoke_ramdisk=1;fw_mode=m;disk_registration_fail(-ENOEXEC,1,1,1);
+    }
+    reset();register_valid();assert(!disk_live&&!fw_requests&&!info_logs);
+    expect_reject(LINUX64_CALL_RAMDISK_SIZE,8,0); // descriptor state not READY yet
+    descriptor_ready();disk_reply(LINUX64_CALL_RAMDISK_SIZE,8,0,false,0);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,0,512,false,-ENXIO);unregister_valid();
+    reset();input.smoke_ramdisk=1;register_valid();assert(disk_live&&disk_allocs==1&&disk_lookups==16&&fw_requests==1&&fw_releases==1&&!fw_live&&!device_live&&device_registers==1&&device_unregisters==1&&info_logs==1);
+    assert(kernel_tables_registration.state.smoke_disk==disk_pages);
+    // Caller cannot change copied media policy after registration.
+    input.smoke_ramdisk=0;descriptor_ready();disk_reply(LINUX64_CALL_RAMDISK_SIZE,8,0,true,0);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,511,512,true,0);expect_reject(LINUX64_CALL_RAMDISK_RW,511,512);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,65535,1,true,0);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,UINT64_MAX,512,true,-EINVAL);
+    clear_reply();expect_reject(LINUX64_CALL_RAMDISK_RW,0,0);expect_reject(LINUX64_CALL_RAMDISK_RW,0,513);
+    expect_reject(LINUX64_CALL_RAMDISK_SIZE,(unsigned long)(kc+RNG_OFFSET),0);
+    for(unsigned int i=0;i<sizeof(disk_pages);i++)assert(disk_pages[i]==expected_disk(i));
+    disk_reply(LINUX64_CALL_RAMDISK_RW,0,512,true,0);unregister_valid();
+    assert(disk_allocs==1&&disk_frees==1&&fw_requests==1&&fw_releases==1);
+    expect_reject(LINUX64_CALL_RAMDISK_SIZE,8,0);
+    assert(xnu_hook_set_kernel_tables_verify(NULL,NULL)==0&&disk_frees==1&&wipes==1);
+    puts("PASS: actual FKI RNG/UTC/disk dispatch, private immutable ledger/backing, firmware failure rollback and quiescent full mailbox wipe");
     return 0;
 }
 '''

@@ -141,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix='xnu-smoke-desc-') as name:
     executable = work / 'probe'
     source.write_text(probe)
     subprocess.run(cc + ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-I'+str(root / 'xnu-ko'), str(source), str(root / 'xnu-ko/macho_x86.c'), '-o', str(executable)], check=True)
-    for flags in ([], ['-DSMOKE_NORMAL_RETURN'], ['-DSMOKE_PRIVATE_STACK'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_NORMAL_RETURN'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_RNG_INVALID'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_CLOCK_INVALID'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_AES_INVALID']):
+    for flags in ([], ['-DSMOKE_NORMAL_RETURN'], ['-DSMOKE_PRIVATE_STACK'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_NORMAL_RETURN'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_RNG_INVALID'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_CLOCK_INVALID'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_AES_INVALID'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_NORMAL_RETURN','-DSMOKE_DISK_TEST','-DSMOKE_DISK_PRESENT'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_NORMAL_RETURN','-DSMOKE_DISK_TEST'], ['-DSMOKE_PRIVATE_STACK','-DSMOKE_DISK_TEST','-DSMOKE_DISK_PRESENT','-DSMOKE_DISK_INVALID']):
         obj, raw, image = (work / i for i in ('world.o', 'world.bin', 'world.kernel'))
         subprocess.run(cc + ['-c', *flags, str(tests / 'qemu-smoke-world.S'), '-o', str(obj)], check=True)
         assert 'There are no relocations' in subprocess.check_output(['readelf', '-rW', str(obj)], text=True)

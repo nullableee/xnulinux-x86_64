@@ -46,8 +46,8 @@ enum linux64_call {
 	LINUX64_CALL_DESC_READY     = 844,	/* a1 = 1, a2 = 0; validate final BSP descriptor owner */
 	LINUX64_CALL_AES_CBC        = 845,	/* a1 = key bytes | decrypt flag, a2 = block count; fixed image mailbox */
 	LINUX64_CALL_CONSOLE_READ   = 993,
-	LINUX64_CALL_RAMDISK_RW     = 994,
-	LINUX64_CALL_RAMDISK_SIZE   = 995,
+	LINUX64_CALL_RAMDISK_RW     = 994,	/* a1 = byte offset, a2 = 1..512 read bytes; fixed read-only mailbox */
+	LINUX64_CALL_RAMDISK_SIZE   = 995,	/* a1 = 8, a2 = 0; u64 byte size, zero means no disk */
 	LINUX64_CALL_CONSOLE_WRITE  = 996,
 	LINUX64_CALL_ASSERT         = 997,
 	LINUX64_CALL_KPRINTF        = 998,
@@ -80,6 +80,17 @@ enum linux64_call {
 #define LINUX64_AES_KEY_OFFSET 8u
 #define LINUX64_AES_IV_OFFSET 40u
 #define LINUX64_AES_DATA_OFFSET 56u
+
+/* Read-only hosted disk: 995 returns an LE u64 byte size. 994 returns
+ * LE signed i64 status (0, -ENXIO, -EINVAL) followed by exactly requested
+ * bytes (zero on error). No guest pointers or write operation exist.
+ * Completion is initially zero, then (call << 32)|payload bytes. */
+#define LINUX64_RAMDISK_SIZE_BYTES 8u
+#define LINUX64_RAMDISK_STATUS_BYTES 8u
+#define LINUX64_RAMDISK_MAX_READ 512u
+#define LINUX64_RAMDISK_DATA_OFFSET 16u
+#define LINUX64_RAMDISK_ENXIO 6
+#define LINUX64_RAMDISK_EINVAL 22
 
 /* x86-only scalar console message. Low byte is a count (0..8).
  * FLUSH terminates the current line even without a newline. */

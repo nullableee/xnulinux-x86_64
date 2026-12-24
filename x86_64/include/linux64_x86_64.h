@@ -115,6 +115,10 @@ int linux64_aes_span_valid(const void *buffer, unsigned long len);
 void linux64_aes_cbc_chunk(unsigned int key_len, unsigned int decrypt,
     const void *key, const void *iv, const void *input, void *output,
     unsigned int blocks);
+/* Read-only host fixture. Size 0 means no device. A chunk read returns
+ * 0 for exact bytes or a positive ENXIO/EINVAL; errors never copy data. */
+__UINT64_TYPE__ linux64_ramdisk_size(void);
+int linux64_ramdisk_read(__UINT64_TYPE__ offset, void *output, unsigned int len);
 
 static inline void
 linux64_count(enum linux64_counter c)

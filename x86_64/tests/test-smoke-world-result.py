@@ -45,8 +45,8 @@ prologue = r'''
 #include <sys/syscall.h>
 #include <unistd.h>
 
-enum { ABORT_MODE = 1, RETURN_MODE = 2, RNG_INVALID = 4, CLOCK_INVALID = 8, AES_INVALID = 16 };
-enum { TRACE_GOOD, TRACE_PRIVATE, TRACE_MISSING, TRACE_PRIVATE_MISSING, TRACE_RNG_INVALID, TRACE_CLOCK_INVALID, TRACE_AES_INVALID };
+enum { ABORT_MODE = 1, RETURN_MODE = 2, RNG_INVALID = 4, CLOCK_INVALID = 8, AES_INVALID = 16, DISK_TEST = 32, DISK_PRESENT = 64, DISK_INVALID = 128 };
+enum { TRACE_GOOD, TRACE_PRIVATE, TRACE_MISSING, TRACE_PRIVATE_MISSING, TRACE_RNG_INVALID, TRACE_CLOCK_INVALID, TRACE_AES_INVALID, TRACE_DISK, TRACE_DISK_INVALID };
 static const char good_trace[] =
     "site tag done a1=0x585301\nsite tag done a1=0x585302\n"
     "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nxnu log: XNUSMOKE LOG OK\n";
@@ -73,7 +73,17 @@ static const char aes_invalid_trace[] =
     "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
     "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nsite tag done a1=0x585303\n"
     "site tag done a1=0x585309\nxnu: bounded AES rejected (-22)\n";
-static const char *variants[] = {good_trace, private_trace, missing_trace, private_missing_trace, rng_invalid_trace, clock_invalid_trace, aes_invalid_trace};
+static const char disk_trace[] =
+    "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
+    "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nsite tag done a1=0x585303\n"
+    "site tag done a1=0x58530b\n";
+static const char disk_invalid_trace[] =
+    "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
+    "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nsite tag done a1=0x585303\n"
+    "site tag done a1=0x58530b\nsite tag done a1=0x585309\nxnu: bounded RAMDISK rejected (-22)\n";
+static const char *variants[] = {good_trace, private_trace, missing_trace, private_missing_trace, rng_invalid_trace, clock_invalid_trace, aes_invalid_trace, disk_trace, disk_invalid_trace};
 
 struct scenario {
     int mode, private_stack, load_err, initial_present, unload_err, post_present, trace;
@@ -112,6 +122,9 @@ static int fake_access(const char *path, int mode) {
     else if (strcmp(path, "/xnulinux-smoke-world-rng-invalid") == 0) exists = config.mode & RNG_INVALID;
     else if (strcmp(path, "/xnulinux-smoke-world-clock-invalid") == 0) exists = config.mode & CLOCK_INVALID;
     else if (strcmp(path, "/xnulinux-smoke-world-aes-invalid") == 0) exists = config.mode & AES_INVALID;
+    else if (strcmp(path, "/xnulinux-smoke-world-disk-invalid") == 0) exists = config.mode & DISK_INVALID;
+    else if (strcmp(path, "/xnulinux-smoke-world-disk-test") == 0) exists = config.mode & DISK_TEST;
+    else if (strcmp(path, "/xnulinux-smoke-ramdisk") == 0) exists = config.mode & DISK_PRESENT;
     else assert(0);
     if (!exists) { errno = ENOENT; return -1; }
     return 0;
@@ -119,6 +132,7 @@ static int fake_access(const char *path, int mode) {
 static int load(const char *file, const char *params) {
     assert(!loads && strcmp(file, "/xnu_x86.ko") == 0 &&
            strstr(params, "image=xnulinux-smoke-world.kernel"));
+    assert(!!strstr(params, "smoke_ramdisk=1") == !!(config.mode & DISK_PRESENT));
     ++loads;
     module_present = config.initial_present;
     return config.load_err;
@@ -132,7 +146,7 @@ static long fake_syscall(long number, ...) {
     va_end(ap);
     /* Exactly O_NONBLOCK; no force unload or unrelated module. */
     assert(strcmp(name, "xnu_x86") == 0 && flags == O_NONBLOCK);
-    assert(config.mode == RETURN_MODE && config.load_err == 0 && module_present == 1);
+    assert((config.mode & RETURN_MODE) && !(config.mode & ABORT_MODE) && config.load_err == 0 && module_present == 1);
     ++deletes;
     if (config.unload_err) { errno = config.unload_err; return -1; }
     module_present = config.post_present;
@@ -187,9 +201,12 @@ static void run(const struct scenario *s) {
             s->mode, s->load_err, s->initial_present, s->unload_err, s->post_present, s->trace, output);
         abort();
     }
-    int invalid_count = !!(s->mode & RNG_INVALID) + !!(s->mode & CLOCK_INVALID) + !!(s->mode & AES_INVALID);
+    int invalid_count = !!(s->mode & RNG_INVALID) + !!(s->mode & CLOCK_INVALID) + !!(s->mode & AES_INVALID) + !!(s->mode & DISK_INVALID);
     if ((s->mode & (ABORT_MODE|RETURN_MODE)) == (ABORT_MODE|RETURN_MODE) ||
-        invalid_count > 1 || (invalid_count && (!(s->mode & ABORT_MODE) || !s->private_stack))) {
+        invalid_count > 1 || (invalid_count && (!(s->mode & ABORT_MODE) || !s->private_stack)) ||
+        ((s->mode & DISK_PRESENT) && !(s->mode & DISK_TEST)) ||
+        ((s->mode & DISK_TEST) && !s->private_stack) ||
+        ((s->mode & DISK_INVALID) && (!(s->mode & DISK_TEST) || !(s->mode & DISK_PRESENT)))) {
         assert(!loads && has("XNUSMOKE:FAIL") && !has("XNUSMOKE:WORLD_COMPLETE"));
         return;
     }
@@ -247,6 +264,14 @@ int main(void) {
         {ABORT_MODE | AES_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_PRIVATE, 0, 0},
         {ABORT_MODE | AES_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_CLOCK_INVALID, 0, 0},
         {ABORT_MODE | RNG_INVALID | AES_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_AES_INVALID, 0, 0},
+        {RETURN_MODE | DISK_TEST | DISK_PRESENT, 1, 0, 1, 0, 0, TRACE_DISK, 1, 1},
+        {RETURN_MODE | DISK_TEST, 1, 0, 1, 0, 0, TRACE_DISK, 1, 1},
+        {ABORT_MODE | DISK_TEST | DISK_PRESENT | DISK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_DISK_INVALID, 1, 0},
+        {RETURN_MODE | DISK_TEST | DISK_PRESENT, 1, 0, 1, 0, 0, TRACE_PRIVATE, 0, 0},
+        {RETURN_MODE | DISK_PRESENT, 1, 0, 1, 0, 0, TRACE_DISK, 0, 0},
+        {RETURN_MODE | DISK_TEST, 0, 0, 1, 0, 0, TRACE_DISK, 0, 0},
+        {ABORT_MODE | DISK_TEST | DISK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_DISK_INVALID, 0, 0},
+        {ABORT_MODE | DISK_TEST | DISK_PRESENT | DISK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_DISK, 0, 0},
     };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) run(&cases[i]);
     puts("PASS: actual guest errno/presence verdict, non-forced unload, trace and cleanup markers");
@@ -258,7 +283,7 @@ int main(void) {
 serial_start = shell.rfind("if (( rc != 0 )); then", 0, shell.index("# ENOENT alone"))
 if serial_start < 0:
     raise SystemExit("Cannot find synthetic shell validator")
-serial_validator = 'set -euo pipefail\nlog=$1\nworld=$2\nprivate_stack=$3\nrc=$4\ninvalid_bounce=${5:-none}\nwork=${log%/*}\n' + shell[serial_start:]
+serial_validator = 'set -euo pipefail\nlog=$1\nworld=$2\nprivate_stack=$3\nrc=$4\ninvalid_bounce=${5:-none}\ndisk_test=${6:-none}\nwork=${log%/*}\n' + shell[serial_start:]
 
 common_lines = [
     "XNUSMOKE:FKI_READY",
@@ -321,11 +346,11 @@ with tempfile.TemporaryDirectory(prefix="xnu-smoke-world-verdict.") as td:
     )
     subprocess.run([str(exe)], check=True)
 
-    def verify(lines, mode, private, success, rc=0, invalid="none"):
+    def verify(lines, mode, private, success, rc=0, invalid="none", disk="none"):
         log = work / "serial.log"
         log.write_bytes(("\r\n".join(lines) + "\r\n").encode())
         verdict = subprocess.run(
-            ["bash", "-c", serial_validator, "--", str(log), mode, str(int(private)), str(rc), invalid],
+            ["bash", "-c", serial_validator, "--", str(log), mode, str(int(private)), str(rc), invalid, disk],
             text=True, capture_output=True,
         )
         if (verdict.returncode == 0) != success:
@@ -356,6 +381,27 @@ with tempfile.TemporaryDirectory(prefix="xnu-smoke-world-verdict.") as td:
         verify(lines,"abort",True,False,invalid="clock" if kind == "rng" else "rng")
         verify(lines + ["xnu: panic: XNUSMOKE synthetic abort after two tags"],"abort",True,False,invalid=kind)
         verify(lines + ["XNUSMOKE synthetic register check FAILED"],"abort",True,False,invalid=kind)
+    disk_absent = ["XNUSMOKE:DISK_TEST_BEGIN", "site tag done a1=0x58530b",
+        "upcall#40 call=995 ret=0xffffff8000200500 a1=0x8 a2=0x0",
+        "upcall#41 call=994 ret=0xffffff8000200500 a1=0x0 a2=0x200",
+        "upcall#42 call=994 ret=0xffffff8000200500 a1=0xffffffffffffffff a2=0x1"]
+    disk_present = disk_absent + ["xnu: synthetic read-only smoke ramdisk registered (65536 bytes)"] + [
+        f"upcall#{i+43} call=994 ret=0xffffff8000200500 a1=0x{off} a2=0x{size}" for i, (off, size) in
+        enumerate((("fe00","200"),("1ff","3"),("10000","1"),("ffff","2")))]
+    for kind, disk_lines in (("present", disk_present), ("absent", disk_absent)):
+        lines = common_lines + private_lines + return_lines + disk_lines
+        verify(lines, "return", True, True, disk=kind)
+        for missing in lines:
+            verify([line for line in lines if line != missing], "return", True, False, disk=kind)
+        if kind == "absent":
+            verify(lines + ["xnu: synthetic read-only smoke ramdisk registered (65536 bytes)"], "return", True, False, disk=kind)
+    lines = common_lines + private_lines + [line for line in abort_lines if "panic:" not in line] + disk_present + [
+        "site tag done a1=0x585309", "upcall#99 call=994 ret=0xffffff8000200500 a1=0x0 a2=0x201",
+        "xnu: bounded RAMDISK rejected (-22)"]
+    verify(lines,"abort",True,True,invalid="disk",disk="present")
+    for missing in lines:
+        verify([line for line in lines if line != missing],"abort",True,False,invalid="disk",disk="present")
+    verify(lines + ["xnu: panic: XNUSMOKE synthetic abort after two tags"],"abort",True,False,invalid="disk",disk="present")
     verify(common_lines + return_lines, "abort", False, False)
     verify(common_lines + abort_lines, "return", False, False)
     print("PASS: actual shell validator rejects missing/wrong errno, unload, trace and world markers")

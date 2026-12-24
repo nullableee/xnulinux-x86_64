@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --real HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
 By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
@@ -25,6 +25,10 @@ These modes retain QEMU exception diagnostics for negative reproduction.
 Synthetic modes cover bounded RANDOM/WALLCLOCK replies and genuine AES KATs.
 --world-rng-invalid / --world-clock-invalid / --world-aes-invalid run the private-stack variant
 then issue one malformed request and require a clean ECANCELED abort.
+--world-disk tests the same private-stack fixture plus a generated 64 KiB
+read-only ramdisk, exact first/last sector and cross-sector bytes, bounds,
+and normal unload. --world-disk-absent verifies no media; --world-disk-invalid
+requires a clean abort on an oversized scalar read after all positive checks.
 All synthetic-world modes need objcopy.
 --real is a diagnostic run, not a boot-success test. Pack an explicitly
 supplied, locally built hosted XNU in the guest initramfs after checking its
@@ -32,6 +36,10 @@ trusted SHA256 and x86_64 Mach-O header. Only a loader offering conservative_boo
 is accepted; no instruction rewriting. Uses 2 emulated Intel Haswell-noTSX
 vCPUs and 768 MiB RAM (not a test on AMD hardware);
 bounded to 120 seconds. No host firmware installs, host mounts or networking.
+--real-ramdisk explicitly adds ONLY the same generated synthetic 64 KiB
+read-only sector fixture via initramfs firmware and asks XNU to test md0.
+It is not a filesystem, root mount or macOS boot-success claim. No host disk,
+external storage image, or user path is accepted; --real remains diskless.
 Serial output and test artifacts are in a fresh private directory under TMPDIR.
 HELP
 }
@@ -41,6 +49,7 @@ case "${1:-}" in --check) mode=check; shift;; --prepare) mode=prepare; shift;; e
 world=none
 private_stack=0
 invalid_bounce=none
+disk_test=none
 firmware=
 expected=
 case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shift;;
@@ -49,7 +58,11 @@ case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shi
     --world-rng-invalid) world=abort; private_stack=1; invalid_bounce=rng; shift;;
     --world-clock-invalid) world=abort; private_stack=1; invalid_bounce=clock; shift;;
     --world-aes-invalid) world=abort; private_stack=1; invalid_bounce=aes; shift;;
-    --real) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+    --world-disk) world=return; private_stack=1; disk_test=present; shift;;
+    --world-disk-absent) world=return; private_stack=1; disk_test=absent; shift;;
+    --world-disk-invalid) world=abort; private_stack=1; disk_test=present; invalid_bounce=disk; shift;;
+    --real|--real-ramdisk) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+        [[ $1 != --real-ramdisk ]] || disk_test=present
         world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
 esac
 [[ $# == 3 ]] || { usage >&2; exit 2; }
@@ -115,6 +128,11 @@ VALIDATE
         { echo 'Refusing older loader: conservative_boot parameter missing' >&2; exit 2; }
     echo "Real XNU SHA256: $expected"
 fi
+if [[ $disk_test != none ]]; then
+    parms="$(modinfo -F parmtype "$xnu")"
+    grep -Eq '^smoke_ramdisk:(bool|int)$' <<<"$parms" ||
+        { echo 'Refusing older loader: smoke_ramdisk parameter missing' >&2; exit 2; }
+fi
 echo "Inputs: x86_64 Linux $release and matching fki_x86/xnu_x86 modules"
 [[ $mode != check ]] || exit 0
 umask 077
@@ -128,11 +146,14 @@ if [[ $world == abort || $world == return ]]; then
     [[ $invalid_bounce != rng ]] || flags+=(-DSMOKE_RNG_INVALID)
     [[ $invalid_bounce != clock ]] || flags+=(-DSMOKE_CLOCK_INVALID)
     [[ $invalid_bounce != aes ]] || flags+=(-DSMOKE_AES_INVALID)
+    [[ $disk_test == none ]] || flags+=(-DSMOKE_DISK_TEST)
+    [[ $disk_test != present ]] || flags+=(-DSMOKE_DISK_PRESENT)
+    [[ $invalid_bounce != disk ]] || flags+=(-DSMOKE_DISK_INVALID)
     cc -c "${flags[@]}" "$here/../tests/qemu-smoke-world.S" -o "$work/world.o"
     objcopy -O binary -j .text "$work/world.o" "$work/world.bin"
     python3 "$here/../tests/make-smoke-world.py" "$work/world.bin" "$work/world.kernel"
 fi
-python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" <<'PY'
+python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" "$disk_test" <<'PY'
 # Write a tiny newc (root-owned *inside the archive*), including /dev/console
 # without ever making a device node on the host.
 from pathlib import Path
@@ -172,6 +193,14 @@ with (w/'initramfs.cpio').open('wb') as out:
                 entry('xnulinux-smoke-world-private-stack', stat.S_IFREG | 0o444)
             if sys.argv[8] != 'none':
                 entry('xnulinux-smoke-world-'+sys.argv[8]+'-invalid', stat.S_IFREG | 0o444)
+        if sys.argv[9] == 'present':
+            # Original deterministic sector pattern, not an external image.
+            # Create only archive bytes; never read/create a host disk file.
+            data = bytes((i*37 + (i >> 9)*11 + 0x5a) & 255 for i in range(65536))
+            entry('lib/firmware/xnulinux-smoke-ramdisk.bin', stat.S_IFREG | 0o400, data)
+            entry('xnulinux-smoke-ramdisk', stat.S_IFREG | 0o444)
+        if sys.argv[4] != 'real' and sys.argv[9] != 'none':
+            entry('xnulinux-smoke-world-disk-test', stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)
     out.write(b'\0' * (-out.tell() % 512))
 PY
@@ -273,6 +302,29 @@ if [[ $world != none ]]; then
         grep -Ea "^upcall#[0-9]+ call=845 ret=0x[0-9a-f]+ a1=0x$a1 a2=0x$a2[[:space:]]*$" "$log" >/dev/null ||
             { echo "FAIL: missing AES KAT request $spec. See $log" >&2; exit 1; }
     done
+    if [[ $disk_test != none ]]; then
+        for marker in 'XNUSMOKE:DISK_TEST_BEGIN' 'site tag done a1=0x58530b'; do
+            grep -Fq -- "$marker" "$log" ||
+                { echo "FAIL: missing disk fixture evidence '$marker'. See $log" >&2; exit 1; }
+        done
+        grep -Ea '^upcall#[0-9]+ call=995 ret=0x[0-9a-f]+ a1=0x8 a2=0x0[[:space:]]*$' "$log" >/dev/null ||
+            { echo "FAIL: missing bounded disk size request. See $log" >&2; exit 1; }
+        if [[ $disk_test == present ]]; then
+            grep -Fq -- 'xnu: synthetic read-only smoke ramdisk registered (65536 bytes)' "$log" ||
+                { echo "FAIL: generated disk registration missing. See $log" >&2; exit 1; }
+            specs=(0:200 fe00:200 1ff:3 10000:1 ffff:2 ffffffffffffffff:1)
+        else
+            if grep -Fq -- 'xnu: synthetic read-only smoke ramdisk registered' "$log"; then
+                echo "FAIL: diskless fixture registered a disk. See $log" >&2; exit 1
+            fi
+            specs=(0:200 ffffffffffffffff:1)
+        fi
+        for spec in "${specs[@]}"; do
+            a1=${spec%:*}; a2=${spec#*:}
+            grep -Ea "^upcall#[0-9]+ call=994 ret=0x[0-9a-f]+ a1=0x$a1 a2=0x$a2[[:space:]]*$" "$log" >/dev/null ||
+                { echo "FAIL: missing bounded disk read request $spec. See $log" >&2; exit 1; }
+        done
+    fi
     if [[ $world == return ]]; then
         for marker in 'xnu86: vstart returned 0' 'XNUSMOKE:WORLD_RETURN_OK'; do
             grep -Fq -- "$marker" "$log" ||
@@ -286,6 +338,7 @@ if [[ $world != none ]]; then
             rng) reason='xnu: bounded RANDOM rejected (-22)'; invalid_call=822; invalid_len=ff9; invalid_a2=0;;
             clock) reason='xnu: bounded WALLCLOCK rejected (-22)'; invalid_call=812; invalid_len=f; invalid_a2=0;;
             aes) reason='xnu: bounded AES rejected (-22)'; invalid_call=845; invalid_len=10; invalid_a2=21;;
+            disk) reason='xnu: bounded RAMDISK rejected (-22)'; invalid_call=994; invalid_len=0; invalid_a2=201;;
             *) echo "FAIL: unexpected invalid-bounce mode" >&2; exit 1;;
         esac
         if [[ $invalid_bounce != none ]]; then
@@ -308,6 +361,7 @@ if [[ $world != none ]]; then
     echo "PASS: scalar IDLE and PREEMPTED returned with guest CR3, stack and callee-saved registers intact."
     echo "PASS: bounded RNG/WALLCLOCK reply payloads, exact token and guard bytes checked."
     echo "PASS: actual Linux AES-128/192/256 encrypt/decrypt known-answer vectors, key/IV erasure and response guards checked."
+    [[ $disk_test == none ]] || echo "PASS: bounded read-only synthetic disk ($disk_test), exact response and guard checks."
     [[ $invalid_bounce == none ]] || echo "PASS: malformed $invalid_bounce request rejected before guest resumed."
     if (( private_stack )); then
         echo 'PASS: private guest high stack survived the hook round trips.'

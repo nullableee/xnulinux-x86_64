@@ -1,0 +1,707 @@
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+@@ -45,8 +45,8 @@
+ 	LINUX64_CALL_FAULT          = 843,	/* a1 = struct linux64_x86_fault: unhandled kernel fault, ends the run */
+ 	LINUX64_CALL_AES_CBC        = 845,	/* a1 = key bytes | decrypt flag, a2 = block count; fixed image mailbox */
+ 	LINUX64_CALL_CONSOLE_READ   = 993,
+-	LINUX64_CALL_RAMDISK_RW     = 994,
+-	LINUX64_CALL_RAMDISK_SIZE   = 995,
++	LINUX64_CALL_RAMDISK_RW     = 994,	/* a1 = byte offset, a2 = 1..512 read bytes; fixed read-only mailbox */
++	LINUX64_CALL_RAMDISK_SIZE   = 995,	/* a1 = 8, a2 = 0; u64 byte size, zero means no disk */
+ 	LINUX64_CALL_CONSOLE_WRITE  = 996,
+ 	LINUX64_CALL_ASSERT         = 997,
+ 	LINUX64_CALL_KPRINTF        = 998,
+@@ -66,6 +66,17 @@
+ #define LINUX64_AES_KEY_OFFSET 8u
+ #define LINUX64_AES_IV_OFFSET 40u
+ #define LINUX64_AES_DATA_OFFSET 56u
++
++/* Read-only hosted disk: 995 returns an LE u64 byte size. 994 returns
++ * LE signed i64 status (0, -ENXIO, -EINVAL) followed by exactly requested
++ * bytes (zero on error). No guest pointers or write operation exist.
++ * Completion is initially zero, then (call << 32)|payload bytes. */
++#define LINUX64_RAMDISK_SIZE_BYTES 8u
++#define LINUX64_RAMDISK_STATUS_BYTES 8u
++#define LINUX64_RAMDISK_MAX_READ 512u
++#define LINUX64_RAMDISK_DATA_OFFSET 16u
++#define LINUX64_RAMDISK_ENXIO 6
++#define LINUX64_RAMDISK_EINVAL 22
+ 
+ /* x86-only scalar console message. Low byte is a count (0..8).
+  * FLUSH terminates the current line even without a newline. */
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+@@ -115,6 +115,10 @@
+ void linux64_aes_cbc_chunk(unsigned int key_len, unsigned int decrypt,
+     const void *key, const void *iv, const void *input, void *output,
+     unsigned int blocks);
++/* Read-only host fixture. Size 0 means no device. A chunk read returns
++ * 0 for exact bytes or a positive ENXIO/EINVAL; errors never copy data. */
++__UINT64_TYPE__ linux64_ramdisk_size(void);
++int linux64_ramdisk_read(__UINT64_TYPE__ offset, void *output, unsigned int len);
+ 
+ static inline void
+ linux64_count(enum linux64_counter c)
+diff --git a/osfmk/i386/linux64_x86.c b/osfmk/i386/linux64_x86.c
+--- a/osfmk/i386/linux64_x86.c
++++ b/osfmk/i386/linux64_x86.c
+@@ -287,6 +287,128 @@
+ 	}
+ }
+ 
++/* Scalar, read-only disk protocol shares the same authenticated reply
++ * page and one-BSP exclusion as RNG/AES. The caller's kernel or UIO
++ * buffer is never passed across CR3. Status is separate from exact data.
++ * Restore the original VIF and release the page before any destination
++ * access that can trigger a real guest VM protection fault. */
++#define LINUX64_RAMDISK_LOCAL_BYTES (LINUX64_RAMDISK_STATUS_BYTES + LINUX64_RAMDISK_MAX_READ)
++
++_Static_assert(LINUX64_RAMDISK_SIZE_BYTES == sizeof(__UINT64_TYPE__) &&
++    LINUX64_RAMDISK_STATUS_BYTES == sizeof(__INT64_TYPE__) &&
++    LINUX64_RAMDISK_DATA_OFFSET == sizeof(__UINT64_TYPE__) + LINUX64_RAMDISK_STATUS_BYTES &&
++    LINUX64_RAMDISK_LOCAL_BYTES <= LINUX64_REPLY_PAYLOAD_BYTES,
++    "Linux64 read-only disk mailbox ABI");
++
++static void
++linux64_ramdisk_reply(enum linux64_call call, unsigned long a1,
++    unsigned long a2, void *result, unsigned long payload)
++{
++	volatile unsigned char local[LINUX64_RAMDISK_LOCAL_BYTES];
++	unsigned char *dst = result;
++	unsigned int slot, prior_vif;
++	unsigned long i;
++	__UINT64_TYPE__ token;
++	boolean_t valid;
++
++	if (!linux64_hook || !linux64_reply_target_valid(result, payload) ||
++	    payload > sizeof(local) ||
++	    (call == LINUX64_CALL_RAMDISK_SIZE ?
++	    (a1 != LINUX64_RAMDISK_SIZE_BYTES || a2 != 0 || payload != LINUX64_RAMDISK_SIZE_BYTES) :
++	    (call != LINUX64_CALL_RAMDISK_RW || a2 == 0 || a2 > LINUX64_RAMDISK_MAX_READ ||
++	    payload != LINUX64_RAMDISK_STATUS_BYTES + a2))) {
++		panic("LINUX64: invalid read-only disk reply shape");
++	}
++	token = ((__UINT64_TYPE__)call << 32) | payload;
++	slot = linux64_cpu_slot();
++	prior_vif = __atomic_exchange_n(&linux64_vint[slot], 0, __ATOMIC_ACQ_REL);
++	if (prior_vif > 1 || __atomic_exchange_n(&linux64_reply_busy, 1, __ATOMIC_ACQUIRE)) {
++		panic("LINUX64: recursive disk request");
++	}
++	if (__atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) != 0) {
++		__atomic_store_n(&linux64_reply_busy, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&linux64_vint[slot], prior_vif, __ATOMIC_RELEASE);
++		panic("LINUX64: stale disk reply");
++	}
++	linux64_call2(call, a1, a2);
++	valid = __atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) == token;
++	for (i = 0; i < payload; i++) {
++		local[i] = valid ? linux64_rng_bounce.bytes[i] : 0;
++		linux64_rng_bounce.bytes[i] = 0;
++	}
++	__atomic_store_n(&linux64_rng_bounce.completed, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_reply_busy, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_vint[slot], prior_vif, __ATOMIC_RELEASE);
++	__asm__ volatile ("" ::: "memory");
++	if (!valid) {
++		panic("LINUX64: missing or invalid read-only disk reply");
++	}
++	for (i = 0; i < payload; i++) {
++		dst[i] = local[i];
++		local[i] = 0;
++	}
++}
++
++__UINT64_TYPE__
++linux64_ramdisk_size(void)
++{
++	__UINT64_TYPE__ size;
++	if (!linux64_hook) {
++		return 0;
++	}
++	linux64_ramdisk_reply(LINUX64_CALL_RAMDISK_SIZE, LINUX64_RAMDISK_SIZE_BYTES,
++	    0, &size, sizeof(size));
++	return size;
++}
++
++int
++linux64_ramdisk_read(__UINT64_TYPE__ offset, void *output, unsigned int len)
++{
++	struct {
++		__INT64_TYPE__ status;
++		unsigned char data[LINUX64_RAMDISK_MAX_READ];
++	} reply;
++	volatile unsigned char *wipe = (volatile unsigned char *)&reply;
++	unsigned char *dst = output;
++	unsigned int i;
++	int error;
++	boolean_t valid = TRUE;
++
++	if (!linux64_hook) {
++		return LINUX64_RAMDISK_ENXIO;
++	}
++	if (len == 0) {
++		return 0;
++	}
++	if (len > LINUX64_RAMDISK_MAX_READ || offset > __UINT64_MAX__ - len ||
++	    !linux64_reply_target_valid(output, len)) {
++		return LINUX64_RAMDISK_EINVAL;
++	}
++	linux64_ramdisk_reply(LINUX64_CALL_RAMDISK_RW, offset, len, &reply,
++	    LINUX64_RAMDISK_STATUS_BYTES + len);
++	if (reply.status == 0) {
++		error = 0;
++		for (i = 0; i < len; i++) {
++			dst[i] = reply.data[i];
++		}
++	} else {
++		error = reply.status == -LINUX64_RAMDISK_ENXIO ? LINUX64_RAMDISK_ENXIO : LINUX64_RAMDISK_EINVAL;
++		valid = reply.status == -LINUX64_RAMDISK_ENXIO || reply.status == -LINUX64_RAMDISK_EINVAL;
++		for (i = 0; i < len; i++) {
++			if (reply.data[i] != 0) {
++				valid = FALSE;
++			}
++		}
++	}
++	for (i = 0; i < LINUX64_RAMDISK_STATUS_BYTES + len; i++) {
++		wipe[i] = 0;
++	}
++	if (!valid) {
++		panic("LINUX64: malformed read-only disk status");
++	}
++	return error;
++}
++
+ void
+ linux64_assert_report(const char *file, int line, const char *expr)
+ {
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -90,6 +90,8 @@
+ #include <sys/stat.h>
+ #include <sys/vm.h>
+ #include <sys/uio_internal.h>
++#include <sys/vnode.h>
++#include <sys/kauth.h>
+ #include <libkern/libkern.h>
+ 
+ #include <vm/pmap.h>
+@@ -174,7 +176,7 @@
+ #define mdInited        0x01    /* This device defined */
+ #define mdRO            0x02    /* This device is read-only */
+ #define mdPhys          0x04    /* This device is in physical memory */
+-#define mdHost          0x08    /* LINUX64 (xnulinux): backed by a host file, I/O through the host */
++#define mdHost          0x08    /* immutable host-backed disk, no RAM address */
+ 
+ int mdevBMajor = -1;
+ int mdevCMajor = -1;
+@@ -185,31 +187,86 @@
+ void            mdevremoveall(void);
+ dev_t           mdevadd_host(void);
+ 
+-/*
+- * LINUX64 (xnulinux): a hosted XNU's disk backed by a host file. Stage 995 returns its size in bytes (0: none),
+- * stage 994 moves bytes between it and a wired kernel buffer (returns the count or -errno).
+- */
+-struct mdev_host_req { uint64_t write, off, len; void *buf; long result; };	/* the hook itself must return 0 */
+-
+-static long
+-mdev_host_call(unsigned long stage, unsigned long arg)
+-{
+-	/* SysV upcall: rdi = call/stage, rsi = arg, rdx = 0, rax = hook. */
+-	return (long)linux64_call2((enum linux64_call)stage, arg, 0);
+-}
++/* Hosted disk status codes are explicitly part of the bounded ABI. */
++_Static_assert(LINUX64_RAMDISK_ENXIO == ENXIO && LINUX64_RAMDISK_EINVAL == EINVAL,
++    "Linux64 disk status codes");
+ 
+ static int
+-mdev_host_io(int write, uint64_t off, void *buf, uint64_t len)
+-{
+-	struct mdev_host_req q = { .write = (uint64_t)write, .off = off, .len = len, .buf = buf, .result = -EIO };
+-	long r;
+-	mdev_host_call(994, (unsigned long)&q);
+-	r = q.result;
+-	if (r < 0) {
+-		return (int)-r;
+-	}
+-	return (uint64_t)r == len ? 0 : EIO;
+-}
++mdev_host_read(uint64_t off, void *buf, uint32_t len, uint32_t *done)
++{
++	unsigned char *dst = buf;
++	uint32_t n;
++	int error;
++
++	*done = 0;
++	if (len == 0) {
++		return 0;
++	}
++	if (buf == NULL || len > UINT64_MAX - off || len > __UINTPTR_MAX__ - (uintptr_t)buf) {
++		return EINVAL;
++	}
++	while (*done < len) {
++		n = MIN(len - *done, LINUX64_RAMDISK_MAX_READ);
++		error = linux64_ramdisk_read(off + *done, dst + *done, n);
++		if (error) {
++			return error;
++		}
++		*done += n;
++	}
++	return 0;
++}
++
++/* The block driver never forwards writes or an unchecked guest buffer.
++ * Preserve original b_count; a short EOF read or later bounded I/O error
++ * leaves exactly the untransferred bytes in b_resid. */
++static void
++mdev_host_strategy(struct buf *bp, int devid)
++{
++	uint32_t count = buf_count(bp), amount, done = 0;
++	uint64_t end = (uint64_t)mdev[devid].mdSize << 12;
++	daddr64_t block = buf_blkno(bp);
++	int sec = mdev[devid].mdSecsize;
++	uint64_t off;
++	caddr_t addr;
++	int error = 0, unmap_error;
++
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto finish;
++	}
++	if (block < 0 || sec < DEV_BSIZE || sec > 4096 ||
++	    (sec & (sec - 1)) != 0 || end % (uint64_t)sec != 0 ||
++	    (uint64_t)block > UINT64_MAX / (uint64_t)sec) {
++		error = EINVAL;
++		goto finish;
++	}
++	off = (uint64_t)block * (uint64_t)sec;
++	if (off > end) {
++		error = EINVAL;
++		goto finish;
++	}
++	if (off == end || count == 0) {
++		goto finish;
++	}
++	amount = (uint32_t)MIN((uint64_t)count, end - off);
++	error = buf_map(bp, &addr);
++	if (error) {
++		goto finish;
++	}
++	error = mdev_host_read(off, addr, amount, &done);
++	unmap_error = buf_unmap(bp);
++	if (!error && unmap_error) {
++		error = unmap_error;
++	}
++finish:
++	buf_setresid(bp, count - done);
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
+ int             mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+ 
+ static  int
+@@ -228,6 +285,12 @@
+ 
+ 	if (devid >= NB_MAX_MDEVICES || devid < 0) {
+ 		return ENXIO;                                                                 /* Not valid */
++	}
++	if (mdev[devid].mdFlags & mdHost) {
++		if (!(mdev[devid].mdFlags & mdInited)) {
++			return ENXIO;
++		}
++		return (flags & FWRITE) ? EROFS : 0;
+ 	}
+ 	if ((flags & FWRITE) && (mdev[devid].mdFlags & mdRO)) {
+ 		return EACCES;                                                /* Currently mounted RO */
+@@ -258,28 +321,25 @@
+ 	if (uio_resid(uio) < 0) {
+ 		return EINVAL;
+ 	}
+-	if (mdev[devid].mdFlags & mdHost) {                      /* LINUX64 (xnulinux): host-file disk, through a bounce buffer */
++	if (mdev[devid].mdFlags & mdHost) {
+ 		uint64_t end = (uint64_t)mdev[devid].mdSize << 12;
+-		int write = (uio_rw(uio) == UIO_WRITE);
+-		char *bounce = kalloc_data(65536, Z_WAITOK);
+-		status = bounce ? 0 : ENOMEM;
++		unsigned char bounce[LINUX64_RAMDISK_MAX_READ];
++		volatile unsigned char *wipe = bounce;
++
++		if (uio_rw(uio) != UIO_READ) {
++			return EROFS;
++		}
++		status = 0;
+ 		while (!status && uio_resid(uio) > 0 && (uint64_t)uio->uio_offset < end) {
+ 			uint64_t off = (uint64_t)uio->uio_offset;
+-			count = (int)MIN((uint64_t)uio_resid(uio), MIN(65536ULL, end - off));
+-			if (write) {
+-				status = uiomove(bounce, count, uio);
+-				if (!status) {
+-					status = mdev_host_io(1, off, bounce, count);
+-				}
+-			} else {
+-				status = mdev_host_io(0, off, bounce, count);
+-				if (!status) {
+-					status = uiomove(bounce, count, uio);
+-				}
++			count = (int)MIN((uint64_t)uio_resid(uio), MIN((uint64_t)sizeof(bounce), end - off));
++			status = linux64_ramdisk_read(off, bounce, (unsigned int)count);
++			if (!status) {
++				status = uiomove((char *)bounce, count, uio);
+ 			}
+ 		}
+-		if (bounce) {
+-			kfree_data(bounce, 65536);
++		for (unsigned int i = 0; i < sizeof(bounce); i++) {
++			wipe[i] = 0;
+ 		}
+ 		return status;
+ 	}
+@@ -321,9 +381,23 @@
+ 
+ 	devid = minor(buf_device(bp));                                                  /* Get minor device number */
+ 
+-	if ((mdev[devid].mdFlags & mdInited) == 0) {            /* Have we actually been defined yet? */
++	if (devid >= NB_MAX_MDEVICES || devid < 0) {
++		buf_setresid(bp, buf_count(bp));
+ 		buf_seterror(bp, ENXIO);
+ 		buf_biodone(bp);
++		return;
++	}
++	if ((mdev[devid].mdFlags & mdInited) == 0) {            /* Have we actually been defined yet? */
++		if (mdev[devid].mdFlags & mdHost) {
++			buf_setresid(bp, buf_count(bp));
++		}
++		buf_seterror(bp, ENXIO);
++		buf_biodone(bp);
++		return;
++	}
++
++	if (mdev[devid].mdFlags & mdHost) {
++		mdev_host_strategy(bp, devid);
+ 		return;
+ 	}
+ 
+@@ -355,17 +429,6 @@
+ 		panic("ramstrategy: buf_map failed");
+ 	}
+ 
+-	if (mdev[devid].mdFlags & mdHost) {                      /* LINUX64 (xnulinux): host-file disk */
+-		int err = mdev_host_io(!(buf_flags(bp) & B_READ), blkoff, (void *)vaddr, buf_count(bp));
+-		buf_unmap(bp);
+-		if (err) {
+-			buf_seterror(bp, err);
+-		} else {
+-			buf_setresid(bp, 0);
+-		}
+-		buf_biodone(bp);
+-		return;
+-	}
+ 
+ 	fvaddr = (mdev[devid].mdBase << 12) + blkoff;           /* Point to offset into ram disk */
+ 
+@@ -455,6 +518,9 @@
+ 	if (devid >= NB_MAX_MDEVICES || devid < 0) {
+ 		return ENXIO;                                                                 /* Not valid */
+ 	}
++	if ((mdev[devid].mdFlags & (mdHost | mdInited)) == mdHost) {
++		return ENXIO;
++	}
+ 	error = proc_suser(p);                  /* Are we superman? */
+ 	if (error) {
+ 		return error;                                                         /* Nope... */
+@@ -469,7 +535,7 @@
+ 		break;
+ 
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = 32;
++		*o = (mdev[devid].mdFlags & mdHost) ? 0 : 32;
+ 		break;
+ 
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+@@ -477,7 +543,7 @@
+ 		break;
+ 
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+-		*o = 32;
++		*o = (mdev[devid].mdFlags & mdHost) ? 0 : 32;
+ 		break;
+ 
+ 	case DKIOCGETBLOCKSIZE:
+@@ -491,11 +557,16 @@
+ 		if (*f < DEV_BSIZE) {
+ 			return EINVAL;                                /* Too short? */
+ 		}
++		if ((mdev[devid].mdFlags & mdHost) &&
++		    (*f > 4096 || (*f & (*f - 1)) != 0 ||
++		    ((uint64_t)mdev[devid].mdSize << 12) % *f != 0)) {
++			return EINVAL;
++		}
+ 		mdev[devid].mdSecsize = *f;                                             /* set the new block size */
+ 		break;
+ 
+ 	case DKIOCISWRITABLE:
+-		*f = 1;
++		*f = (mdev[devid].mdFlags & mdHost) ? 0 : 1;
+ 		break;
+ 
+ 	case DKIOCGETBLOCKCOUNT:
+@@ -516,6 +587,10 @@
+ 		if (!(mdev[devid].mdFlags & mdInited)) {
+ 			return ENXIO;
+ 		}
++		if (mdev[devid].mdFlags & mdHost) {
++			bzero(memdev_info, sizeof(*memdev_info));
++			return ENOTTY; /* no memory backing or fake PFN to export */
++		}
+ 		memdev_info->mi_mdev = TRUE;
+ 		memdev_info->mi_phys = (mdev[devid].mdFlags & mdPhys) ? TRUE : FALSE;
+ 		memdev_info->mi_base = (uint32_t)mdev[devid].mdBase;
+@@ -699,10 +774,14 @@
+ 
+ #endif /* CONFIG_MEMDEV_INSECURE */
+ 
+-dev_t
+-mdevadd(int devid, uint64_t base, unsigned int size, int phys)
++static dev_t
++mdevadd_internal(int devid, uint64_t base, unsigned int size, int phys, boolean_t host)
+ {
+ 	int i;
++
++	if (host && (base != 0 || size == 0 || phys)) {
++		return -1;
++	}
+ 
+ 	if (devid < 0) {
+ 		devid = -1;
+@@ -713,6 +792,9 @@
+ 				}
+ 				continue;                                                               /* Skip check */
+ 			}
++			if (host || (mdev[i].mdFlags & mdHost)) {
++				continue; /* host devices have no overlapping memory span */
++			}
+ 			if (!(((base + size - 1) < mdev[i].mdBase) || ((mdev[i].mdBase + mdev[i].mdSize - 1) < base))) { /* Is there any overlap? */
+ 				panic("mdevadd: attempt to add overlapping memory device at %016llX-%016llX", mdev[i].mdBase, mdev[i].mdBase + mdev[i].mdSize - 1);
+ 			}
+@@ -745,11 +827,22 @@
+ 		}
+ 	}
+ 
++	/* The host slot is visibly read-only before either devfs node appears;
++	 * all I/O paths reject it until both nodes have been registered. */
++	if (host) {
++		mdev[devid].mdBase = 0;
++		mdev[devid].mdSize = size;
++		mdev[devid].mdSecsize = DEV_BSIZE;
++		mdev[devid].mdFlags = mdHost | mdRO;
++	}
+ 	mdev[devid].mdBDev = makedev(mdevBMajor, devid);        /* Get the device number */
+ 	mdev[devid].mdbdevb = devfs_make_node(mdev[devid].mdBDev, DEVFS_BLOCK,  /* Make the node */
+ 	    UID_ROOT, GID_OPERATOR,
+-	    0600, "md%d", devid);
++	    host ? 0400 : 0600, "md%d", devid);
+ 	if (mdev[devid].mdbdevb == NULL) {                                      /* Did we make one? */
++		if (host) {
++			bzero(&mdev[devid], sizeof(mdev[devid]));
++		}
+ 		printf("mdevadd: devfs_make_node for block failed!\n");
+ 		return -1;                                                                              /* Nope... */
+ 	}
+@@ -757,8 +850,12 @@
+ 	mdev[devid].mdCDev = makedev(mdevCMajor, devid);        /* Get the device number */
+ 	mdev[devid].mdcdevb = devfs_make_node(mdev[devid].mdCDev, DEVFS_CHAR,           /* Make the node */
+ 	    UID_ROOT, GID_OPERATOR,
+-	    0600, "rmd%d", devid);
++	    host ? 0400 : 0600, "rmd%d", devid);
+ 	if (mdev[devid].mdcdevb == NULL) {                                      /* Did we make one? */
++		if (host) {
++			devfs_remove(mdev[devid].mdbdevb);
++			bzero(&mdev[devid], sizeof(mdev[devid]));
++		}
+ 		printf("mdevadd: devfs_make_node for character failed!\n");
+ 		return -1;                                                                              /* Nope... */
+ 	}
+@@ -770,40 +867,117 @@
+ 		mdev[devid].mdFlags |= mdPhys;                          /* Show that we are in physical memory */
+ 	}
+ 	mdev[devid].mdFlags |= mdInited;                                        /* Show we are all set up */
+-	printf("Added memory device md%x/rmd%x (%08X/%08X) at %016llX for %016llX\n",
+-	    devid, devid, mdev[devid].mdBDev, mdev[devid].mdCDev, base << 12, (uint64_t)size << 12);
++	if (host) {
++		printf("Added read-only host device md%x/rmd%x (%08X/%08X), %llu bytes\n",
++		    devid, devid, mdev[devid].mdBDev, mdev[devid].mdCDev, (uint64_t)size << 12);
++	} else {
++		printf("Added memory device md%x/rmd%x (%08X/%08X) at %016llX for %016llX\n",
++		    devid, devid, mdev[devid].mdBDev, mdev[devid].mdCDev, base << 12, (uint64_t)size << 12);
++	}
+ 	return mdev[devid].mdBDev;
+ }
+ 
+ 
+-/* LINUX64 (xnulinux): add the host-file disk (if the host has one) as the first free md unit. */
++dev_t
++mdevadd(int devid, uint64_t base, unsigned int size, int phys)
++{
++	return mdevadd_internal(devid, base, size, phys, FALSE);
++}
++
++#if DEVELOPMENT
++/* Explicit isolated smoke fixture ONLY. The host checks a generated 64KiB
++ * pattern before presenting it; this test independently reads its first and
++ * last sectors through actual bdevvp/specfs/buffer-cache strategy and checks
++ * every byte. No filesystem, real user disk, or synthetic success is used. */
++static void
++mdev_smoke_verify(dev_t dev, uint64_t size)
++{
++	vnode_t vp = NULLVP;
++	buf_t bp = NULL;
++	const uint32_t fixture_size = 65536;
++	const daddr64_t sectors[] = { 0, (fixture_size / DEV_BSIZE) - 1 };
++	int error, close_error;
++
++	if (size != fixture_size || minor(dev) != 0 || mdevlookup(0) != dev) {
++		panic("LINUX64 smoke disk: unexpected geometry or md unit");
++	}
++	error = bdevvp(dev, &vp);
++	if (error || vp == NULLVP) {
++		panic("LINUX64 smoke disk: native bdevvp failed");
++	}
++	for (unsigned int i = 0; i < sizeof(sectors) / sizeof(sectors[0]); i++) {
++		error = buf_meta_bread(vp, sectors[i], DEV_BSIZE, NOCRED, &bp);
++		if (!error && (bp == NULL || buf_count(bp) != DEV_BSIZE ||
++		    buf_resid(bp) != 0 || buf_error(bp) != 0 || buf_dataptr(bp) == 0)) {
++			error = EIO;
++		}
++		if (!error) {
++			const unsigned char *data = (const unsigned char *)buf_dataptr(bp);
++			for (unsigned int j = 0; j < DEV_BSIZE; j++) {
++				uint32_t offset = (uint32_t)sectors[i] * DEV_BSIZE + j;
++				unsigned char expected = (unsigned char)((offset * 37u + (offset >> 9) * 11u + 0x5au) & 0xffu);
++				if (data[j] != expected) {
++					error = EIO;
++					break;
++				}
++			}
++		}
++		if (bp != NULL) {
++			buf_markinvalid(bp);
++			buf_brelse(bp);
++			bp = NULL;
++		}
++		if (error) {
++			break;
++		}
++	}
++	/* bdevvp opens FREAD and holds both a usecount and an iocount.
++	 * vnode_close drops both and issues the corresponding close. */
++	close_error = vnode_close(vp, FREAD, vfs_context_kernel());
++	if (error || close_error) {
++		panic("LINUX64 smoke disk: native sector proof failed (%d, %d)", error, close_error);
++	}
++	printf("LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)\n");
++}
++#endif
++
++/* Discover the one explicitly provided immutable host disk, if any. */
+ dev_t
+ mdevadd_host(void)
+ {
+-	uint64_t size = 0;
+-	long bytes;
++	uint64_t bytes;
+ 	dev_t dev;
+-	int i;
++#if DEVELOPMENT
++	boolean_t smoke;
++#endif
+ 
+ 	if (!linux64_hook) {
+ 		return -1;
+ 	}
+-	mdev_host_call(995, (unsigned long)&size);
+-	bytes = (long)size;
+-	if (bytes < 4096) {
++#if DEVELOPMENT
++	smoke = PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0);
++#endif
++	bytes = linux64_ramdisk_size();
++	if (bytes == 0) {
++#if DEVELOPMENT
++		if (smoke) {
++			panic("LINUX64 smoke disk: no backing fixture");
++		}
++#endif
+ 		return -1;
+ 	}
+-	/* a page-number range no RAM disk can overlap: the host disk has no memory behind it */
+-	dev = mdevadd(-1, 1ULL << 40, (unsigned int)((uint64_t)bytes >> 12), 0);
+-	if (dev == (dev_t)-1) {
+-		return dev;
+-	}
+-	for (i = 0; i < NB_MAX_MDEVICES; i++) {
+-		if ((mdev[i].mdFlags & mdInited) && mdev[i].mdBDev == dev) {
+-			mdev[i].mdFlags |= mdHost;
+-		}
+-	}
+-	printf("LINUX64: md%x is the host disk (%ld bytes)\n", minor(dev), bytes);
++	if ((bytes & 4095) != 0 || (bytes >> 12) > UINT32_MAX) {
++		panic("LINUX64: invalid read-only host disk size");
++	}
++	dev = mdevadd_internal(-1, 0, (unsigned int)(bytes >> 12), 0, TRUE);
++#if DEVELOPMENT
++	if (smoke) {
++		if (dev == (dev_t)-1) {
++			panic("LINUX64 smoke disk: native registration failed");
++		}
++		mdev_smoke_verify(dev, bytes);
++	}
++#endif
+ 	return dev;
+ }
+ 
+@@ -858,6 +1032,11 @@
+ 		return -1;
+ 	}
+ 
++	if (mdev[devid].mdFlags & mdHost) {
++		*base = 0;
++		*size = 0;
++		return -1;
++	}
+ 	*base = mdev[devid].mdBase << 12;
+ 	*size = (uint64_t)mdev[devid].mdSize << 12;
+ 
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -78,7 +78,6 @@
+  */
+ 
+ #include <sys/param.h>
+-#include <linux64/linux64.h>
+ #include <sys/systm.h>
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+@@ -1145,14 +1144,7 @@
+ 
+ 	mp->mnt_vtable = vfsp;
+ 	mp->mnt_op = vfsp->vfc_vfsops;
+-	{
+-		/*
+-		 * LINUX64 (xnulinux): a hosted HFS+ root (the host-file disk) mounts read-write; nothing here runs the boot
+-		 * tasks that would remount it (logd traps on EROFS writing /private/var/db/diagnostics). APFS refuses a
+-		 * writable root at mountroot ("can't mount root filesystem writeable"): an APFS root mounts read-only, as on a Mac.
+-		 */
+-		mp->mnt_flag = (linux64_hook && strcmp(vfsp->vfc_name, "hfs") == 0 ? 0 : MNT_RDONLY) | MNT_ROOTFS;
+-	}
++	mp->mnt_flag = MNT_RDONLY | MNT_ROOTFS;
+ 	mp->mnt_vnodecovered = NULLVP;
+ 	//mp->mnt_stat.f_type = vfsp->vfc_typenum;
+ 	mp->mnt_flag |= vfsp->vfc_flags & MNT_VISFLAGMASK;

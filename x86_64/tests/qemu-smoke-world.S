@@ -321,6 +321,97 @@ smoke_entry:
 	xorl %edx, %edx
 	call *hook(%rip)
 	CHECK_COOPERATIVE_RETURN
+#ifdef SMOKE_DISK_TEST
+	/* Request the immutable generated media's real size, or exact absence.
+	 * Never provide any pointer to the host. The completion token covers
+	 * the entire response (status plus data for reads). */
+	call .Lfill_reply_sentinel
+	movl $995, %edi
+	movl $8, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	call .Lcheck_reply_canaries
+	movabsq $0x3e300000008, %rax
+	cmpq %rax, (%rdi)
+	jne failed
+#ifdef SMOKE_DISK_PRESENT
+	cmpq $65536, 8(%rdi)
+#else
+	cmpq $0, 8(%rdi)
+#endif
+	jne failed
+	movq $0, 8(%rdi)
+	movq $0, (%rdi)
+	addq $16, %rdi
+	movl $4080, %ecx
+	movb $0xa5, %al
+	cld
+	repe scasb
+	jne failed
+	leaq .Ldisk_cases(%rip), %rax
+	movq %rax, kat_cursor(%rip) /* AES finished; reuse private cursor */
+.Ldisk_next:
+	call .Lfill_reply_sentinel
+	movq kat_cursor(%rip), %r8
+	movq (%r8), %rsi
+	movl 8(%r8), %edx
+	movl $994, %edi
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	call .Lcheck_reply_canaries
+	movq kat_cursor(%rip), %r8
+	movl 8(%r8), %ecx
+	movabsq $0x3e200000000, %rax
+	leaq 8(%rcx), %rdx
+	orq %rdx, %rax
+	cmpq %rax, (%rdi)
+	jne failed
+	movslq 12(%r8), %r10
+	cmpq %r10, 8(%rdi)
+	jne failed
+	movq (%r8), %r9
+	addq $16, %rdi
+.Ldisk_compare:
+	xorl %eax, %eax
+	testq %r10, %r10
+	jnz .Ldisk_compare_byte /* error response data must be zero */
+	/* Compute the known public pattern for every actual read byte,
+	 * including the last sector and a crossing of a sector boundary. */
+	imull $37, %r9d, %eax
+	movl %r9d, %edx
+	shrl $9, %edx
+	imull $11, %edx, %edx
+	leal 0x5a(%rax,%rdx), %eax
+.Ldisk_compare_byte:
+	cmpb %al, (%rdi)
+	jne failed
+	movb $0, (%rdi)
+	incq %rdi
+	incq %r9
+	decl %ecx
+	jnz .Ldisk_compare
+	movl $4080, %ecx
+	subl 8(%r8), %ecx
+	movb $0xa5, %al
+	repe scasb /* exact untouched unused tail */
+	jne failed
+	movabsq $0xffffff8000202000, %rdi
+	movq $0, 8(%rdi)
+	movq $0, (%rdi)
+	addq $16, %r8
+	leaq .Ldisk_cases_end(%rip), %rax
+	cmpq %rax, %r8
+	je .Ldisk_done
+	movq %r8, kat_cursor(%rip)
+	jmp .Ldisk_next
+.Ldisk_done:
+	movl $1001, %edi
+	movl $0x58530b, %esi /* exact synthetic disk size, data/status and guards */
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+#endif
 	/* Scalar LOG_WORD framing: pack bytes in little-endian order, pass
 	 * exact byte count, then explicitly FLUSH the partial line. No
 	 * guest string pointer; each call must restore the cloned CR3. */
@@ -384,7 +475,7 @@ smoke_entry:
 	CHECK_PRIVATE_STACK
 #endif
 	CHECK_BOOT_DESCRIPTORS
-#if defined(SMOKE_RNG_INVALID) || defined(SMOKE_CLOCK_INVALID) || defined(SMOKE_AES_INVALID)
+#if defined(SMOKE_RNG_INVALID) || defined(SMOKE_CLOCK_INVALID) || defined(SMOKE_AES_INVALID) || defined(SMOKE_DISK_INVALID)
 	/* Rejected requests must abort this foreign world before resuming.
 	 * Run this only after all positive checks. A return is a failure. */
 	movl $1001, %edi
@@ -400,6 +491,10 @@ smoke_entry:
 	movl $812, %edi
 	movl $15, %esi /* malformed timespec length */
 	xorl %edx, %edx
+#elif defined(SMOKE_DISK_INVALID)
+	movl $994, %edi
+	xorl %esi, %esi
+	movl $513, %edx /* one byte beyond the bounded read */
 #else
 	movl $845, %edi
 	movl $16, %esi
@@ -609,6 +704,31 @@ smoke_build_root:
 	ret
 	.size smoke_build_root, . - smoke_build_root
 
+#ifdef SMOKE_DISK_TEST
+	/* Offset, request bytes, signed expected status. No paths or host
+	 * pointers. On errors a verified token with data zeros is required. */
+.Ldisk_cases:
+#ifdef SMOKE_DISK_PRESENT
+	.quad 0
+	.long 512, 0
+	.quad 65024
+	.long 512, 0
+	.quad 511
+	.long 3, 0
+	.quad 65536
+	.long 1, -22
+	.quad 65535
+	.long 2, -22
+	.quad -1
+	.long 1, -22
+#else
+	.quad 0
+	.long 512, -6
+	.quad -1
+	.long 1, -6
+#endif
+.Ldisk_cases_end:
+#endif
 success_text:
 	.asciz "XNUSMOKE synthetic abort after two tags"
 failure_text:

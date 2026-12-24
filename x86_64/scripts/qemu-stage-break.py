@@ -26,6 +26,19 @@ MARKERS = {
     "XNUSTAGE:WRONG_RIP": False,
     "XNUSTAGE:EXPECTATION_FAILED": False,
 }
+RAMDISK_SYMBOL = "_vfs_mountroot"
+RAMDISK_FILE = "lib/firmware/xnulinux-smoke-ramdisk.bin"
+RAMDISK_MARKER = "xnulinux-smoke-ramdisk"
+RAMDISK_ENTRIES = {"dev", "proc", "sys", "home", "home/spotlight", "dev/console", "init",
+    "xnulinux-smoke-initramfs", "fki_x86.ko", "xnu_x86.ko", "lib", "lib/firmware",
+    "lib/firmware/xnulinux-hosted-real.kernel", "xnulinux-smoke-real", RAMDISK_FILE, RAMDISK_MARKER}
+SECTOR_PROOF = "xnu log: LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)"
+ROOT_SELECTION = re.compile(r"^xnu log: BSD root: md0, major ([0-9]{1,3}), minor 0$")
+RAMDISK_FAILURE = re.compile(r"(?i)(?:\bLINUX64: unhandled\b|\bxnu(?::| log:)\s*panic:|"
+    r"Kernel panic - not syncing:|LINUX64 smoke disk: .*failed|bounded (?:AES|RANDOM|WALLCLOCK|RAMDISK) rejected|"
+    r"real_file_relay_capped|XNUSMOKE:REAL_LOAD_RETURN|xnu86: vstart returned\s+(?:-|[1-9])|"
+    r"setconf: IOFindBSDRoot returned an error|Still waiting for root device|\bTriple fault\b)")
+
 
 def require(ok, why):
     if not ok:
@@ -78,7 +91,95 @@ def parse_read(spec, symbols, width):
             f"unsafe observation range: {spec}")
     return (spec, addr, width, count)
 
-def gdb_commands(sock, addr, expectations, reads=()):
+def select_stage_mode(ramdisk_fixture, symbol):
+    """The only opt-in disk mode is a pre-mount hardware stop."""
+    if ramdisk_fixture:
+        require(symbol is None or symbol == RAMDISK_SYMBOL,
+                "--ramdisk-fixture requires the pre-mount _vfs_mountroot breakpoint")
+        return "--real-ramdisk", RAMDISK_SYMBOL
+    return "--real", symbol or "_i386_vm_init"
+
+
+def check_ramdisk_initramfs(path, expected):
+    """Check exact names and original generated read-only bytes; no host
+    disk path, extraction or block-device access. Re-hash archived XNU."""
+    size = path.stat().st_size
+    require(0 < size <= 256 * 1024 * 1024, "bad ramdisk initramfs size")
+    found = set()
+    firmware_sha = fixture_sha = None
+    pattern = bytes((i*37 + (i >> 9)*11 + 0x5a) & 255 for i in range(65536))
+    with path.open("rb") as f:
+        def pad():
+            count = (-f.tell()) & 3
+            require(f.read(count) == bytes(count), "invalid cpio padding")
+        while True:
+            h = f.read(110)
+            require(len(h) == 110 and h[:6] == b"070701" and re.fullmatch(rb"[0-9a-fA-F]{104}", h[6:]),
+                    "invalid cpio header")
+            fields = [int(h[i:i+8], 16) for i in range(6,110,8)]
+            mode, n, namesize = fields[1], fields[6], fields[11]
+            require(1 <= namesize <= 512 and n <= size, "invalid cpio sizes")
+            name = f.read(namesize)
+            require(len(name)==namesize and name[-1:]==b"\0" and b"\0" not in name[:-1], "invalid cpio name")
+            name=name[:-1].decode("ascii")
+            pad()
+            require(n <= size - f.tell(), "cpio payload outside archive")
+            if name == "TRAILER!!!":
+                require(n==0 and found==RAMDISK_ENTRIES and firmware_sha==expected and fixture_sha is not None,
+                        "missing fixture, unexpected archive content, or kernel SHA mismatch")
+                require(not any(f.read()), "extra data after cpio trailer")
+                return {"entries": sorted(found), "size": len(pattern), "sha256": fixture_sha}
+            require(name in RAMDISK_ENTRIES and name not in found, f"unexpected/duplicate fixture archive entry: {name}")
+            found.add(name)
+            if name == RAMDISK_FILE:
+                require(mode & 0o170000 == 0o100000 and mode & 0o222 == 0 and n == len(pattern),
+                        "fixture is not exact read-only regular 64KiB payload")
+                payload=f.read(n)
+                require(payload == pattern, "ramdisk fixture pattern mismatch")
+                fixture_sha=hashlib.sha256(payload).hexdigest()
+            elif name == RAMDISK_MARKER:
+                require(mode & 0o170000 == 0o100000 and mode & 0o222 == 0 and n == 0, "bad explicit ramdisk marker")
+            elif name == "lib/firmware/xnulinux-hosted-real.kernel":
+                require(mode & 0o170000 == 0o100000,"hosted kernel is not an archive regular file")
+                digest=hashlib.sha256()
+                while n:
+                    chunk=f.read(min(n,1024*1024))
+                    require(chunk,"truncated hosted kernel archive entry")
+                    digest.update(chunk); n-=len(chunk)
+                firmware_sha=digest.hexdigest()
+            else:
+                f.seek(n,os.SEEK_CUR)
+            pad()
+
+
+def ramdisk_stage_evidence(serial_text, debugger_text):
+    """Fail closed if any sector proof/root selection evidence is absent.
+    A successful result explicitly means the root device is selected but
+    vfs_mountroot has not executed; asynchronous missing logs are incomplete,
+    never grounds to resume the mount."""
+    lines=serial_text.splitlines()
+    require(not any(RAMDISK_FAILURE.search(line) or re.search(r"\bdropped=[1-9][0-9]*\s*$",line) for line in lines),
+            "guest failure, contradictory root state or dropped trace in ramdisk stage")
+    begin=[i for i,line in enumerate(lines) if line=="XNUSMOKE:REAL_DISK_FIXTURE_BEGIN"]
+    proof=[i for i,line in enumerate(lines) if line==SECTOR_PROOF]
+    roots=[(i,ROOT_SELECTION.fullmatch(line)) for i,line in enumerate(lines) if ROOT_SELECTION.fullmatch(line)]
+    require(len(begin)==len(proof)==len(roots)==1 and begin[0] < proof[0] < roots[0][0],
+            "missing/duplicate/out-of-order fixture, sector proof or native md0 selection marker")
+    major=int(roots[0][1].group(1))
+    require(0 < major < 255, "invalid native md0 device major")
+    any_roots=[line for line in lines if line.startswith("xnu log: BSD root:")]
+    require(len(any_roots)==1, "contradictory alternative BSD root selection")
+    # These are explicit numeric observations emitted at the proven hardware
+    # breakpoint, not a string inferred from mutable log text alone.
+    devs=re.findall(r"^XNUSTAGE:RAMDISK_ROOTDEV 0x([0-9a-fA-F]{8})$",debugger_text,re.M)
+    vnodes=re.findall(r"^XNUSTAGE:RAMDISK_ROOTVNODE 0x([0-9a-fA-F]{16})$",debugger_text,re.M)
+    require(len(devs)==len(vnodes)==1 and int(devs[0],16)==major<<24 and int(vnodes[0],16)==0,
+            "guest rootdev/rootvnode observation contradicts native md0 selection/pre-mount state")
+    return {"sector_proof_bytes":1024,"root":"md0","major":major,"minor":0,
+            "rootdev":int(devs[0],16),"rootvnode":0,"before_mount":True}
+
+
+def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None):
     # No quit/detach/continue after the breakpoint! The orchestration process
     # holds stdin open and destroys the VM over QMP before releasing GDB.
     require(re.fullmatch(r"/tmp/[A-Za-z0-9_/.-]+", str(sock)), "unsafe UNIX socket path")
@@ -93,6 +194,13 @@ def gdb_commands(sock, addr, expectations, reads=()):
     for spec, a, v in expectations:
         lines += [f"  x/wx 0x{a:x}", f"  if *(unsigned int*)0x{a:x} != {v}",
                   "    set $xnustage_ok = 0", "  end"]
+    if ramdisk is not None:
+        dev, vnode = ramdisk
+        require(BASE <= dev <= END-4 and dev%4==0 and BASE<=vnode<=END-8 and vnode%8==0,
+                "invalid guest ramdisk observation addresses")
+        lines += ["  if $cs != 8", "    set $xnustage_ok = 0", "  end",
+                  f'  printf "XNUSTAGE:RAMDISK_ROOTDEV 0x%08x\\n", *(unsigned int*)0x{dev:x}',
+                  f'  printf "XNUSTAGE:RAMDISK_ROOTVNODE 0x%016llx\\n", *(unsigned long long*)0x{vnode:x}']
     lines += ["  if $xnustage_ok", r"    echo \nXNUSTAGE:BREAKPOINT_REACHED\n",
               "  else", r"    echo \nXNUSTAGE:EXPECTATION_FAILED\n", "  end", "end"]
     return "\n".join(lines) + "\n"
@@ -225,7 +333,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="validate inputs/symbols only; no VM or compilation")
     parser.add_argument("--trace", action="store_true", help="optional interrupt/guest-error trace (64 MiB child file limit)")
-    parser.add_argument("--symbol", default="_i386_vm_init", help="exact XNU text symbol (default stops before VM allocation)")
+    parser.add_argument("--ramdisk-fixture", action="store_true", help="only generated 64KiB read-only RAM disk; stop at _vfs_mountroot before mount")
+    parser.add_argument("--symbol", default=None, help="exact XNU text symbol (default _i386_vm_init; ramdisk requires _vfs_mountroot)")
     parser.add_argument("--expect-u32", action="append", default=[], metavar="SYMBOL[+OFFSET]=VALUE",
                         help="read and compare a guest uint32 while stopped (repeatable)")
     parser.add_argument("--read-u32", action="append", default=[], metavar="SYMBOL[+OFFSET][:COUNT]",
@@ -244,7 +353,8 @@ def main():
     expected = opts.sha256.lower()
     firmware, linux, fki, xnu = [p.resolve(strict=True) for p in (opts.hosted_kernel, opts.linux_bzimage, opts.fki, opts.xnu)]
     env = dict(os.environ, LC_ALL="C", DEBUGINFOD_URLS="")
-    stage_args = ["--real", firmware, expected, linux, fki, xnu]
+    prepare_mode, opts.symbol = select_stage_mode(opts.ramdisk_fixture, opts.symbol)
+    stage_args = [prepare_mode, firmware, expected, linux, fki, xnu]
     check = bounded_command(["bash", HERE/"qemu-smoke.sh", "--check", *stage_args], env, 30)
     print(check, end="", flush=True)
     nm = shutil.which("llvm-nm")
@@ -254,9 +364,13 @@ def main():
     require(sha(firmware) == expected, "hosted kernel SHA changed during symbol lookup")
     addr = resolve(symbols, opts.symbol, True)
     expectations = [parse_expect(spec, symbols) for spec in opts.expect_u32]
+    ramdisk = None
+    if opts.ramdisk_fixture:
+        expectations.append(parse_expect("_rootdevice=0x0030646d", symbols)) # "md0\0" little-endian
+        ramdisk=(parse_read("_rootdev",symbols,4)[1],parse_read("_rootvnode",symbols,8)[1])
     reads = ([parse_read(spec, symbols, 4) for spec in opts.read_u32] +
              [parse_read(spec, symbols, 8) for spec in opts.read_u64])
-    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) <= 4096,
+    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) + (12 if ramdisk else 0) <= 4096,
             "guest observation exceeds 4096 total bytes")
     print(f"Breakpoint: {opts.symbol}=0x{addr:x}", flush=True)
     for spec, a, width, count in reads:
@@ -278,15 +392,18 @@ def main():
     initramfs = Path(matches[0]).resolve(strict=True)
     require(initramfs.is_relative_to(work) and initramfs.is_file(), "initramfs escaped private work dir")
     require(sha(firmware) == expected, "hosted kernel SHA changed before boot")
+    fixture_manifest=check_ramdisk_initramfs(initramfs,expected) if opts.ramdisk_fixture else None
     sock = work/"gdb.sock"
     qmp_path = work/"qmp.sock"
     commands = work/"break.gdb"
-    commands.write_text(gdb_commands(sock, addr, expectations, reads))
+    commands.write_text(gdb_commands(sock, addr, expectations, reads, ramdisk))
     evidence = {"kernel_sha256": expected, "symbol": opts.symbol, "address": hex(addr),
                 "expectations": expectations, "reads": reads}
+    if fixture_manifest is not None:
+        evidence["ramdisk_fixture"]=fixture_manifest
     vm = gdb = qmp = marker = None
     try:
-        stop = time.monotonic() + 120
+        stop = time.monotonic() + (180 if opts.ramdisk_fixture else 120)
         trace_args = ["-d", "int,cpu_reset,guest_errors", "-D", work/"qemu-debug.log"] if opts.trace else []
         with (work/"serial.log").open("wb") as serial:
             vm = spawn(["qemu-system-x86_64", "-no-user-config", "-nodefaults",
@@ -300,6 +417,11 @@ def main():
         wait_socket(qmp_path, vm, stop)
         qmp = QMP(qmp_path)
         require(qmp.command("query-status").get("running") is False, "QEMU not initially paused")
+        if opts.ramdisk_fixture:
+            disks=qmp.command("query-block")
+            require(isinstance(disks,list) and all(isinstance(d,dict) and not d.get("inserted") for d in disks),
+                    "ramdisk fixture must not have QEMU block media")
+            evidence["qmp_block_devices"]=disks
         wait_socket(sock, vm, stop)
         with (work/"gdb-stop.log").open("wb") as gout:
             gdb = spawn(["gdb", "-nx", "-nh", "-q", "-iex", "set auto-load off",
@@ -325,14 +447,24 @@ def main():
         terminate_exact(gdb)
         if gdb is not None and gdb.stdin is not None:
             gdb.stdin.close()
+        if opts.ramdisk_fixture and marker == "XNUSTAGE:BREAKPOINT_REACHED" and "failure" not in evidence:
+            try:
+                evidence["ramdisk_proof"]=ramdisk_stage_evidence((work/"serial.log").read_text(errors="replace"),
+                                                               (work/"gdb-stop.log").read_text(errors="replace"))
+            except (RuntimeError,OSError) as exc:
+                evidence["failure"]=str(exc)
         (work/"result.json").write_text(json.dumps(evidence, indent=2)+"\n")
     passed = (marker == "XNUSTAGE:BREAKPOINT_REACHED" and "failure" not in evidence
               and "cleanup_error" not in evidence
               and evidence.get("status_before_stop", {}).get("running") is False
               and evidence.get("status_after_stop", {}).get("running") is False
               and evidence.get("qemu_exit") == 0)
-    print("PASS: verified hardware breakpoint and powered off while stopped." if passed
-          else "INCOMPLETE: no certified stage stop; inspect evidence.", work)
+    if opts.ramdisk_fixture and passed:
+        require(evidence.get("ramdisk_proof",{}).get("before_mount") is True,"missing pre-mount proof")
+        print("PASS: native md0 first/last sector proof and root selection; stopped before vfs_mountroot, no filesystem mounted.",work)
+    else:
+        print("PASS: verified hardware breakpoint and powered off while stopped." if passed
+              else "INCOMPLETE: no certified stage stop; inspect evidence.", work)
     return 0 if passed else 1
 
 if __name__ == "__main__":

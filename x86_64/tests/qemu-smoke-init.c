@@ -112,8 +112,14 @@ static void run_real(void)
     /* The isolated QEMU guest has a legacy UART; do not make this boot
      * line probe unmapped platform-specific MMIO UART registers. Linux
      * next_arg() recognizes and removes double quotes around the value. */
-    int err = load("/xnu_x86.ko", "image=xnulinux-hosted-real.kernel ram_mb=128 "
-                   "nr_cpus=1 conservative_boot=1 kprintf_probe=0 allow_unhosted=0 boot_line=\"-v mmio_uart=0\"");
+    int smoke_disk = access("/xnulinux-smoke-ramdisk", R_OK) == 0;
+    if (smoke_disk) puts("XNUSMOKE:REAL_DISK_FIXTURE_BEGIN");
+    int err = load("/xnu_x86.ko", smoke_disk ?
+                   "image=xnulinux-hosted-real.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
+                   "kprintf_probe=0 allow_unhosted=0 smoke_ramdisk=1 "
+                   "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-ramdisk\"" :
+                   "image=xnulinux-hosted-real.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
+                   "kprintf_probe=0 allow_unhosted=0 boot_line=\"-v mmio_uart=0\"");
     printf("XNUSMOKE:REAL_LOAD_RETURN errno=%d\n", err);
     /* Let asynchronous logger/observer flush the last records before reset. */
     usleep(600000);
@@ -178,12 +184,19 @@ int main(void)
         int rng_invalid = access("/xnulinux-smoke-world-rng-invalid", R_OK) == 0;
         int clock_invalid = access("/xnulinux-smoke-world-clock-invalid", R_OK) == 0;
         int aes_invalid = access("/xnulinux-smoke-world-aes-invalid", R_OK) == 0;
-        int invalid_count = rng_invalid + clock_invalid + aes_invalid;
+        int disk_invalid = access("/xnulinux-smoke-world-disk-invalid", R_OK) == 0;
+        int disk_test = access("/xnulinux-smoke-world-disk-test", R_OK) == 0;
+        int disk_present = access("/xnulinux-smoke-ramdisk", R_OK) == 0;
+        int invalid_count = rng_invalid + clock_invalid + aes_invalid + disk_invalid;
         if (invalid_count > 1 ||
-            (invalid_count && (!abort_expected || !private_stack))) end_guest(0);
+            (invalid_count && (!abort_expected || !private_stack)) ||
+            (disk_present && !disk_test) || (disk_test && !private_stack) ||
+            (disk_invalid && (!disk_test || !disk_present))) end_guest(0);
         puts("XNUSMOKE:WORLD_BEGIN");
         if (private_stack) puts("XNUSMOKE:PRIVATE_STACK_BEGIN");
-        err = load("/xnu_x86.ko",
+        if (disk_test) puts("XNUSMOKE:DISK_TEST_BEGIN");
+        err = load("/xnu_x86.ko", disk_present ?
+                   "image=xnulinux-smoke-world.kernel ram_mb=128 kprintf_probe=0 smoke_ramdisk=1" :
                    "image=xnulinux-smoke-world.kernel ram_mb=128 kprintf_probe=0");
         printf("XNUSMOKE:WORLD_LOAD_RETURN errno=%d\n", err);
         int present = xnu_module_present();
@@ -213,11 +226,14 @@ int main(void)
                 if (private_stack)
                     ready = ready && strstr(trace, "site tag done a1=0x585300\n") &&
                             strstr(trace, "site tag done a1=0x585303\n");
+                if (disk_test)
+                    ready = ready && strstr(trace, "site tag done a1=0x58530b\n");
                 if (invalid_count)
                     ready = ready && strstr(trace, "site tag done a1=0x585309\n") &&
                             strstr(trace, rng_invalid ? "xnu: bounded RANDOM rejected (-22)\n" :
                                           clock_invalid ? "xnu: bounded WALLCLOCK rejected (-22)\n" :
-                                                          "xnu: bounded AES rejected (-22)\n");
+                                          aes_invalid ? "xnu: bounded AES rejected (-22)\n" :
+                                                        "xnu: bounded RAMDISK rejected (-22)\n");
             }
             if (!ready) usleep(100000);
         }

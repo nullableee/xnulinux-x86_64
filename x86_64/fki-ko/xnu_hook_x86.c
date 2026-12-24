@@ -13,6 +13,7 @@
 #include "fki_log_word.h"
 #include "fki_rng_bounce.h"
 #include "fki_aes_bounce.h"
+#include "fki_disk_bounce.h"
 #include <crypto/aes.h>
 
 #include <linux/kernel.h>
@@ -29,6 +30,9 @@
 #include <linux/jiffies.h>
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
+#include <linux/firmware.h>
+#include <linux/device.h>
+#include <linux/err.h>
 
 MODULE_LICENSE("GPL");
 
@@ -54,6 +58,7 @@ static union {
 		const struct xnu_kernel_tables_snapshot *ledger;
 		uint64_t tables_root;
 		unsigned int desc_stage;
+		const unsigned char *smoke_disk;
 	} state;
 	unsigned char page[PAGE_SIZE];
 } kernel_tables_registration __aligned(PAGE_SIZE);
@@ -140,10 +145,86 @@ static bool kernel_tables_page_private(
 	    page_to_phys(page));
 }
 
+/* Allocate the backing in FKI, not in the mapped loader globals. This runs
+ * only before entry. The one fixed-size firmware request cannot be influenced
+ * by the guest and is bounded even when the file is malformed. The firmware
+ * API borrows our buffer; release its handle before entering the guest.
+ * Keep the exact verified bytes immutable and private for the entire run. */
+static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
+    const unsigned char **out)
+{
+	const struct firmware *fw = NULL;
+	struct device *dev;
+	unsigned char *disk;
+	unsigned int i;
+	int err;
+
+	if (!ledger || !out || ledger->smoke_ramdisk > 1)
+		return -EINVAL;
+	if (!ledger->smoke_ramdisk) {
+		*out = NULL;
+		return 0;
+	}
+	disk = vzalloc(FKI_SMOKE_DISK_BYTES);
+	if (!disk)
+		return -ENOMEM;
+	for (i = 0; i < FKI_SMOKE_DISK_BYTES; i += PAGE_SIZE) {
+		if (!kernel_tables_page_private(ledger, disk + i)) {
+			err = -EACCES;
+			goto fail;
+		}
+	}
+	/* request_firmware_into_buf() uses device-managed firmware state;
+	 * unlike request_firmware(), passing NULL is not supported. Give the
+	 * bounded request a dedicated, fully registered Linux device object.
+	 * It represents no actual disk and never becomes guest-visible. */
+	dev = root_device_register("xnulinux-smoke-ramdisk");
+	if (IS_ERR(dev)) {
+		err = PTR_ERR(dev);
+		goto fail;
+	}
+	if (!dev) {
+		err = -ENODEV;
+		goto fail;
+	}
+	err = request_firmware_into_buf(&fw, FKI_SMOKE_DISK_NAME, dev,
+	    disk, FKI_SMOKE_DISK_BYTES);
+	if (!err) {
+		if (!fw) {
+			err = -ENOEXEC;
+		} else {
+			if (fw->data != disk || !fki_smoke_disk_pattern(disk, fw->size))
+				err = -ENOEXEC;
+			release_firmware(fw);
+		}
+	}
+	/* Release all firmware/device state before publishing backing. The
+	 * allocation is caller-owned and is the only retained reference. */
+	root_device_unregister(dev);
+	if (err)
+		goto fail;
+	if (!fki_smoke_disk_pattern(disk, FKI_SMOKE_DISK_BYTES)) {
+		err = -ENOEXEC;
+		goto fail;
+	}
+	*out = disk;
+	return 0;
+fail:
+	vfree(disk);
+	return err;
+}
+
+static void fki_smoke_disk_close(const unsigned char *disk)
+{
+	vfree(disk);
+}
+
 int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
     const struct xnu_kernel_tables_snapshot *ledger)
 {
 	struct xnu_kernel_tables_snapshot *copy;
+	const unsigned char *disk;
+	int err;
 	_Static_assert(sizeof(*copy) <= PAGE_SIZE, "KERNEL_TABLES ledger size");
 
 	/* Register only before the synchronous, single-BSP run begins, and
@@ -155,6 +236,8 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		WRITE_ONCE(kernel_tables_registration.state.verify, NULL);
 		copy = (void *)READ_ONCE(kernel_tables_registration.state.ledger);
 		WRITE_ONCE(kernel_tables_registration.state.ledger, NULL);
+		disk = READ_ONCE(kernel_tables_registration.state.smoke_disk);
+		WRITE_ONCE(kernel_tables_registration.state.smoke_disk, NULL);
 		kernel_tables_registration.state.tables_root = 0;
 		kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_BOOT;
 		fki_desc_private_reset();
@@ -165,14 +248,16 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		if (copy && fki_rng_bounce_layout_valid(copy))
 			memzero_explicit((unsigned char *)copy->kc_va + copy->rng_offset,
 			    LINUX64_REPLY_PAGE_SIZE);
+		fki_smoke_disk_close(disk);
 		vfree(copy);
 		return 0;
 	}
 	if (!xnu_kernel_tables_layout_valid(ledger) || !ledger->verify_desc ||
-	    !fki_rng_bounce_layout_valid(ledger))
+	    !fki_rng_bounce_layout_valid(ledger) || ledger->smoke_ramdisk > 1)
 		return -EINVAL;
 	if (READ_ONCE(kernel_tables_registration.state.verify) ||
-	    READ_ONCE(kernel_tables_registration.state.ledger))
+	    READ_ONCE(kernel_tables_registration.state.ledger) ||
+	    READ_ONCE(kernel_tables_registration.state.smoke_disk))
 		return -EBUSY;
 	copy = vzalloc(sizeof(*copy));
 	if (!copy)
@@ -185,6 +270,16 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		vfree(copy);
 		return -EACCES;
 	}
+	err = fki_smoke_disk_open(copy, &disk);
+	if (err) {
+		pr_err("xnu: synthetic smoke ramdisk rejected (%d)\n", err);
+		vfree(copy);
+		return err;
+	}
+	if (disk)
+		pr_info("xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n",
+		    FKI_SMOKE_DISK_BYTES);
+	WRITE_ONCE(kernel_tables_registration.state.smoke_disk, disk);
 	fki_desc_private_reset();
 	kernel_tables_registration.state.tables_root = 0;
 	kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_BOOT;
@@ -331,6 +426,30 @@ static long fki_bounded_aes(unsigned long a1, unsigned long a2)
 	if (n > 0)
 		fki_trace_push(trace, min_t(int, n, sizeof(trace) - 1));
 	pr_err("xnu: bounded AES rejected (%d)\n", err);
+	return 1;
+}
+
+/* Read-only synthetic media, never a pathname, host block device or guest
+ * pointer. No file I/O, allocation or backing mutation in a foreign upcall. */
+static long fki_bounded_disk(unsigned long call, unsigned long a1, unsigned long a2)
+{
+	const struct xnu_kernel_tables_snapshot *ledger =
+	    READ_ONCE(kernel_tables_registration.state.ledger);
+	const struct fki_x86_state *capture = fki_desc_last_guest();
+	const unsigned char *disk =
+	    READ_ONCE(kernel_tables_registration.state.smoke_disk);
+	char trace[88];
+	int err, n;
+
+	err = fki_disk_bounce(ledger, capture,
+	    kernel_tables_registration.state.tables_root,
+	    kernel_tables_registration.state.desc_stage, call, a1, a2, disk);
+	if (!err)
+		return 0;
+	n = snprintf(trace, sizeof(trace), "xnu: bounded RAMDISK rejected (%d)\n", err);
+	if (n > 0)
+		fki_trace_push(trace, min_t(int, n, sizeof(trace) - 1));
+	pr_err("xnu: bounded RAMDISK rejected (%d)\n", err);
 	return 1;
 }
 
@@ -498,6 +617,10 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 
 	case LINUX64_CALL_AES_CBC:
 		return fki_bounded_aes(a1, a2);
+
+	case LINUX64_CALL_RAMDISK_SIZE:
+	case LINUX64_CALL_RAMDISK_RW:
+		return fki_bounded_disk(call, a1, a2);
 
 	case LINUX64_CALL_CONSOLE_WRITE: {
 		const char *s = (const char *)(uintptr_t)hx(a1);

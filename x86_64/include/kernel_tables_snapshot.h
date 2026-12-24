@@ -41,6 +41,8 @@ struct xnu_kernel_tables_snapshot {
 	xnu_hook_desc_verify_fn verify_desc;
 	uint64_t rng_offset;
 	xnu_hook_rng_verify_fn verify_rng;
+	/* Loader-only explicit opt-in to a fixed synthetic read-only fixture. */
+	unsigned int smoke_ramdisk;
 };
 
 /* The boot page-table walk is restricted to the KC scratch view inside the

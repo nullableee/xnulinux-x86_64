@@ -44,6 +44,9 @@ static char *boot_line = "-v";
 module_param(boot_line, charp, 0444);
 static int ram_mb = 512;
 module_param(ram_mb, int, 0444);
+static bool smoke_ramdisk;
+module_param(smoke_ramdisk, bool, 0444);
+MODULE_PARM_DESC(smoke_ramdisk, "Opt in to the fixed generated read-only smoke ramdisk fixture");
 static int nr_cpus = 1;
 module_param(nr_cpus, int, 0444);
 static int allow_unhosted;
@@ -183,6 +186,7 @@ static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *d
 	}
 	snapshot->rng_offset = rng_va - img.vmlow;
 	snapshot->verify_rng = xnu_rng_verify_guest;
+	snapshot->smoke_ramdisk = smoke_ramdisk;
 	if (!xnu_desc_layout_valid(snapshot) || !fki_rng_bounce_layout_valid(snapshot) ||
 	    memchr_inv((const char *)mem.kc.va + snapshot->rng_offset, 0,
 	    LINUX64_REPLY_PAGE_SIZE)) {
