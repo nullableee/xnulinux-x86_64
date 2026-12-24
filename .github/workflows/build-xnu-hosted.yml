@@ -18,7 +18,7 @@ jobs:
   kernel:
     name: XNU x86_64 hosted kernel
     # Cross-compile for X86_64 on an ARM64 runner; host tools run natively.
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
 
     steps:
@@ -29,9 +29,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d /Applications/Xcode.app/Contents/Developer ]; then
-            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-          fi
+          # macOS 15 defaults to Xcode 16.4; 26.3 is installed on this image.
+          test -d /Applications/Xcode_26.3.app/Contents/Developer
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
           xcode-select -p
           test "$(uname -m)" = arm64
           case "$(xcrun --sdk macosx --show-sdk-version)" in 26.*) ;; *) echo "Expected macOS 26 SDK" >&2; exit 1 ;; esac
