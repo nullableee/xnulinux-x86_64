@@ -157,6 +157,10 @@ done
 exit 1
 WRAPPER
 chmod 700 "$run/bin/xcrun"
+# doconf is a tcsh script that calls literal `unifdef` (not $(UNIFDEF)).
+# Expose only this already-validated tool via the private PATH; adding the
+# complete Darwin prefix would shadow native host compiler/system tools.
+ln -s -- "$tc/bin/unifdef" "$run/bin/unifdef"
 export PATH="$run/bin:$PATH"
 export MIGCC="$run/bin/darwin-clang" MIGCOM="$migcom" SDKROOT="$sdk"
 {
@@ -169,6 +173,16 @@ export MIGCC="$run/bin/darwin-clang" MIGCOM="$migcom" SDKROOT="$sdk"
 cat "$run/inputs.txt"
 [[ $("$run/bin/xcrun" --sdk "$sdk" --show-sdk-version) == "$version" ]] || fail 'SDK resolver mismatch.'
 [[ $("$run/bin/xcrun" --sdk "$sdk" --find migcom) == "$migcom" ]] || fail 'MIG resolver mismatch.'
+# Verify the actual text-mode preprocessor operation used by doconf, including
+# its successful changed-output exit status (1) rather than treating it as a
+# failure under set -e.
+[[ $(command -v unifdef) == "$run/bin/unifdef" ]] || fail 'Private unifdef PATH mismatch.'
+printf '#ifdef XNU_UNIFDEF_TEST\nselected\n#else\nrejected\n#endif\n' > "$run/probe/unifdef.input"
+rc=0
+unifdef -t -DXNU_UNIFDEF_TEST - < "$run/probe/unifdef.input" > "$run/probe/unifdef.output" 2> "$run/probe/unifdef.log" || rc=$?
+(( rc == 0 || rc == 1 )) || fail "unifdef failed: $run/probe/unifdef.log"
+printf 'selected\n' | cmp -s - "$run/probe/unifdef.output" || fail 'unifdef conditional selection failed.'
+echo 'PASS: private native unifdef on PATH (doconf stdin/text semantics)'
 # Test native host compiler without its Darwin SDK flags and execute only our
 # own trivial ELF program. Never execute the Darwin-target test output.
 printf 'int main(void) { return 0; }\n' > "$run/probe/host.c"
