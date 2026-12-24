@@ -677,6 +677,46 @@ Round-trip host upcall под новым CR3, `_bsdinit_task`, native exec,
 CPL3, syscall и настоящий launchd пока не проверены. Перед переходом
 к этим этапам нужны отдельные проверяемые контрольные точки.
 
+## Диагностический этап 24 декабря 2026, 19:40 UTC
+
+Неизменённый образ 0040 дошёл в штатном потоке PID 1 до аппаратной
+точки входа `_ast_taken_user` (`0xffffff8000345ca0`), до первой
+инструкции тела функции. Root witness MOCKFS сохранился. GDB/QMP
+подтвердили текущий proc PID 1, AST_BSD pending, host-registered
+full task CR3 `0x10041000` (generation 6), CPL0 и raw IF=0.
+Однако GDB зафиксировал logical virtual IF=1 для APIC slot 0:
+штатная `cli` очистила hardware IF, но не hosted VIF.
+Native первая проверка `assert(ml_get_interrupts_enabled() == FALSE)`
+по наблюдаемому состоянию не прошла бы; сама assertion не исполнялась,
+panic не наблюдался и исправление ещё не проверено. Это диагностический
+PASS достижения AST entry и подтверждения несоответствия, а не
+успешная обработка AST. QMP all-stop/exit 0, 65.813s, пик 578.4 MiB,
+без swap в cgroup. Следующая проверка — согласование hosted VIF на
+native входе AST при сохранении raw IF=0, затем отдельное подтверждение
+native AST/`_bsdinit_task`. Mach-O exec, CPL3 и launchd не проверены.
+
+## Проверенный этап 24 декабря 2026, 19:52 UTC
+
+0041 синхронизирует hosted VIF в штатном `return_from_trap` перед
+каждым вызовом `ast_taken_user`: raw `cli`, существующий
+`ml_set_interrupts_enabled(FALSE)` только при `linux64_hook`.
+Этот disable-путь не включает physical IRQ, не вызывает host poll
+и не меняет saved user state. Native путь без hook сохранён.
+Независимый mock-тест прошёл; пересобрана одна assembler TU,
+исходный объект воспроизведён byte-for-byte, HIB section не изменена.
+Линковка 2.206s, пик 151.2 MiB.
+
+Образ SHA256 `12e2f5746a782f87b0db54d5844914d171d8072588a91d69dcc088b8f4214b3c`
+достиг той же аппаратной точки входа `_ast_taken_user`
+(`0xffffff8000345ca0`) в native PID 1 с root witness MOCKFS и
+активным зарегистрированным full CR3 `0x1003f000` (generation 6).
+На BSP/APIC slot 0 одновременно подтверждены raw IF=0 и VIF=0,
+CPL0, CS8. Таким образом, **исходное несоответствие IF/VIF устранено
+на реальном входе AST**. QMP all-stop/exit 0, PASS: 65.623s, пик
+570.4 MiB, без swap в cgroup. Остановлено до первой native assertion
+и тела AST; этот тест не доказывает обработку AST, последующий host
+upcall под task CR3, `_bsdinit_task`, Mach-O exec, CPL3 или launchd.
+
 ## Что ещё не работает
 
 - Обычный диск (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`) ещё не

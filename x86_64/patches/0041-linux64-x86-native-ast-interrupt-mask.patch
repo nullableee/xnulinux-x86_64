@@ -1,0 +1,22 @@
+--- a/osfmk/x86_64/idt64.s
++++ b/osfmk/x86_64/idt64.s
+@@ -1569,6 +1569,19 @@
+ 	jmp	EXT(return_to_user)
+ 2:
+ 
++	/*
++	 * A hardware CLI does not change the hosted virtual interrupt flag.
++	 * Synchronize the existing masked AST boundary before its native
++	 * precondition checks, including on repeated AST dispatch. Disabling
++	 * via the hosted machine API only masks virtual interrupts: no poll,
++	 * host yield or physical interrupt enable. Do not change saved state.
++	 */
++	cmpq	$0, EXT(linux64_hook)(%rip)
++	je	L_ast_irq_state_ready
++	cli
++	xorq	%rbp, %rbp
++	CCALL1(ml_set_interrupts_enabled, $0)
++L_ast_irq_state_ready:
+ 	xorq	%rbp, %rbp		/* clear framepointer */
+ 	CCALL(ast_taken_user)		/* handle all ASTs (enables interrupts, may return via continuation) */
+ 

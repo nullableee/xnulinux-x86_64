@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Host/native root registration correlation, pre-wake or first Ring0 activation, no user execution."""
+"""Host/native root registration correlation, pre-wake, first Ring0 activation or AST entry, no user execution."""
 import collections
 import re
 
@@ -15,19 +15,23 @@ BAD=re.compile(r'xnu: (?:PMAP_(?:REGISTER|UNREGISTER) rejected|captured root rej
 INTEREST=re.compile(r'(?:xnu: (?:task root registry pinned|PMAP_(?:REGISTER|UNREGISTER))|\bupcall: call=(?:210|844|846|847)(?:\s|$))')
 GUEST_RAM=768*1024*1024
 KERNEL_SHA='ca264e855710281f39bf644b561588a9c3fbc20fb929e073332ec0d23399518a'
+FIXED_AST_SHA='12e2f5746a782f87b0db54d5844914d171d8072588a91d69dcc088b8f4214b3c'
 
 def need(ok,why):
     if not ok:raise RuntimeError(why)
 def phys(x):return type(x) is int and 0<x<GUEST_RAM and x%4096==0
 
-def prove(serial,pid1_proof,*,ring0=False):
-    need(pid1_proof.get('kernel_sha256')==KERNEL_SHA and pid1_proof.get('user_executed') is False and isinstance(pid1_proof.get('arena'),dict),'requires authenticated stopped 0040 PID1/arena proof')
-    if ring0:
+def prove(serial,pid1_proof,*,ring0=False,ast=False):
+    need(not(ring0 and ast),'conflicting registered-root proof modes')
+    need(pid1_proof.get('kernel_sha256') in ((KERNEL_SHA,FIXED_AST_SHA) if ast else (KERNEL_SHA,)) and pid1_proof.get('user_executed') is False and isinstance(pid1_proof.get('arena'),dict),'requires authenticated stopped 0040 PID1/arena proof')
+    if ast:
+        need(pid1_proof.get('ast_entry') is True and pid1_proof.get('before_wake') is False and pid1_proof.get('before_ast_body') is True and pid1_proof.get('hardware_cpl')==0 and pid1_proof.get('hardware_if')==0 and pid1_proof.get('virtual_if') in (0,1),'requires authenticated stopped 0040/0041 AST entry proof')
+    elif ring0:
         need(pid1_proof.get('ring0_scheduled') is True and pid1_proof.get('before_wake') is False and pid1_proof.get('before_continuation_body') is True and pid1_proof.get('before_ast') is True and pid1_proof.get('hardware_cpl')==0,'requires authenticated stopped 0040 first Ring0 proof')
     else:
         need(pid1_proof.get('before_wake') is True,'requires authenticated stopped 0040 pre-wake proof')
     v=pid1_proof['observations'];q=pid1_proof['qmp_registers'];key=(v['PMAP_CR3'],v['PMAP_UCR3']);kernel=v['KERNEL_CR3']
-    active_ok=q['CR3']==key[0] if ring0 else q['CR3']&~0xfff==kernel
+    active_ok=q['CR3']==key[0] if ring0 or ast else q['CR3']&~0xfff==kernel
     need(len(set((*key,kernel)))==3 and all(phys(p) for p in (*key,kernel)) and active_ok,'PID1 physical roots invalid or actual CR3 mismatch')
     lines=serial.splitlines();need(not any(BAD.search(l) or re.search(r'\bdropped=[1-9][0-9]*\s*$',l) for l in lines),'host rejected root proof or dropped trace')
     arenas=[]
@@ -80,6 +84,7 @@ def prove(serial,pid1_proof,*,ring0=False):
     need(all(ringacks[k]<=acks[k] for k in ringacks),'asynchronous root acknowledgement contradicts synchronous record')
     need(pin_seen and ready and pending is None and key in active,'missing live host acceptance for exact PID1 root pair')
     need(active[key]['caller']==kernel and active[key]['kernel']==kernel,'PID1 initial root registration was not under captured kernel CR3')
-    result={'native_kernel_root':hex(kernel),'native_full_root':hex(key[0]),'native_restricted_root':hex(key[1]),'host_generation':active[key]['generation'],'host_verified':True,'before_wake':not ring0,'arena':{'base':hex(base),'end':hex(end),'kc':hex(kc),'scratch':hex(scratch),'free_start':hex(free_start),'size_mib':size,'free_tail_mib':free},'registration_caller':hex(active[key]['caller']),'verified_lifecycle_events':len(events),'active_pairs':len(active),'synchronous_scalar_calls':len(calls)}
+    result={'native_kernel_root':hex(kernel),'native_full_root':hex(key[0]),'native_restricted_root':hex(key[1]),'host_generation':active[key]['generation'],'host_verified':True,'before_wake':not (ring0 or ast),'arena':{'base':hex(base),'end':hex(end),'kc':hex(kc),'scratch':hex(scratch),'free_start':hex(free_start),'size_mib':size,'free_tail_mib':free},'registration_caller':hex(active[key]['caller']),'verified_lifecycle_events':len(events),'active_pairs':len(active),'synchronous_scalar_calls':len(calls)}
     if ring0:result.update(ring0_scheduled=True,active_full_cr3=hex(key[0]))
+    if ast:result.update(ast_entry=True,active_full_cr3=hex(key[0]))
     return result
