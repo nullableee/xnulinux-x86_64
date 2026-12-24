@@ -4,6 +4,7 @@
 import argparse
 import ctypes
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,11 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
+# Explicit sibling import also works for tests that load this script via
+# importlib rather than executing it from the scripts directory.
+_pid1_spec = importlib.util.spec_from_file_location("qemu_pid1_prewake", HERE/"qemu_pid1_prewake.py")
+pid1 = importlib.util.module_from_spec(_pid1_spec)
+_pid1_spec.loader.exec_module(pid1)
 LIMIT = 64 * 1024 * 1024
 BASE = 0xffffff8000000000
 END = BASE + (1 << 32)
@@ -122,9 +128,14 @@ def parse_read(spec, symbols, width):
             f"unsafe observation range: {spec}")
     return (spec, addr, width, count)
 
-def select_stage_mode(ramdisk_fixture, symbol, exec_ramdisk_fixture=False):
+def select_stage_mode(ramdisk_fixture, symbol, exec_ramdisk_fixture=False, pid1_prewake_fixture=False):
     """Opt-in fixtures allow only explicitly audited pre-exec stage stops."""
-    require(not (ramdisk_fixture and exec_ramdisk_fixture),"disk fixture modes are mutually exclusive")
+    require(sum(map(bool,(ramdisk_fixture,exec_ramdisk_fixture,pid1_prewake_fixture)))<=1,
+            "disk fixture modes are mutually exclusive")
+    if pid1_prewake_fixture:
+        require(symbol is None or symbol==pid1.SYMBOL,
+                "--pid1-prewake-fixture requires the pinned _bsd_utaskbootstrap pre-wake instruction")
+        return "--real-exec-ramdisk",pid1.SYMBOL
     if exec_ramdisk_fixture:
         require(symbol is None or symbol in (EXEC_RAMDISK_SYMBOL,EXEC_RAMDISK_EARLY_SYMBOL),
                 "--exec-ramdisk-fixture requires _bsdinit_task or post-witness _devfs_kernel_mount")
@@ -153,14 +164,14 @@ def resolve_ramdisk_addresses(symbols):
 
 
 def resolve_mockfs_addresses(symbols, stage_symbol=EXEC_RAMDISK_SYMBOL):
-    require(stage_symbol in (EXEC_RAMDISK_SYMBOL,EXEC_RAMDISK_EARLY_SYMBOL),"unsupported MOCKFS stop")
+    require(stage_symbol in (EXEC_RAMDISK_SYMBOL,EXEC_RAMDISK_EARLY_SYMBOL,pid1.SYMBOL),"unsupported MOCKFS stop")
     fields=tuple((name,parse_read(symbol,symbols,width)[1],width) for name,symbol,width in MOCKFS_FIELDS)
     spans=sorted((addr,width) for _,addr,width in fields)
     require(all(a+w<=b for (a,w),(b,_) in zip(spans,spans[1:])),"overlapping MOCKFS witness/live symbols")
     guard=resolve(symbols,EXEC_RAMDISK_GUARD,True)
     # For the earlier stop, falling through to PID 1 setup instead of devfs
     # is also a terminal failure, never permission to continue further.
-    late_guard=resolve(symbols,EXEC_RAMDISK_SYMBOL,True) if stage_symbol==EXEC_RAMDISK_EARLY_SYMBOL else None
+    late_guard=resolve(symbols,EXEC_RAMDISK_SYMBOL,True) if stage_symbol in (EXEC_RAMDISK_EARLY_SYMBOL,pid1.SYMBOL) else None
     return {"guard":guard,"late_guard":late_guard,"fields":fields,"bytes":sum(width for _,_,width in fields)}
 
 
@@ -336,7 +347,9 @@ def ramdisk_stage_evidence(serial_text, debugger_text):
 def mockfs_stage_evidence(serial_text,debugger_text,qmp_registers,addr,stage_symbol=EXEC_RAMDISK_SYMBOL):
     """Certify native mounted root, not exec or user mode, from actual direct
     guest witness, live root globals and synchronous host block reads."""
-    require(stage_symbol in (EXEC_RAMDISK_SYMBOL,EXEC_RAMDISK_EARLY_SYMBOL),"unsupported MOCKFS proof stage")
+    require(stage_symbol in (EXEC_RAMDISK_SYMBOL,EXEC_RAMDISK_EARLY_SYMBOL,pid1.SYMBOL),"unsupported MOCKFS proof stage")
+    if stage_symbol==pid1.SYMBOL:
+        require(addr==pid1.STOP,"wrong pinned PID1 pre-wake address")
     lines=serial_text.splitlines()
     require(not any(RAMDISK_FAILURE.search(line) or re.search(r"\bdropped=[1-9][0-9]*\s*$",line) for line in lines),
             "guest failure, contradictory root state or dropped trace in MOCKFS stage")
@@ -391,10 +404,15 @@ def mockfs_stage_evidence(serial_text,debugger_text,qmp_registers,addr,stage_sym
             "root_log_seen":bool(roots),"native_mount_completed":True,"stop_symbol":stage_symbol,"before_user_exec":True,"user_executed":False}
 
 
-def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None, mockfs=None):
+def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None, mockfs=None, *, pid1_prewake=False):
     # No quit/detach/continue after the breakpoint! The orchestration process
     # holds stdin open and destroys the VM over QMP before releasing GDB.
     require(re.fullmatch(r"/tmp/[A-Za-z0-9_/.-]+", str(sock)), "unsafe UNIX socket path")
+    if pid1_prewake:
+        require(ramdisk is None and mockfs is not None and addr==pid1.STOP and not reads and
+                mockfs.get("guard")==pid1.FIXED_SYMBOLS[EXEC_RAMDISK_GUARD] and
+                mockfs.get("late_guard")==pid1.FIXED_SYMBOLS[EXEC_RAMDISK_SYMBOL],
+                "invalid PID1 pre-wake breakpoint/guard/read configuration")
     lines = ["set pagination off", "set confirm off", "set width 0",
              "set architecture i386:x86-64", "set remotetimeout 10",
              f"target remote {sock}", f"hbreak *0x{addr:x}"]
@@ -426,6 +444,8 @@ def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None, mockfs=None):
                   f'  printf "XNUSTAGE:RAMDISK_ROOTVNODE 0x%016llx\\n", *(unsigned long long*)0x{vnode:x}']
     if mockfs is not None:
         lines += mockfs_gdb_observations(mockfs)
+    if pid1_prewake:
+        lines += pid1.observations()[0]
     lines += ["  if $xnustage_ok", r"    echo \nXNUSTAGE:BREAKPOINT_REACHED\n",
               "  else", r"    echo \nXNUSTAGE:EXPECTATION_FAILED\n", "  end", "end"]
     return "\n".join(lines) + "\n"
@@ -591,7 +611,8 @@ def main():
     fixture=parser.add_mutually_exclusive_group()
     fixture.add_argument("--ramdisk-fixture", action="store_true", help="only generated 64KiB pattern; stop before _vfs_mountroot")
     fixture.add_argument("--exec-ramdisk-fixture", action="store_true", help="only generated static 64KiB Mach-O; certify native MOCKFS then stop at pre-exec _bsdinit_task or earlier _devfs_kernel_mount, no user execution")
-    parser.add_argument("--symbol", default=None, help="exact XNU text symbol (default _i386_vm_init; ramdisk requires _vfs_mountroot, exec ramdisk allows _bsdinit_task or _devfs_kernel_mount)")
+    fixture.add_argument("--pid1-prewake-fixture",action="store_true",help="exact audited DEVELOPMENT artifact only: native MOCKFS and PID1 task/blocked-thread proof, stop just before task wake; no user execution")
+    parser.add_argument("--symbol", default=None, help="exact XNU text symbol (default _i386_vm_init; ramdisk requires _vfs_mountroot, exec ramdisk allows _bsdinit_task or _devfs_kernel_mount, PID1 pre-wake requires pinned _bsd_utaskbootstrap)")
     parser.add_argument("--timeout",type=int,default=None,metavar="SECONDS",
                         help="overall setup + guest wait deadline 30..130s (default 130 fixtures, 120 other), excluding bounded cleanup")
     parser.add_argument("--expect-u32", action="append", default=[], metavar="SYMBOL[+OFFSET]=VALUE",
@@ -606,7 +627,8 @@ def main():
     parser.add_argument("fki", type=Path)
     parser.add_argument("xnu", type=Path)
     opts = parser.parse_args()
-    budget=work_budget(opts.timeout,opts.ramdisk_fixture or opts.exec_ramdisk_fixture)
+    exec_fixture=opts.exec_ramdisk_fixture or opts.pid1_prewake_fixture
+    budget=work_budget(opts.timeout,opts.ramdisk_fixture or exec_fixture)
     deadline=time.monotonic()+budget
     require(os.geteuid() != 0 and sys.platform == "linux", "run as an ordinary Linux user")
     signal.signal(signal.SIGTERM, interrupted)
@@ -614,7 +636,11 @@ def main():
     expected = opts.sha256.lower()
     firmware, linux, fki, xnu = [p.resolve(strict=True) for p in (opts.hosted_kernel, opts.linux_bzimage, opts.fki, opts.xnu)]
     env = dict(os.environ, LC_ALL="C", DEBUGINFOD_URLS="")
-    prepare_mode, opts.symbol = select_stage_mode(opts.ramdisk_fixture, opts.symbol, opts.exec_ramdisk_fixture)
+    prepare_mode, opts.symbol = select_stage_mode(opts.ramdisk_fixture, opts.symbol, opts.exec_ramdisk_fixture,opts.pid1_prewake_fixture)
+    if opts.pid1_prewake_fixture:
+        require(expected==pid1.SHA,"PID1 pre-wake fixture requires exact audited firmware SHA")
+        require(not (opts.expect_u32 or opts.read_u32 or opts.read_u64 or opts.trace),
+                "PID1 pre-wake fixture permits only pinned observations and no trace")
     stage_args = [prepare_mode, firmware, expected, linux, fki, xnu]
     check = bounded_command(["bash", HERE/"qemu-smoke.sh", "--check", *stage_args], env, remaining_timeout(deadline,30))
     print(check, end="", flush=True)
@@ -623,14 +649,14 @@ def main():
     require(sha(firmware) == expected, "hosted kernel SHA changed before symbol lookup")
     symbols = symbol_map(bounded_command([nm, "--defined-only", "--format=posix", firmware], env, remaining_timeout(deadline,15)))
     require(sha(firmware) == expected, "hosted kernel SHA changed during symbol lookup")
-    addr = resolve(symbols, opts.symbol, True)
+    addr = pid1.verify_symbols(symbols,resolve,expected) if opts.pid1_prewake_fixture else resolve(symbols, opts.symbol, True)
     expectations = [parse_expect(spec, symbols) for spec in opts.expect_u32]
     ramdisk = mockfs = None
     if opts.ramdisk_fixture:
         expectations.append(parse_expect("_rootdevice=0x0030646d", symbols)) # "md0\0" little-endian
         expectations.append(parse_expect(RAMDISK_WITNESS+"=1",symbols))
         ramdisk=resolve_ramdisk_addresses(symbols)
-    if opts.exec_ramdisk_fixture:
+    if exec_fixture:
         check_exec_generator()
         mockfs=resolve_mockfs_addresses(symbols,opts.symbol)
         print(f"Pre-exec guard: {EXEC_RAMDISK_GUARD}=0x{mockfs['guard']:x}",flush=True)
@@ -639,9 +665,10 @@ def main():
         expectations.append(parse_expect("_rootdevice=0x0030646d",symbols))
     reads = ([parse_read(spec, symbols, 4) for spec in opts.read_u32] +
              [parse_read(spec, symbols, 8) for spec in opts.read_u64])
-    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) + (20 if ramdisk else 0) + (mockfs["bytes"] if mockfs else 0) <= 4096,
+    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) + (20 if ramdisk else 0) + (mockfs["bytes"] if mockfs else 0) + (sum(pid1.FIELDS.values()) if opts.pid1_prewake_fixture else 0) <= 4096,
             "guest observation exceeds 4096 total bytes")
-    print(f"Breakpoint: {opts.symbol}=0x{addr:x}", flush=True)
+    stop_label=opts.symbol+f"+0x{pid1.STOP-pid1.ENTRY:x}" if opts.pid1_prewake_fixture else opts.symbol
+    print(f"Breakpoint: {stop_label}=0x{addr:x}", flush=True)
     for spec, a, width, count in reads:
         print(f"Read-only {spec}: {count} u{width * 8} at 0x{a:x}", flush=True)
     for spec, a, v in expectations:
@@ -662,17 +689,20 @@ def main():
     require(initramfs.is_relative_to(work) and initramfs.is_file(), "initramfs escaped private work dir")
     require(sha(firmware) == expected, "hosted kernel SHA changed before boot")
     fixture_manifest=check_ramdisk_initramfs(initramfs,expected) if opts.ramdisk_fixture else None
-    if opts.exec_ramdisk_fixture:
+    if exec_fixture:
         fixture_manifest=check_exec_ramdisk_initramfs(initramfs,expected)
         fixture_manifest["generated_manifest"]=check_exec_manifest(initramfs.parent/"smoke-exec-manifest.json")
     sock = work/"gdb.sock"
     qmp_path = work/"qmp.sock"
     commands = work/"break.gdb"
-    commands.write_text(gdb_commands(sock, addr, expectations, reads, ramdisk, mockfs))
+    commands.write_text(gdb_commands(sock, addr, expectations, reads, ramdisk, mockfs,pid1_prewake=opts.pid1_prewake_fixture))
     evidence = {"kernel_sha256": expected, "symbol": opts.symbol, "address": hex(addr),
                 "expectations": expectations, "reads": reads, "work_timeout_seconds":budget}
     if fixture_manifest is not None:
-        evidence["exec_ramdisk_fixture" if opts.exec_ramdisk_fixture else "ramdisk_fixture"]=fixture_manifest
+        evidence["exec_ramdisk_fixture" if exec_fixture else "ramdisk_fixture"]=fixture_manifest
+    if opts.pid1_prewake_fixture:
+        evidence["pid1_prewake_fixture"]=True
+        evidence["stop_instruction"]=stop_label
     vm = gdb = qmp = marker = None
     try:
         stop = deadline
@@ -690,7 +720,7 @@ def main():
         wait_socket(qmp_path, vm, stop)
         qmp = QMP(qmp_path,deadline=stop)
         require(qmp.command("query-status").get("running") is False, "QEMU not initially paused")
-        if opts.ramdisk_fixture or opts.exec_ramdisk_fixture:
+        if opts.ramdisk_fixture or exec_fixture:
             disks=qmp.command("query-block")
             require(isinstance(disks,list) and all(isinstance(d,dict) and not d.get("inserted") for d in disks),
                     "ramdisk fixture must not have QEMU block media")
@@ -730,10 +760,13 @@ def main():
                                                                (work/"gdb-stop.log").read_text(errors="replace"))
             except (RuntimeError,OSError) as exc:
                 evidence["failure"]=str(exc)
-        if opts.exec_ramdisk_fixture and marker == "XNUSTAGE:BREAKPOINT_REACHED" and "failure" not in evidence:
+        if exec_fixture and marker == "XNUSTAGE:BREAKPOINT_REACHED" and "failure" not in evidence:
             try:
                 evidence["mockfs_proof"]=mockfs_stage_evidence((work/"serial.log").read_text(errors="replace"),
                     (work/"gdb-stop.log").read_text(errors="replace"),evidence.get("registers",""),addr,opts.symbol)
+                if opts.pid1_prewake_fixture:
+                    evidence["pid1_prewake_proof"]=pid1.evidence((work/"gdb-stop.log").read_text(errors="replace"),
+                        evidence.get("registers",""),debugger_observation)
             except (RuntimeError,OSError) as exc:
                 evidence["failure"]=str(exc)
         publish_result(work/"result.json",evidence)
@@ -745,6 +778,10 @@ def main():
     if opts.ramdisk_fixture and passed:
         require(evidence.get("ramdisk_proof",{}).get("before_mount") is True,"missing pre-mount proof")
         print("PASS: native md0 first/last sector proof and root selection; stopped before vfs_mountroot, no filesystem mounted.",work)
+    elif opts.pid1_prewake_fixture and passed:
+        require(evidence.get("mockfs_proof",{}).get("before_user_exec") is True,"missing native mount proof")
+        require(evidence.get("pid1_prewake_proof",{}).get("before_wake") is True,"missing PID1 pre-wake proof")
+        print("PASS: native MOCKFS mounted; PID1 task/blocked thread and independent pmap created, stopped before native final wake/CR3 switch. No user program executed.",work)
     elif opts.exec_ramdisk_fixture and passed:
         require(evidence.get("mockfs_proof",{}).get("before_user_exec") is True,"missing native mount proof")
         print(f"PASS: native read-only MOCKFS mounted on md0; stopped at {opts.symbol} before loading PID 1. No user program executed.",work)

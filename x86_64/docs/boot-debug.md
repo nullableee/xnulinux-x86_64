@@ -600,6 +600,30 @@ VM с exit 0 при all-stop. Аппаратные fail-safe точки пере
 `/dev` ещё не монтировалась в этой проверке, запуск PID 1,
 APFS и настоящий macOS userland не подтверждены.
 
+## Проверенный этап 24 декабря 2026, 18:53 UTC
+
+Тот же образ 0039 в отдельной QEMU дошёл до аппаратного breakpoint
+`0xffffff8000903bc4` внутри `_bsd_utaskbootstrap`, непосредственно
+перед native `task_clear_return_wait(task, TCRW_CLEAR_ALL_WAIT)`.
+GDB подтвердил актуальный root witness MOCKFS, созданный штатным
+`cloneproc` настоящий `proc` с PID 1 (не `kernproc`), отдельные task,
+VM map и pmap, согласованные указатели proc/task/thread, один поток,
+`task_active=1`, `ipc_active=1`, `thread_state=0x9`
+(`TH_WAIT | TH_UNINT`), `task_return_flags=0x7`. Созданы отдельные
+физические корни страниц PID 1: CR3 `0x17f29000`, UCR3 `0x17f28000`;
+QMP/GDB показали, что активный CR3 ещё kernel `0x12e88000`,
+CPL0, CS8, raw IF=0. QMP подтвердил отсутствие block media и
+выключение VM при all-stop, exit 0. PASS: 1m6s, пик 555.1 MiB,
+без swap в cgroup.
+**Подтверждено создание native процесса PID 1 до пробуждения.**
+Ни запуск его потока, ни `_bsdinit_task`, загрузка Mach-O,
+user-mode и `getpid()` ещё не проверены. Перед пробуждением
+нужна проверяемая регистрация/изоляция task CR3; перед `execve` —
+безопасный native `copyio` и VM page fault в пользовательской map;
+перед CPL3 — проверка переходов привилегий, страниц кода/стека,
+дескрипторов, состояния IRQ и действительного code-signing verdict.
+Не заменять эти этапы предварительным уведомлением `9100`.
+
 ## Что ещё не работает
 
 - Обычный диск (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`) ещё не
