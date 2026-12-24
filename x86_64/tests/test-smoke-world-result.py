@@ -49,14 +49,14 @@ enum { ABORT_MODE = 1, RETURN_MODE = 2 };
 enum { TRACE_GOOD, TRACE_PRIVATE, TRACE_MISSING, TRACE_PRIVATE_MISSING };
 static const char good_trace[] =
     "site tag done a1=0x585301\nsite tag done a1=0x585302\n"
-    "site tag done a1=0x585304\nxnu log: XNUSMOKE LOG OK\n";
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nxnu log: XNUSMOKE LOG OK\n";
 static const char private_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
     "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
-    "site tag done a1=0x585304\nsite tag done a1=0x585303\n";
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585303\n";
 static const char private_missing_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
-    "site tag done a1=0x585302\nsite tag done a1=0x585304\nxnu log: XNUSMOKE LOG OK\n";
+    "site tag done a1=0x585302\nsite tag done a1=0x585304\nsite tag done a1=0x585305\nxnu log: XNUSMOKE LOG OK\n";
 static const char missing_trace[] = "site tag done a1=0x585301\n";
 static const char *variants[] = {good_trace, private_trace, missing_trace, private_missing_trace};
 
@@ -238,6 +238,7 @@ common_lines = [
     "site tag done a1=0x585301",
     "site tag done a1=0x585302",
     "site tag done a1=0x585304",
+    "site tag done a1=0x585305",
     "upcall#4 call=810 ret=0xffffff8000200350 a1=0xf4240 a2=0x0",
     "upcall#5 call=811 ret=0xffffff8000200370 a1=0x1 a2=0x0",
     "xnu log: XNUSMOKE LOG OK",

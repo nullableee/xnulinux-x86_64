@@ -10,6 +10,8 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include "fki_desc_prepare.h"
+#include "fki_xstate_validate.h"
 #include "../include/linux64_abi_x86_64.h"
 
 #include <linux/atomic.h>
@@ -50,259 +52,384 @@
 #include <asm/processor.h>
 
 
-/*
- * XNU is not built with -fcf-protection: _vstart begins with "push %rbp",
- * so the downcall's `call *%rax' would raise #CP with IBT enabled.
- *
- * CR4.CET is per-CPU and ring-0 writable. Drop it while the XNU world owns
- * the CPU and restore it on every upcall/leave. native_write_cr4() re-adds
- * pinned CR4 bits (including CET), so CR4 is written directly with MOV.
- */
-#define FKI_X86_CR4_CET_BIT	23
-#define FKI_X86_CR4_CET		(1UL << FKI_X86_CR4_CET_BIT)
-static DEFINE_PER_CPU(unsigned long, x86_saved_cr4);
-static bool x86_ibt_logged;
+/* Private page: first bytes are the sole trusted Linux restore state used
+ * by fki_x86_leave assembly, after restoring Linux CR3. No guest-written
+ * pointer chooses the host GDTR or its writable alias. Registration verifies
+ * this whole page is not in the guest arena or explicit bridge mappings. */
+union {
+    struct {
+        struct fki_x86_state host;
+        struct fki_x86_state guest;
+        struct fki_xstate_caps caps;
+        struct fki_xstate_plan plan;
+        fki_u64 host_buffer, host_size, guest_buffer, guest_size, guest_mask;
+        unsigned long cookie;
+        bool initialized, captured;
+    } s;
+    unsigned char page[PAGE_SIZE];
+} fki_desc_host_state __aligned(PAGE_SIZE);
+_Static_assert(sizeof(fki_desc_host_state.s) <= PAGE_SIZE, "private descriptor state");
+_Static_assert(offsetof(typeof(fki_desc_host_state.s), host) == 0, "host asm state");
 
-/*
- * native_write_cr4() re-adds "pinned" bits, including CR4.CET on this host:
- * the previous attempt produced "pinned CR4 bits changed: 0x800000!?" and
- * CET stayed on.  CR4 is ring-0 writable with MOV, so bypass that policy.
- */
-static inline unsigned long fki_x86_read_cr4(void)
+const void *fki_desc_private_page(void)
 {
-	unsigned long val;
-
-	asm volatile ("mov %%cr4, %0" : "=r" (val));
-	return val;
+    return &fki_desc_host_state;
 }
 
-static inline void fki_x86_write_cr4(unsigned long val)
+void fki_desc_private_reset(void)
 {
-	asm volatile ("mov %0, %%cr4" : : "r" (val) : "memory");
+    memset(&fki_desc_host_state, 0, sizeof(fki_desc_host_state));
 }
 
-static inline unsigned long fki_x86_ibt_off(void)
+const struct fki_x86_state *fki_desc_last_guest(void)
 {
-	unsigned long cr4 = fki_x86_read_cr4();
-
-	if (cr4 & FKI_X86_CR4_CET)
-		fki_x86_write_cr4(cr4 & ~FKI_X86_CR4_CET);
-	return cr4;
+    return fki_desc_host_state.s.captured ? &fki_desc_host_state.s.guest : NULL;
 }
 
-static inline void fki_x86_ibt_restore(unsigned long cr4)
-{
-	unsigned long now;
+extern void fki_x86_capture_state_asm(struct fki_x86_state *s);
 
-	if (!(cr4 & FKI_X86_CR4_CET))
-		return;
-	now = fki_x86_read_cr4();
-	if (!(now & FKI_X86_CR4_CET))
-		fki_x86_write_cr4(now | FKI_X86_CR4_CET);
+static inline fki_u64 x86_read_cr0_raw(void)
+{
+    unsigned long v;
+    asm volatile("mov %%cr0,%0" : "=r"(v));
+    return v;
 }
 
-struct x86_desc_ptr {
-	u16 limit;
-	u64 base;
-} __packed;
-
-/*
- * This runs from the upcall after CR3 is Linux's but before
- * fki_x86_load_state_asm() restores Linux's GS base and IDT. %gs still holds
- * XNU's value, so a compiler-generated stack-canary read from %gs would fault
- * through XNU's IDT. Use raw asm (no paravirt callbacks, no %gs) and opt out
- * of stack protection.
- */
-#define FKI_RAW_RDMSR(msr, dst)					\
-	do {								\
-		u32 fki_lo, fki_hi;					\
-		asm volatile("rdmsr" : "=a" (fki_lo), "=d" (fki_hi)	\
-		    : "c" (msr));					\
-		(dst) = ((fki_u64)fki_hi << 32) | fki_lo;		\
-	} while (0)
-
-static void __attribute__((no_stack_protector))
-x86_save_state(struct fki_x86_state *s)
+static inline fki_u64 x86_read_cr4_raw(void)
 {
-	struct x86_desc_ptr idt, gdt;
-	u16 tr = 0;
-
-	/* Fine-grained breadcrumbs: the logger thread sees these. */
-	fki_x86_phase_set(50, (unsigned long)s);
-	asm volatile("mov %%cr3, %0" : "=r" (s->cr3));
-	fki_x86_phase_set(51, s->cr3);
-	asm volatile("sidt %0" : "=m" (idt));
-	fki_x86_phase_set(52, idt.base);
-	asm volatile("sgdt %0" : "=m" (gdt));
-	fki_x86_phase_set(53, gdt.base);
-	asm volatile("str %0" : "=m" (tr));
-	fki_x86_phase_set(54, tr);
-	s->idt_base = idt.base;
-	s->idt_limit = idt.limit;
-	s->gdt_base = gdt.base;
-	s->gdt_limit = gdt.limit;
-	s->tr = tr;
-	FKI_RAW_RDMSR(MSR_GS_BASE, s->gs_base);
-	fki_x86_phase_set(55, s->gs_base);
-	FKI_RAW_RDMSR(MSR_KERNEL_GS_BASE, s->kernel_gs_base);
-	fki_x86_phase_set(56, s->kernel_gs_base);
-	FKI_RAW_RDMSR(MSR_STAR, s->star);
-	fki_x86_phase_set(57, s->star);
-	FKI_RAW_RDMSR(MSR_LSTAR, s->lstar);
-	fki_x86_phase_set(58, s->lstar);
-	FKI_RAW_RDMSR(MSR_CSTAR, s->cstar);
-	fki_x86_phase_set(59, s->cstar);
-	FKI_RAW_RDMSR(MSR_SYSCALL_MASK, s->sfmask);
-	fki_x86_phase_set(60, s->sfmask);
+    unsigned long v;
+    asm volatile("mov %%cr4,%0" : "=r"(v));
+    return v;
 }
 
-extern void fki_x86_load_state_asm(const struct fki_x86_state *s);
-
-static void x86_load_state(const struct fki_x86_state *s)
+static inline void x86_write_cr0_raw(fki_u64 v)
 {
-	struct x86_desc_ptr idt = { .limit = s->idt_limit, .base = s->idt_base };
-	struct x86_desc_ptr gdt = { .limit = s->gdt_limit, .base = s->gdt_base };
-
-	write_cr3(s->cr3);
-	asm volatile ("lgdt %0" : : "m" (gdt) : "memory");
-	asm volatile ("lidt %0" : : "m" (idt) : "memory");
-	if (s->tr) {
-		u16 cur_tr = 0;
-
-		asm volatile ("str %0" : "=m" (cur_tr));
-		if (cur_tr != s->tr)
-			asm volatile ("ltr %w0" : : "r" (s->tr) : "memory");
-	}
-	wrmsrq(MSR_KERNEL_GS_BASE, s->kernel_gs_base);
-	wrmsrq(MSR_GS_BASE, s->gs_base);
-	wrmsrq(MSR_STAR, s->star);
-	wrmsrq(MSR_LSTAR, s->lstar);
-	wrmsrq(MSR_CSTAR, s->cstar);
-	wrmsrq(MSR_SYSCALL_MASK, s->sfmask);
+    asm volatile("mov %0,%%cr0" :: "r"(v) : "memory");
 }
 
-/* xsave/xrstor with all currently supported feature bits. The buffer belongs
- * to the world and must be 64-byte aligned; fki_x86_shared_alloc enforces it. */
-static inline void x86_xsave(void *buf)
+static inline void x86_write_cr4_raw(fki_u64 v)
 {
-	__asm__ volatile ("xsave %0"
-	    : "+m" (*(volatile char (*)[64])buf)
-	    : "a" (0xffffffffU), "d" (0xffffffffU)
-	    : "memory");
+    asm volatile("mov %0,%%cr4" :: "r"(v) : "memory");
 }
 
-static inline void x86_xrstor(const void *buf)
+static inline void x86_clear_ts(void)
 {
-	__asm__ volatile ("xrstor %0"
-	    : : "m" (*(const volatile char (*)[64])buf),
-	        "a" (0xffffffffU), "d" (0xffffffffU)
-	    : "memory");
+    asm volatile("clts" ::: "memory");
 }
 
-unsigned long fki_x86_enter_prep(const struct fki_x86_state *foreign,
+static inline fki_u64 x86_xgetbv0(void)
+{
+    unsigned int lo, hi;
+    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((fki_u64)hi << 32) | lo;
+}
+
+static inline void x86_xsetbv0(fki_u64 mask)
+{
+    asm volatile("xsetbv" :: "a"((u32)mask), "d"((u32)(mask >> 32)), "c"(0) : "memory");
+}
+
+/* Standard 64-bit XSAVE image, not compacted/supervisor state. The buffer
+ * sizes and active mask are validated before these instructions. */
+static inline void x86_xsave(void *buf, fki_u64 mask)
+{
+    asm volatile("xsave64 %0" : "+m" (*(volatile char (*)[64])buf)
+        : "a"((u32)mask), "d"((u32)(mask >> 32)) : "memory");
+}
+
+static inline void x86_xrstor(const void *buf, fki_u64 mask)
+{
+    asm volatile("xrstor64 %0" :: "m" (*(const volatile char (*)[64])buf),
+        "a"((u32)mask), "d"((u32)(mask >> 32)) : "memory");
+}
+
+/* Linux's current per-CPU GDT aliases, not an arbitrary observed pointer.
+ * Reload the actual Linux TSS through its writable alias, then restore the
+ * original GDTR (usually the RO CPU entry area). Avoid the restricted
+ * load_direct_gdt() export and never disable CR0.WP. */
+static int x86_host_desc_prepare(struct fki_x86_state *h)
+{
+    int cpu = raw_smp_processor_id();
+    const struct fki_host_desc_capture observed = {
+        .gdt_base = h->gdt_base, .gdt_limit = h->gdt_limit,
+        .cs = h->cs, .ss = h->ss, .tr = h->tr, .ldtr = h->ldtr, .cr0 = h->cr0,
+    };
+    const struct fki_host_desc_expect expected = {
+        .gdt_rw = (const unsigned char *)get_cpu_gdt_rw(cpu),
+        .gdt_ro = (const unsigned char *)get_cpu_gdt_ro(cpu),
+        .gdt_bytes = GDT_SIZE, .cs = __KERNEL_CS, .ss = __KERNEL_DS,
+        .tr = GDT_ENTRY_TSS * 8, .ldtr = GDT_ENTRY_LDT * 8,
+        .tss_base = (unsigned long)&get_cpu_entry_area(cpu)->tss.x86_tss,
+        .tss_limit = __KERNEL_TSS_LIMIT,
+    };
+    struct fki_desc_restore_plan plan;
+    /* Bootstrap scope: no active host data/TLS selectors or PCID. FS/GS
+     * bases are independent MSRs and are captured even for zero selectors. */
+    if (h->ds || h->es || h->fs_sel || h->gs_sel || (h->cr3 & 4095ULL) ||
+        (h->cr4 & (1ULL << 17)) || !fki_host_desc_prepare(&observed, &expected, &plan))
+        return -EOPNOTSUPP;
+    h->gdt_rw_base = plan.gdt_rw_base;
+    h->tss_access = plan.tss_access;
+    return 0;
+}
+
+/* Use architectural CPUID directly; this tree supports kernels whose
+ * public native CPUID helper names have changed. */
+static inline void x86_cpuid_count(unsigned int leaf, unsigned int subleaf,
+    unsigned int *a, unsigned int *b, unsigned int *c, unsigned int *d)
+{
+    asm volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+        : "0"(leaf), "2"(subleaf));
+}
+
+/* All CPUID geometry is collected on the actual pinned CPU. This stage uses
+ * standard XSAVE, with no active supervisor/CET/XFD context. The caller must
+ * reject unavailable/unsafe feature combinations before entering the guest. */
+static int x86_xstate_caps_collect(struct fki_xstate_caps *c,
+    struct fki_xstate_plan *p)
+{
+    unsigned int a, b, ec, d, n;
+    memset(c, 0, sizeof(*c));
+    x86_cpuid_count(0, 0, &a, &b, &ec, &d);
+    c->max_basic_leaf = a;
+    if (a < 0xdU)
+        return -EOPNOTSUPP;
+    x86_cpuid_count(1, 0, &a, &b, &ec, &d);
+    c->leaf1_ecx = ec;
+    c->cr0 = x86_read_cr0_raw();
+    c->cr4 = x86_read_cr4_raw();
+    if (!(c->cr4 & FKI_XSTATE_CR4_OSXSAVE))
+        return -EOPNOTSUPP;
+    c->live_xcr0 = x86_xgetbv0();
+    x86_cpuid_count(0xd, 0, &a, &b, &ec, &d);
+    c->supported_xcr0 = ((fki_u64)d << 32) | a;
+    c->current_bytes = b;
+    c->max_bytes = ec;
+    x86_cpuid_count(0xd, 1, &a, &b, &ec, &d);
+    c->leafd1_eax = a;
+    c->supported_xss = ((fki_u64)d << 32) | ec;
+    for (n = 2; n < 63; ++n) {
+        struct fki_xstate_component *co = &c->component[n];
+        if (c->supported_xcr0 & (1ULL << n))
+            x86_cpuid_count(0xd, n, &co->size, &co->offset, &co->flags, &co->reserved);
+    }
+    /* Do not promise that arbitrary guest changes to supervisor/XFD MSRs
+     * can be undone by this standard-format bootstrap. These features are
+     * absent in the supported Haswell smoke CPU. */
+    if (c->leafd1_eax & (FKI_XSTATE_CPUID_XSAVES | FKI_XSTATE_CPUID_XFD))
+        return -EOPNOTSUPP;
+    return fki_xstate_plan_build(c, p);
+}
+
+static int x86_xstate_live(const struct fki_xstate_caps *c,
+    const struct fki_xstate_plan *p, struct fki_xstate_live *v, int guest)
+{
+    unsigned int a, b, ec, d;
+    memset(v, 0, sizeof(*v));
+    v->cr0 = x86_read_cr0_raw();
+    v->cr4 = x86_read_cr4_raw();
+    if (!(v->cr4 & FKI_XSTATE_CR4_OSXSAVE))
+        return -EOPNOTSUPP;
+    v->xcr0 = x86_xgetbv0();
+    x86_cpuid_count(0xd, 0, &a, &b, &ec, &d);
+    v->current_bytes = b;
+    return fki_xstate_runtime_check(c, p, v, guest);
+}
+
+/* Obtain actual bounded allocation size, not a hard-coded 4 KiB guess. */
+int fki_x86_fpstate_size(unsigned long *bytes)
+{
+    struct fki_xstate_caps c;
+    struct fki_xstate_plan p;
+    int err;
+    if (!bytes) return -EINVAL;
+    preempt_disable();
+    err = x86_xstate_caps_collect(&c, &p);
+    preempt_enable();
+    if (!err) *bytes = p.allocation_bytes;
+    return err;
+}
+EXPORT_SYMBOL(fki_x86_fpstate_size);
+
+int fki_x86_fpstate_init(void *buf, unsigned long bytes, fki_u64 *initial_mask)
+{
+    struct fki_xstate_caps c;
+    struct fki_xstate_plan p;
+    fki_u64 mask;
+    unsigned int need;
+    int err;
+    if (!buf || !initial_mask || ((unsigned long)buf & 63U)) return -EINVAL;
+    preempt_disable();
+    err = x86_xstate_caps_collect(&c, &p);
+    preempt_enable();
+    if (err) return err;
+    mask = p.host_xcr0 & FKI_XSTATE_GUEST_MASK;
+    err = fki_xstate_world_bytes(&c, &p, mask, 1, &need);
+    if (err || bytes != p.allocation_bytes) return err ? err : -EINVAL;
+    /* Architectural initial FP state, not the current Linux task's registers.
+     * Empty XSTATE_BV makes XRSTOR initialize the requested components. */
+    memset(buf, 0, bytes);
+    ((unsigned char *)buf)[0] = 0x7f;
+    ((unsigned char *)buf)[1] = 0x03;
+    ((unsigned char *)buf)[24] = 0x80;
+    ((unsigned char *)buf)[25] = 0x1f;
+    *initial_mask = mask;
+    return 0;
+}
+EXPORT_SYMBOL(fki_x86_fpstate_init);
+
+/* Fixed CPU-control envelope for this cooperative BSP experiment. TS/MP may
+ * change under XNU's lazy FPU path; keep paging/WP/OSXSAVE and the selected
+ * XCR0 mask unchanged. Dynamic mask expansion/narrowing and supervisor
+ * states need a fuller ownership design, not guessed XSAVE behavior. */
+static bool x86_guest_controls_ok(const struct fki_x86_state *h,
+    const struct fki_x86_state *g, fki_u64 mask)
+{
+    return g->cr4 == h->cr4 && g->xcr0 == mask &&
+        ((g->cr0 ^ h->cr0) & ~(FKI_XSTATE_CR0_TS | 2ULL)) == 0;
+}
+
+unsigned long fki_x86_enter_prep(struct fki_x86_state *foreign,
     struct fki_x86_state *saved)
 {
-	unsigned long flags;
+    typeof(fki_desc_host_state.s) *ctx = &fki_desc_host_state.s;
+    struct fki_x86_state *h = &ctx->host;
+    struct fki_xstate_live live;
+    unsigned long flags;
+    unsigned int guest_bytes, mxcsr_mask;
+    int err = -EINVAL;
 
-	if (!foreign)
-		return 0;
-	fki_x86_phase_set(2, 0);
-	preempt_disable();
-	local_irq_save(flags);
-	x86_save_state(saved);
-	/* Save Linux's FPU/CET state before disabling CET. */
-	if (foreign->xsave_va && foreign->xsave_size && saved->xsave_va &&
-	    saved->xsave_size)
-		x86_xsave((void *)saved->xsave_va);
-	this_cpu_write(x86_saved_cr4, fki_x86_ibt_off());
-	fki_x86_phase_set(3, fki_x86_read_cr4());
-	if (!x86_ibt_logged) {
-		x86_ibt_logged = true;
-		pr_info("fki-x86: XNU world IBT off: cr4 0x%lx -> 0x%lx\n",
-		    this_cpu_read(x86_saved_cr4), fki_x86_read_cr4());
-	}
-	if (foreign->xsave_va && foreign->xsave_size)
-		x86_xrstor((const void *)foreign->xsave_va);
-	fki_x86_phase_set(4, 0);
-	/*
-	 * No fsynced trace here: preemption and IRQs are already off, so
-	 * fki_debug_log()'s mutex/file I/O would sleep and trip
-	 * "scheduling while atomic" (panic_on_warn makes that fatal).
-	 * The phase breadcrumbs above are picked up by a kthread instead.
-	 */
-	return flags;
+    if (!foreign || !saved) return FKI_X86_ENTER_FAILED;
+    preempt_disable();
+    local_irq_save(flags);
+    fki_x86_phase_set(2, 0);
+    fki_x86_capture_state_asm(h);
+    err = x86_host_desc_prepare(h);
+    if (err) goto reject;
+    if (!ctx->initialized) {
+        err = x86_xstate_caps_collect(&ctx->caps, &ctx->plan);
+        if (err) goto reject;
+        ctx->host_buffer = saved->xsave_va;
+        ctx->host_size = saved->xsave_size;
+        ctx->guest_buffer = foreign->xsave_va;
+        ctx->guest_size = foreign->xsave_size;
+        ctx->guest_mask = foreign->xcr0;
+        if (ctx->host_size != ctx->plan.allocation_bytes ||
+            ctx->guest_size != ctx->plan.allocation_bytes ||
+            !fki_desc_buffers_private((const void *)ctx->host_buffer, ctx->host_size,
+                (const void *)ctx->guest_buffer, ctx->guest_size)) {
+            err = -EINVAL;
+            goto reject;
+        }
+        foreign->cr0 = h->cr0 & ~FKI_XSTATE_CR0_TS;
+        foreign->cr4 = h->cr4;
+        ctx->initialized = true;
+    } else {
+        if (!ctx->captured || h->xcr0 != ctx->plan.host_xcr0 ||
+            saved->xsave_va != ctx->host_buffer || saved->xsave_size != ctx->host_size ||
+            foreign->xsave_va != ctx->guest_buffer || foreign->xsave_size != ctx->guest_size) {
+            err = -EINVAL;
+            goto reject;
+        }
+        *foreign = ctx->guest; /* actual prior hardware capture, host-owned copy */
+    }
+    h->xsave_va = ctx->host_buffer;
+    h->xsave_size = ctx->host_size;
+    err = fki_desc_check_guest(foreign);
+    if (err) goto reject;
+    if (!x86_guest_controls_ok(h, foreign, ctx->guest_mask)) {
+        err = -EOPNOTSUPP;
+        goto reject;
+    }
+    err = x86_xstate_live(&ctx->caps, &ctx->plan, &live, 0);
+    if (err) goto reject;
+    err = fki_xstate_buffer_check(&ctx->caps, &ctx->plan, h->xcr0, 0,
+        live.current_bytes, (const void *)ctx->host_buffer, ctx->host_size);
+    if (err) goto reject;
+    err = fki_xstate_world_bytes(&ctx->caps, &ctx->plan, ctx->guest_mask, 1, &guest_bytes);
+    if (err) goto reject;
+    /* Save actual Linux registers before changing XCR0. CLTS is needed
+     * even if lazy guest/host handling left TS set; never clear WP. */
+    memset((void *)ctx->host_buffer, 0, ctx->host_size);
+    x86_clear_ts();
+    x86_xsave((void *)ctx->host_buffer, h->xcr0);
+    mxcsr_mask = (unsigned int)fki_xstate_load_le((const unsigned char *)ctx->host_buffer + 28, 4);
+    err = fki_xstate_restore_check(&ctx->caps, &ctx->plan, h->xcr0, 0,
+        live.current_bytes, (const void *)ctx->host_buffer, ctx->host_size, mxcsr_mask);
+    if (err) goto reject_ts;
+    err = fki_xstate_restore_check(&ctx->caps, &ctx->plan, ctx->guest_mask, 1,
+        guest_bytes, (const void *)ctx->guest_buffer, ctx->guest_size, mxcsr_mask);
+    if (err) goto reject_ts;
+    x86_xsetbv0(ctx->guest_mask);
+    err = x86_xstate_live(&ctx->caps, &ctx->plan, &live, 1);
+    if (err) {
+        x86_xsetbv0(h->xcr0);
+        x86_xrstor((const void *)ctx->host_buffer, h->xcr0);
+        goto reject_ts;
+    }
+    x86_xrstor((const void *)ctx->guest_buffer, ctx->guest_mask);
+    /* Host CR3 alone crosses the initial bridge; never export trusted
+     * descriptor reload pointers into guest shared memory. */
+    saved->cr3 = h->cr3;
+    ctx->cookie = flags;
+    fki_x86_phase_set(4, 0);
+    x86_write_cr0_raw(foreign->cr0);
+    return flags;
+
+reject_ts:
+    x86_write_cr0_raw(h->cr0);
+reject:
+    local_irq_restore(flags);
+    preempt_enable();
+    pr_err("fki-x86: world preparation rejected (%d)\n", err);
+    return FKI_X86_ENTER_FAILED;
 }
 EXPORT_SYMBOL(fki_x86_enter);
 
-void fki_x86_leave(unsigned long cookie, struct fki_x86_state *saved,
+/* Assembly has captured foreign hardware while guest CR3 was active and
+ * reloaded Linux's private GDT/CS/SS/TR/LDTR/MSRs/IDT before calling here.
+ * IRQs/preemption remain off and Linux GS is valid. Preserve guest TS,
+ * then restore host XCR0 and FP image using only the private buffer pointers. */
+int fki_x86_leave_finish(unsigned long cookie, struct fki_x86_state *saved,
     struct fki_x86_state *foreign)
 {
-	if (!saved)
-		return;
-	/*
-	 * The upcall switched CR3 to Linux but XNU's IDT is still loaded until
-	 * fki_x86_load_state_asm() below. Mask interrupts before touching any
-	 * state: a timer tick here would vector through XNU's handlers with
-	 * Linux CR3 active and hang the CPU. fki_x86_enter_prep() left
-	 * preemption disabled, and cookie restores the original IRQ flags at
-	 * the end of this function.
-	 */
-	local_irq_disable();
-	fki_x86_phase_set(30, 0);
-	if (foreign) {
-		fki_u64 prev_cr3 = foreign->cr3;
-
-		fki_x86_phase_set(34, (unsigned long)foreign);
-		x86_save_state(foreign);
-		fki_x86_phase_set(35, foreign->cr3);
-		if (prev_cr3)
-			foreign->cr3 = prev_cr3;
-	}
-	fki_x86_phase_set(31, saved->cr3);
-	fki_x86_load_state_asm(saved);
-	/*
-	 * The XSAVE buffers live in the Linux direct map, which XNU's page
-	 * tables do not cover. Saving XNU's FPU state here, after CR3 is back
-	 * to Linux, avoids a #PF under the XNU world (panic_on_warn made that
-	 * a hard hang). Interrupts are still off and preemption still disabled.
-	 */
-	if (foreign && foreign->xsave_va && foreign->xsave_size)
-		x86_xsave((void *)foreign->xsave_va);
-	fki_x86_phase_set(36, 0);
-	if (saved->xsave_va && saved->xsave_size)
-		x86_xrstor((const void *)saved->xsave_va);
-	fki_x86_ibt_restore(this_cpu_read(x86_saved_cr4));
-	local_irq_restore(cookie);
-	preempt_enable();
-	fki_x86_phase_set(32, 0);
+    typeof(fki_desc_host_state.s) *ctx = &fki_desc_host_state.s;
+    const struct fki_x86_state *h = &ctx->host;
+    struct fki_xstate_live live;
+    int err = 0;
+    (void)saved;
+    (void)cookie; /* actual flags are private, not the guest-writable cookie */
+    fki_x86_phase_set(30, 0);
+    ctx->guest = *foreign;
+    ctx->guest.xsave_va = ctx->guest_buffer;
+    ctx->guest.xsave_size = ctx->guest_size;
+    if (!x86_guest_controls_ok(h, &ctx->guest, ctx->guest_mask) ||
+        x86_xstate_live(&ctx->caps, &ctx->plan, &live, 1) ||
+        fki_xstate_buffer_check(&ctx->caps, &ctx->plan, ctx->guest_mask, 1,
+            live.current_bytes, (const void *)ctx->guest_buffer, ctx->guest_size)) {
+        err = -EOPNOTSUPP;
+    } else {
+        memset((void *)ctx->guest_buffer, 0, ctx->guest_size);
+        x86_clear_ts();
+        x86_xsave((void *)ctx->guest_buffer, ctx->guest_mask);
+    }
+    /* Even a rejected captured guest state must return with the exact
+     * original Linux control registers and private FP image. Only values
+     * positively validated before entry are installed here. */
+    x86_write_cr0_raw(h->cr0 & ~FKI_XSTATE_CR0_TS);
+    x86_write_cr4_raw(h->cr4);
+    x86_xsetbv0(h->xcr0);
+    x86_xrstor((const void *)ctx->host_buffer, h->xcr0);
+    x86_write_cr0_raw(h->cr0);
+    this_cpu_write(__tss_limit_invalid, false);
+    ctx->captured = !err;
+    local_irq_restore(ctx->cookie);
+    preempt_enable();
+    fki_x86_phase_set(32, 0);
+    if (err) pr_err("fki-x86: captured guest controls rejected (%d)\n", err);
+    return err;
 }
-
-/*
- * Seed a world's XSAVE buffer with a sane FPU/SIMD state. The contiguous
- * regions come zeroed; restoring those would set MXCSR=0 (all SIMD exceptions
- * unmasked) before XNU has an IDT, so even ordinary memcpy can triple fault.
- */
-void fki_x86_fpstate_save(void *buf)
-{
-	if (buf)
-		x86_xsave(buf);
-}
-EXPORT_SYMBOL(fki_x86_fpstate_save);
 EXPORT_SYMBOL(fki_x86_leave);
-
-void fki_x86_swap_user_state(const struct fki_x86_state *load,
-    struct fki_x86_state *save)
-{
-	unsigned long flags;
-
-	local_irq_save(flags);
-	if (save)
-		x86_save_state(save);
-	if (load)
-		x86_load_state(load);
-	local_irq_restore(flags);
-}
-EXPORT_SYMBOL(fki_x86_swap_user_state);
 
 /* ---- Letting Linux run while XNU is parked -------------------------------- */
 

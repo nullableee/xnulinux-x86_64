@@ -30,6 +30,7 @@ prologue = r'''
 #include "ram_arena.h"
 #include "world_x86.h"
 #include "linux64_abi_x86_64.h"
+#include "kernel_tables_snapshot.h"
 
 #define XNU_VM_MIN_KERNEL XNU_RAM_KERNEL_VA
 #define READ_ONCE(x) (x)
@@ -61,7 +62,9 @@ static volatile int xnu_run_active;
 
 static _Alignas(4096) unsigned char boot_stack[16*1024];
 static _Alignas(4096) unsigned char kc_storage[KC_SIZE];
-static _Alignas(64) unsigned char xsave_storage[2][4096];
+static _Alignas(4096) unsigned char xsave_storage[2][64*1024];
+static unsigned long xsave_geometry = 12288;
+static unsigned xstate_sizes, xstate_inits;
 static struct x86_boot_args ba_storage;
 static struct task_struct watchdog_task;
 static struct xnu_stack_watchdog_ctx *watchdog_ctx;
@@ -73,8 +76,9 @@ static unsigned cpu_get, cpu_put, logs_enter;
 static long simulated_r;
 static int restore_rc;
 
-enum stage { NONE, STACK, THREAD, HOST_MAP, INITIAL_PT, XSAVE_FIRST, XSAVE_SECOND,
-    BIND, SETUP, APIC, GLOBALS, SNAPSHOT };
+enum stage { NONE, STACK, THREAD, HOST_MAP, INITIAL_PT, BIND,
+    XSAVE_GEOMETRY, BAD_XSAVE_GEOMETRY, XSAVE_FIRST, XSAVE_INIT, BAD_XSAVE_MASK,
+    XSAVE_SECOND, SETUP, DESCRIPTORS, APIC, GLOBALS, SNAPSHOT };
 static enum stage failed;
 static int hits;
 
@@ -152,11 +156,13 @@ static void free_init_pt(struct init_pt *pt) {
 }
 
 int fki_x86_shared_alloc(unsigned long size, struct fki_region *r) {
-    assert(pt_live && size == sizeof(xsave_storage[0]) && !r->handle);
+    assert(pt_live && binding_live && size == xsave_geometry &&
+           size <= sizeof(xsave_storage[0]) && !r->handle && xstate_sizes == 1);
     unsigned i = (r == &mem.xsave) ? 0 : 1;
     assert(r == (i ? &mem.linux_xsave : &mem.xsave) && !xsave_live[i]);
     if (fault(i ? XSAVE_SECOND : XSAVE_FIRST)) return -ENOMEM;
-    *r = (struct fki_region){xsave_storage[i], 0x30000000ULL + 4096*i, size, &xsave_live[i]};
+    memset(xsave_storage[i], 0xa5, size); /* prove initialization, not allocator residue */
+    *r = (struct fki_region){xsave_storage[i], 0x30000000ULL + sizeof(xsave_storage[0])*i, size, &xsave_live[i]};
     xsave_live[i] = 1;
     ++xsave_allocs;
     return 0;
@@ -167,20 +173,34 @@ void fki_x86_shared_free(struct fki_region *r) {
            stack_live && !thread_live && !binding_live && !snapshot_live);
     if (!r->handle) { assert(!r->va && !r->pa && !r->size && !xsave_live[i]); return; }
     assert(xsave_live[i] && r->handle == &xsave_live[i] &&
-           r->va == xsave_storage[i] && r->size == sizeof(xsave_storage[i]));
+           r->va == xsave_storage[i] && r->size == xsave_geometry);
     xsave_live[i] = 0;
     memset(r, 0, sizeof(*r));
     ++xsave_frees;
 }
-void fki_x86_fpstate_save(void *p) {
-    assert((p == xsave_storage[0] && xsave_live[0]) ||
-           (p == xsave_storage[1] && xsave_live[1]));
+int fki_x86_fpstate_size(unsigned long *bytes) {
+    assert(binding_live && pt_live && !xsave_live[0] && !xsave_live[1]);
+    ++xstate_sizes;
+    if (fault(XSAVE_GEOMETRY)) return -EOPNOTSUPP;
+    *bytes = fault(BAD_XSAVE_GEOMETRY) ? 4097 : xsave_geometry;
+    return 0;
+}
+int fki_x86_fpstate_init(void *p, unsigned long bytes, fki_u64 *mask) {
+    assert(p == xsave_storage[0] && binding_live && xsave_live[0] && !xsave_live[1] && bytes == xsave_geometry);
+    ++xstate_inits;
+    if (fault(XSAVE_INIT)) return -EOPNOTSUPP;
+    if (fault(BAD_XSAVE_MASK)) { *mask = 1; return 0; }
+    memset(p, 0, bytes);
+    xsave_storage[0][0] = 0x7f; xsave_storage[0][1] = 0x03;
+    xsave_storage[0][24] = 0x80; xsave_storage[0][25] = 0x1f;
+    *mask = 7;
+    return 0;
 }
 static int get_cpu(void) { ++cpu_get; return 0; }
 static void put_cpu(void) { ++cpu_put; }
 int fki_bind_cpu_saved(int cpu, void **saved) {
     assert(cpu == 0 && !binding_live && !*saved && cpu_get == cpu_put &&
-           xsave_live[0] && xsave_live[1]);
+           pt_live && !xsave_live[0] && !xsave_live[1] && !xstate_sizes);
     if (fault(BIND)) return -EBUSY;
     *saved = &affinity_token;
     binding_live = 1;
@@ -198,8 +218,19 @@ static int setup_world(struct xnu_world_x86 *w, int cpu, u64_t cr3, u64_t top,
     assert(w == &worlds[0] && cpu == 0 && binding_live && cr3 == ROOT_PA);
     assert(top == (uintptr_t)boot_stack + sizeof(boot_stack) - 16);
     assert(xsave == (uintptr_t)xsave_storage[0] && linux_xsave == (uintptr_t)xsave_storage[1]);
-    assert(size == 4096 && linux_size == 4096);
+    assert(size == xsave_geometry && linux_size == xsave_geometry && xstate_inits == 1);
+    assert(xsave_storage[0][0] == 0x7f && xsave_storage[0][1] == 3 &&
+           xsave_storage[0][24] == 0x80 && xsave_storage[0][25] == 0x1f);
+    for (unsigned long i = 0; i < xsave_geometry; i++) assert(!xsave_storage[1][i]);
+    memset(w, 0, sizeof(*w));
     return fault(SETUP) ? -EIO : 0;
+}
+static int setup_guest_descriptors(struct xnu_world_x86 *w, struct xnu_descriptor_layout *desc, const struct init_pt *pt) {
+    assert(w == &worlds[0] && w->xnu_state.xcr0 == 7 && binding_live && pt_live && pt->marker == 1);
+    if (fault(DESCRIPTORS)) return -ENOEXEC;
+    memset(desc, 0, sizeof(*desc));
+    desc->image_size = IMAGE_SIZE;
+    return 0;
 }
 int fki_x86_cpu_apic_id(int cpu, fki_u64 *apic) {
     assert(cpu == 0 && binding_live);
@@ -214,8 +245,8 @@ static int write_xnu_globals(void) {
     assert(xnu_worlds_x86[7] == &worlds[0] && binding_live);
     return fault(GLOBALS) ? -EIO : 0;
 }
-static int register_kernel_tables_snapshot(void) {
-    assert(!snapshot_live && binding_live && pt_live);
+static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *desc) {
+    assert(!snapshot_live && binding_live && pt_live && desc->image_size == IMAGE_SIZE);
     if (fault(SNAPSHOT)) return -EBUSY;
     snapshot_live = 1;
     return 0;
@@ -230,7 +261,7 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 long xnu_world_call_x86(struct xnu_world_x86 *w, unsigned long fn, unsigned long arg) {
     assert(w == &worlds[0] && fn == a_vstart && arg == mem.ba.pa);
     assert(pt_live && binding_live && snapshot_live && stack_live);
-    assert(xsave_live[0] && xsave_live[1] && xnu_run_active);
+    assert(xsave_live[0] && xsave_live[1] && xnu_run_active && w->xnu_state.xcr0 == 7);
     assert(host_map_store.count == 3 && ba_storage.host_map.count == 3);
     ++world_calls;
     return simulated_r;
@@ -247,7 +278,7 @@ static void test(enum stage stage, long result, int restore, int expected, int e
     check_empty();
     world_calls = xsave_allocs = xsave_frees = stack_frees = thread_joins = 0;
     pt_frees = affinity_restores = snapshot_unregisters = setup_calls = 0;
-    cpu_get = cpu_put = logs_enter = 0;
+    cpu_get = cpu_put = logs_enter = xstate_sizes = xstate_inits = 0;
     failed = stage;
     hits = 0;
     simulated_r = result;
@@ -275,7 +306,9 @@ static void test(enum stage stage, long result, int restore, int expected, int e
     assert(stack_frees == (stage != STACK));
     assert(thread_joins == (stage != STACK && stage != THREAD));
     assert(pt_frees == (stage != STACK && stage != HOST_MAP && stage != INITIAL_PT));
-    assert(affinity_restores == (stage == NONE || stage == THREAD || stage >= SETUP));
+    assert(affinity_restores == (stage == NONE || stage == THREAD || stage > BIND));
+    assert(xstate_sizes == (stage == NONE || stage == THREAD || stage > BIND));
+    assert(xstate_inits == (stage == NONE || stage == THREAD || stage > XSAVE_FIRST));
 }
 int main(void) {
     test(NONE, 0, 0, 0, 1);
@@ -290,14 +323,21 @@ int main(void) {
     test(THREAD, 1, 0, -ECANCELED, 1);
     test(HOST_MAP, 0, 0, -ENOSPC, 0);
     test(INITIAL_PT, 0, 0, -ENOMEM, 0);
-    test(XSAVE_FIRST, 0, 0, -ENOMEM, 0);
-    test(XSAVE_SECOND, 0, 0, -ENOMEM, 0);
     test(BIND, 0, 0, -EBUSY, 0);
-    test(SETUP, 0, -EPERM, -EIO, 0); /* preserve setup failure */
+    test(XSAVE_GEOMETRY, 0, -EPERM, -EOPNOTSUPP, 0);
+    test(BAD_XSAVE_GEOMETRY, 0, 0, -EINVAL, 0);
+    test(XSAVE_FIRST, 0, 0, -ENOMEM, 0);
+    test(XSAVE_INIT, 0, 0, -EOPNOTSUPP, 0);
+    test(BAD_XSAVE_MASK, 0, 0, -EINVAL, 0);
+    test(XSAVE_SECOND, 0, 0, -ENOMEM, 0);
+    test(SETUP, 0, -EPERM, -EIO, 0);
+    test(DESCRIPTORS, 0, 0, -ENOEXEC, 0); /* preserve setup failure */
     test(APIC, 0, 0, -EINVAL, 0);
     test(GLOBALS, 0, 0, -EIO, 0);
     test(SNAPSHOT, 0, 0, -EBUSY, 0);
-    puts("PASS: actual world return errno, normal/abort cleanup, affinity restore precedence and setup failures");
+    xsave_geometry = 4096; test(NONE, 0, 0, 0, 1);
+    xsave_geometry = 64*1024; test(NONE, 0, 0, 0, 1);
+    puts("PASS: actual world return errno, dynamic XSAVE+clean guest image, normal/abort cleanup and affinity restore precedence");
     return 0;
 }
 '''

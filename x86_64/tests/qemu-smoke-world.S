@@ -29,6 +29,12 @@
 	jne failed
 	.endm
 #endif
+/* All bootstrap descriptor registers must belong to this synthetic guest,
+ * not merely retain equal STR/SLDT selector integers from Linux. The loader
+ * initializes and loads the canonical bootstrap GDT/TSS and real boot IDT. */
+	.macro CHECK_BOOT_DESCRIPTORS
+	call .Lcheck_boot_descriptors
+	.endm
 	.macro CHECK_COOPERATIVE_RETURN
 	movq %cr3, %rax
 	cmpq %r12, %rax
@@ -44,6 +50,7 @@
 	movabsq $0xcafe0123456789ab, %rax
 	cmpq %r15, %rax
 	jne failed
+	CHECK_BOOT_DESCRIPTORS
 	.endm
 	.globl smoke_entry
 smoke_entry:
@@ -53,6 +60,7 @@ smoke_entry:
 	pushq %r15
 	pushq %r14
 	pushq %rbx
+	CHECK_BOOT_DESCRIPTORS
 	/* Rebuild the boot PML4 in one page owned by this fixture: the
 	 * last unused page of its 1 MiB zero-filled __HIB, immediately below
 	 * __TEXT. The original boot root is loader-owned memory OUTSIDE the
@@ -91,6 +99,7 @@ smoke_entry:
 	movq %cr3, %rax
 	cmpq %r12, %rax
 	jne failed
+	CHECK_BOOT_DESCRIPTORS
 	movq %rsp, %r14
 	movabsq $0xffffff80001fefe0, %rbx
 	movq %rbx, %rsp
@@ -134,6 +143,45 @@ smoke_entry:
 	xorl %edx, %edx
 	call *hook(%rip)
 	CHECK_COOPERATIVE_RETURN
+	/* Exercise both actual CR0.TS states across world entry/leave,
+	 * while restoring the exact original guest CR0. No FPU instruction
+	 * executes while TS=1; the host must manage TS around its own XSAVE. */
+	movq %cr0, %rax
+	movq %rax, original_cr0(%rip)
+	andq $-9, %rax
+	movq %rax, %cr0
+	movl $1001, %edi
+	movl $0x585306, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	movq %cr0, %rax
+	movq original_cr0(%rip), %r11
+	andq $-9, %r11
+	cmpq %r11, %rax
+	jne failed
+	orq $8, %rax
+	movq %rax, %cr0
+	movl $1001, %edi
+	movl $0x585307, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	movq %cr0, %rax
+	movq original_cr0(%rip), %r11
+	orq $8, %r11
+	cmpq %r11, %rax
+	jne failed
+	movq original_cr0(%rip), %rax
+	movq %rax, %cr0
+	movl $1001, %edi
+	movl $0x585305, %esi /* bootstrap descriptors/TS checked */
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	movq %cr0, %rax
+	cmpq original_cr0(%rip), %rax
+	jne failed
 	/* Scalar LOG_WORD framing: pack bytes in little-endian order, pass
 	 * exact byte count, then explicitly FLUSH the partial line. No
 	 * guest string pointer; each call must restore the cloned CR3. */
@@ -196,6 +244,7 @@ smoke_entry:
 	jne failed
 	CHECK_PRIVATE_STACK
 #endif
+	CHECK_BOOT_DESCRIPTORS
 #ifdef SMOKE_NORMAL_RETURN
 #ifdef SMOKE_PRIVATE_STACK
 	/* Return via the loader-provided stack's original call frame. */
@@ -221,6 +270,44 @@ failed:
 	xorl %edx, %edx
 	call *hook(%rip)
 	ud2
+
+.Lcheck_boot_descriptors:
+	movw %cs, %ax
+	cmpw $0x08, %ax
+	jne failed
+	movw %ss, %ax
+	cmpw $0x10, %ax
+	jne failed
+	str %ax
+	cmpw $0x40, %ax
+	jne failed
+	sldt %ax
+	testw %ax, %ax
+	jnz failed
+	subq $16, %rsp
+	sgdt 0(%rsp)
+	cmpw $151, 0(%rsp)
+	jne failed
+	movabsq $0xffffff8000100000, %rax /* _master_gdt */
+	cmpq %rax, 2(%rsp)
+	jne failed
+	cmpb $0x8b, 0x45(%rax) /* LTR made the real guest TSS busy */
+	jne failed
+	sidt 0(%rsp)
+	cmpw $4095, 0(%rsp)
+	jne failed
+	movabsq $0xffffff8000102000, %rax /* _master_boot_idt64 */
+	cmpq %rax, 2(%rsp)
+	jne failed
+	addq $16, %rsp
+	movq %cr0, %rax
+	testq $0x10000, %rax /* never turn off write protection */
+	jz failed
+	pushfq
+	popq %rax
+	testq $0x200, %rax /* real IRQ delivery remains masked */
+	jnz failed
+	ret
 
 /*
  * int smoke_build_root(uint64_t *out, uint64_t old_cr3,
@@ -308,9 +395,18 @@ success_text:
 	.asciz "XNUSMOKE synthetic abort after two tags"
 failure_text:
 	.asciz "XNUSMOKE synthetic register check FAILED"
-	.org 0xe00 /* __DATA begins at next page (entry is at +0x200) */
+	/* Real, executable trap target for the bootstrap IDT gates. Any
+	 * unexpected trap is a hard failure, never return to broken state. */
+	.org 0xce0 /* TEXT+0xfe0, entry is at TEXT+0x300 */
+smoke_trap_handler:
+	cli
+1:	hlt
+	jmp 1b
+	.org 0xd00 /* __DATA begins at next page */
 hook:
 	.quad 0
 slide:
+	.quad 0
+original_cr0:
 	.quad 0
 	.section .note.GNU-stack,"",@progbits

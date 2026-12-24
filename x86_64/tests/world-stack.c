@@ -22,6 +22,7 @@ static char *guest;
 static unsigned guest_parked, switch_count;
 static uintptr_t host_lo, host_hi;
 static unsigned enter_count, leave_count, hook_count, returned, abort_run, errors;
+static unsigned enter_attempts, reject_attempt, reject_leave;
 
 /* Internal gate continuation uses r8 (fifth SysV argument) for the mock
  * live guest CR3, skipping only the trampoline's privileged read. */
@@ -67,7 +68,7 @@ void xnu_world_test_switch_cr3(unsigned long host_cr3)
 	guest_access(0);
 }
 
-unsigned long fki_x86_enter(const struct fki_x86_state *f, struct fki_x86_state *s)
+unsigned long fki_x86_enter(struct fki_x86_state *f, struct fki_x86_state *s)
 {
 	check_host_stack("enter called on non-Linux stack");
 	check(f == &world.xnu_state && s == &world.linux_state, "enter state order");
@@ -76,13 +77,15 @@ unsigned long fki_x86_enter(const struct fki_x86_state *f, struct fki_x86_state 
 		    "re-enter with most recently parked guest CR3");
 		check(guest_parked, "host retained guest stack exclusion before enter");
 	}
+	if (++enter_attempts == reject_attempt)
+		return FKI_X86_ENTER_FAILED;
 	/* Pretend Linux switched its mm between calls. Resuming the guest
 	 * re-enables access only once the real assembly calls enter. */
 	s->cr3 = 0x800000UL + (++enter_count) * 0x1000UL;
 	guest_access(1);
 	return enter_count;
 }
-void fki_x86_leave(unsigned long cookie, struct fki_x86_state *s,
+int fki_x86_leave(unsigned long cookie, struct fki_x86_state *s,
     struct fki_x86_state *f)
 {
 	check_host_stack("leave called on non-Linux stack");
@@ -90,6 +93,7 @@ void fki_x86_leave(unsigned long cookie, struct fki_x86_state *s,
 	check(cookie == ++leave_count, "leave cookie");
 	check(guest_parked && switch_count == leave_count,
 	    "leave reached only after guest stack becomes inaccessible");
+	return leave_count == reject_leave ? -1 : 0;
 }
 long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 {
@@ -131,7 +135,7 @@ int main(void)
 	for (unsigned i = 0; i < 256; ++i) xnu_worlds_x86[i] = &world;
 	for (abort_run = 0; abort_run < 2; ++abort_run) {
 		memset(&world, 0, sizeof world);
-		enter_count = leave_count = hook_count = returned = switch_count = 0;
+		enter_attempts = enter_count = leave_count = hook_count = returned = switch_count = 0;
 		xnu_upcall_ret = 0;
 		guest_access(1);
 		world.xnu_rsp = (uintptr_t)(guest + guest_size);
@@ -144,8 +148,49 @@ int main(void)
 		check(switch_count == leave_count && guest_parked,
 		    "every host interval excludes the guest-private stack");
 	}
+	/* A proven-invalid descriptor reload or FPU state must stop on the
+	 * host stack, without entering FKI leave for a world that never loaded.
+	 * Test both the initial transition and a re-entry after a real upcall. */
+	abort_run = 0;
+	for (reject_attempt = 1; reject_attempt <= 2; reject_attempt++) {
+		memset(&world, 0, sizeof world);
+		enter_attempts = enter_count = leave_count = hook_count = returned = switch_count = 0;
+		xnu_upcall_ret = 0;
+		guest_access(1);
+		world.xnu_rsp = (uintptr_t)(guest + guest_size);
+		world.xnu_state.cr3 = 0x1000;
+		long status = xnu_world_call_x86(&world, (unsigned long)foreign_body, 404);
+		check(status == 1, "rejected preparation aborts the world");
+		check(enter_attempts == reject_attempt, "no further enter after rejection");
+		check(enter_count == reject_attempt - 1 && leave_count == enter_count,
+		    "no leave for a rejected entry; previously loaded world balanced");
+		check(hook_count == enter_count && !returned,
+		    "no guest continuation after rejected preparation");
+		check(switch_count == leave_count, "no false host CR3 switch");
+		check(guest_parked == (reject_attempt == 2), "parked guest stack not reopened");
+	}
+	/* If captured guest state is invalid, host restore still completes,
+	 * but neither a host hook nor a successful terminal return is allowed.
+	 * Check refusal during an upcall and during the final normal return. */
+	reject_attempt = 0;
+	for (reject_leave = 1; reject_leave <= 3; reject_leave += 2) {
+		memset(&world, 0, sizeof world);
+		enter_attempts = enter_count = leave_count = hook_count = returned = switch_count = 0;
+		xnu_upcall_ret = 0;
+		guest_access(1);
+		world.xnu_rsp = (uintptr_t)(guest + guest_size);
+		world.xnu_state.cr3 = 0x1000;
+		long status = xnu_world_call_x86(&world, (unsigned long)foreign_body, 404);
+		check(status == 1, "invalid captured guest state aborts the world");
+		check(enter_attempts == reject_leave && enter_count == leave_count,
+		    "invalid-state leave restores host once, no guest re-entry");
+		check(hook_count == reject_leave - 1 && returned == hook_count,
+		    "invalid-state upcall cannot reach host hook or guest continuation");
+		check(switch_count == leave_count && guest_parked,
+		    "invalid-state leave still excludes guest stack in host");
+	}
 	munmap(guest, guest_size);
 	if (errors) return 1;
-	puts("PASS: guest-private stack excluded from Linux stack/host intervals; live CR3 and abort/resume (mocked FKI)");
+	puts("PASS: guest stack exclusion, live CR3, normal/abort, rejected initial/re-entry and invalid capture (mocked FKI)");
 	return 0;
 }

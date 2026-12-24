@@ -230,7 +230,7 @@ fi
 echo "PASS: FKI initialized; XNU loader rejected absent firmware before execution. See $log"
 
 if [[ $world != none ]]; then
-    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'site tag done a1=0x585304' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
+    for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'site tag done a1=0x585304' 'site tag done a1=0x585305' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
         grep -Fq -- "$marker" "$log" ||
             { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
     done

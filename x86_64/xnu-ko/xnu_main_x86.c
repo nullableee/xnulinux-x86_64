@@ -10,6 +10,7 @@
 #include "world_x86.h"
 #include "stack_watch_window.h"
 #include "boot_pt_verify.h"
+#include "guest_desc_verify.h"
 #include "ram_arena.h"
 
 #include "../include/linux64_abi_x86_64.h"
@@ -146,7 +147,7 @@ static int verify_kernel_tables(const struct xnu_kernel_tables_snapshot *snapsho
 /* All of these fields are read while Linux still owns the world and while the
  * loader allocations are live. FKI copies the snapshot before returning;
  * the temporary is freed before the first foreign instruction executes. */
-static int register_kernel_tables_snapshot(void)
+static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *desc)
 {
 	struct xnu_kernel_tables_snapshot *snapshot;
 	uint64_t image_size;
@@ -171,6 +172,12 @@ static int register_kernel_tables_snapshot(void)
 	snapshot->arena_pa = ram_layout.pa;
 	snapshot->arena_size = ram_layout.size;
 	snapshot->expected = host_map_store;
+	snapshot->desc = *desc;
+	snapshot->verify_desc = xnu_desc_verify_guest;
+	if (!xnu_desc_layout_valid(snapshot)) {
+		kfree(snapshot);
+		return -EINVAL;
+	}
 	err = xnu_hook_set_kernel_tables_verify(verify_kernel_tables, snapshot);
 	kfree(snapshot);
 	return err;
@@ -438,6 +445,7 @@ static int map_host_code(struct init_pt *pt, u64_t pt_pa,
 		{ (unsigned long)xnu_world_upcall_x86, 1 },
 		{ (unsigned long)xnu_world_hook_trampoline_x86, 1 },
 		{ fki, 1 },
+		{ (unsigned long)fki_x86_leave, 1 },
 	};
 	unsigned int i;
 	int err;
@@ -887,6 +895,78 @@ static int write_xnu_globals(void)
 
 /* ---- world setup ---------------------------------------------------------- */
 
+/* Prepare the exact copied descriptors used by source patch 0026. The
+ * original vstart uses the same real boot trap gates, but its first hosted
+ * upcall is before vstart_idt_init. Prepare data before any guest executes. */
+static int setup_guest_descriptors(struct xnu_world_x86 *w,
+    struct xnu_descriptor_layout *d, const struct init_pt *pt)
+{
+    const struct { const char *name; unsigned int bytes; } symbols[] = {
+        { "_master_gdt", XNU_GDT_SIZE },
+        { "_master_ktss64", XNU_TSS_SIZE },
+        { "_master_boot_idt64", XNU_IDT_SIZE },
+        { "_master_idt64", XNU_IDT_SIZE },
+        { "_master_ldt", XNU_LDT_SIZE },
+    };
+    struct fki_x86_state *state = &w->xnu_state;
+    unsigned char *kc = mem.kc.va;
+    u64_t off[ARRAY_SIZE(symbols)], trap, alt;
+    unsigned int i, j;
+
+    memset(d, 0, sizeof(*d));
+    d->boot_pt_va = pt->region.va;
+    d->boot_pt_pa = pt->region.pa;
+    d->boot_pt_size = pt->region.size;
+    d->image_base = img.vmlow;
+    d->image_size = img.vmhigh - img.vmlow;
+    for (i = 0; i < ARRAY_SIZE(symbols); ++i) {
+        u64_t va = macho_x86_sym(&img, symbols[i].name);
+        if (va < d->image_base || (va & (PAGE_SIZE - 1)) ||
+            va - d->image_base >= d->image_size ||
+            symbols[i].bytes > d->image_size - (va - d->image_base) ||
+            !macho_x86_hib_desc_span(&img, va, symbols[i].bytes))
+            return -ENOEXEC;
+        off[i] = va - d->image_base;
+        for (j = 0; j < i; ++j)
+            if (off[j] == off[i])
+                return -ENOEXEC;
+    }
+    d->gdt = off[0]; d->tss = off[1]; d->early_idt = off[2];
+    d->idt = off[3]; d->ldt = off[4];
+    trap = macho_x86_sym(&img, "_vstart_trap_handler");
+    if (!trap || !macho_x86_boot_trap_span(&img, trap))
+        return -ENOEXEC;
+    alt = macho_x86_sym(&img, "_linux64_smoke_alt_root");
+    if (alt) {
+        /* Only the explicitly named one-page original synthetic fixture.
+         * Its live clone still requires exact PML4 comparison on every entry. */
+        if (d->image_size != 0x102000ULL || img.text_vmaddr - d->image_base != 0x100000ULL ||
+            alt != img.text_vmaddr - PAGE_SIZE ||
+            !macho_x86_hib_altroot_span(&img, alt))
+            return -ENOEXEC;
+        d->smoke_root = alt - d->image_base;
+        for (i = 0; i < ARRAY_SIZE(symbols); ++i)
+            if (off[i] == d->smoke_root)
+                return -ENOEXEC;
+        if (memchr_inv(kc + d->smoke_root, 0, PAGE_SIZE))
+            return -ENOEXEC;
+    }
+    if (!xnu_desc_init_bootstrap(kc + d->gdt, kc + d->tss,
+        kc + d->early_idt, d->image_base + d->tss, trap))
+        return -ENOEXEC;
+    state->gdt_base = d->image_base + d->gdt;
+    state->gdt_rw_base = state->gdt_base;
+    state->gdt_limit = XNU_GDT_SIZE - 1;
+    state->idt_base = d->image_base + d->early_idt;
+    state->idt_limit = XNU_IDT_SIZE - 1;
+    state->cs = XNU_GUEST_CS;
+    state->ss = XNU_GUEST_SS;
+    state->tr = XNU_GUEST_TR;
+    state->ldtr = 0;
+    state->tss_access = 0x89;
+    return 0;
+}
+
 static int setup_world(struct xnu_world_x86 *w, int cpu, u64_t cr3_phys,
     u64_t stack_top, u64_t xsave_va, u64_t xsave_size,
     u64_t linux_xsave_va, u64_t linux_xsave_size)
@@ -896,9 +976,9 @@ static int setup_world(struct xnu_world_x86 *w, int cpu, u64_t cr3_phys,
 
 	memset(w, 0, sizeof(*w));
 	s->cr3 = cr3_phys;
-	s->idt_base = 0; /* XNU installs its own via vstart_idt_init() */
+	s->idt_base = 0; /* Filled by setup_guest_descriptors(). */
 	s->idt_limit = 0;
-	s->gdt_base = 0; /* XNU installs its own via cpu_desc_load() */
+	s->gdt_base = 0; /* Filled by setup_guest_descriptors(). */
 	s->gdt_limit = 0;
 	s->tr = 0;
 	s->gs_base = 0;
@@ -920,12 +1000,15 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
     u64_t ba_phys)
 {
 	struct init_pt pt;
+	struct xnu_descriptor_layout desc;
 	u64_t image_size = vmhigh - vmlow;
 	const u64_t stack_size = 16 << 10;
 	struct xnu_stack_watchdog_ctx stack_watch;
 	struct task_struct *stack_thread;
 	u64_t stack_va, stack_top, xsave_va, linux_xsave_va, cr3_phys;
 	u64_t apic;
+	fki_u64 initial_xcr0 = 0;
+	unsigned long xsave_bytes = 0;
 	void *stack_host;
 	void *affinity_cookie = NULL;
 	long r;
@@ -980,23 +1063,9 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	/* Idle_PTs_init() rebuilds page tables; hand it the host mappings. */
 	((struct x86_boot_args *)mem.ba.va)->host_map = host_map_store;
 
-	/*
-	 * Both XSAVE buffers arrive zeroed. Restoring a zeroed legacy field sets
-	 * MXCSR=0 and an unmasked x87 control word while XNU has no IDT yet, so
-	 * seed them with a real FPU/SIMD state now. The Linux-side buffer also
-	 * lets fki_x86_leave() restore our own FPU state after each upcall.
-	 */
-	err = fki_x86_shared_alloc(4096, &mem.xsave);
-	if (err)
-		goto out_xsave;
-	xsave_va = (u64_t)mem.xsave.va;
-	fki_x86_fpstate_save(mem.xsave.va);
-	err = fki_x86_shared_alloc(4096, &mem.linux_xsave);
-	if (err)
-		goto out_xsave;
-	linux_xsave_va = (u64_t)mem.linux_xsave.va;
-	fki_x86_fpstate_save(mem.linux_xsave.va);
-
+	/* Fix the execution CPU before asking FKI for its XSAVE geometry. A
+	 * migration between CPUID enumeration and entry would invalidate the
+	 * host's state layout and the selected guest feature mask. */
 	cpu = get_cpu();
 	put_cpu();
 	err = fki_bind_cpu_saved(cpu, &affinity_cookie);
@@ -1004,10 +1073,61 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 		pr_err("xnu86: cannot bind hosted BSP to CPU %d (%d)\n", cpu, err);
 		goto out_xsave;
 	}
+
+	/* FKI validates standard XSAVE geometry, control state and supported
+	 * active features. Allocate its page-rounded maximum, not the current
+	 * mask size (guest XCR0 may change during XNU's FPU initialization).
+	 * A fresh guest image has architectural initial state, never copied
+	 * Linux user registers. The host image is captured only at entry. */
+	err = fki_x86_fpstate_size(&xsave_bytes);
+	if (err) {
+		pr_err("xnu86: unsupported hosted FPU geometry (%d)\n", err);
+		goto out_xsave;
+	}
+	if (xsave_bytes < PAGE_SIZE || xsave_bytes > (64UL << 10) ||
+	    (xsave_bytes & (PAGE_SIZE - 1))) {
+		err = -EINVAL;
+		goto out_xsave;
+	}
+	err = fki_x86_shared_alloc(xsave_bytes, &mem.xsave);
+	if (err)
+		goto out_xsave;
+	if (!mem.xsave.va || mem.xsave.size != xsave_bytes ||
+	    ((unsigned long)mem.xsave.va & 63UL)) {
+		err = -EINVAL;
+		goto out_xsave;
+	}
+	xsave_va = (u64_t)mem.xsave.va;
+	err = fki_x86_fpstate_init(mem.xsave.va, xsave_bytes, &initial_xcr0);
+	if (err)
+		goto out_xsave;
+	/* XNU uses exactly FP/SSE, AVX, or AVX512 standard masks. */
+	if (initial_xcr0 != 0x3ULL && initial_xcr0 != 0x7ULL &&
+	    initial_xcr0 != 0xe7ULL) {
+		err = -EINVAL;
+		goto out_xsave;
+	}
+	err = fki_x86_shared_alloc(xsave_bytes, &mem.linux_xsave);
+	if (err)
+		goto out_xsave;
+	if (!mem.linux_xsave.va || mem.linux_xsave.size != xsave_bytes ||
+	    ((unsigned long)mem.linux_xsave.va & 63UL)) {
+		err = -EINVAL;
+		goto out_xsave;
+	}
+	linux_xsave_va = (u64_t)mem.linux_xsave.va;
+	memset(mem.linux_xsave.va, 0, xsave_bytes);
+
 	err = setup_world(&worlds[0], 0, cr3_phys, stack_top, xsave_va,
 	    mem.xsave.size, linux_xsave_va, mem.linux_xsave.size);
 	if (err)
 		goto out_xsave;
+	worlds[0].xnu_state.xcr0 = initial_xcr0;
+	err = setup_guest_descriptors(&worlds[0], &desc, &pt);
+	if (err) {
+		pr_err("xnu86: hosted bootstrap descriptors invalid (%d)\n", err);
+		goto out_xsave;
+	}
 
 	/* Upcalls rediscover the world from CPUID, not from "CPU 0". */
 	if (fki_x86_cpu_apic_id(cpu, &apic)) {
@@ -1020,7 +1140,7 @@ static int run_xnu(u64_t kc_pa, u64_t vmlow, u64_t vmhigh, u64_t kc_size,
 	err = write_xnu_globals();
 	if (err)
 		goto out_xsave;
-	err = register_kernel_tables_snapshot();
+	err = register_kernel_tables_snapshot(&desc);
 	if (err) {
 		pr_err("xnu86: cannot register KERNEL_TABLES snapshot (%d)\n", err);
 		goto out_xsave;

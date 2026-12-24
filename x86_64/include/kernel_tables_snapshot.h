@@ -5,11 +5,34 @@
 
 #include "boot_args_x86_64.h"
 
+struct fki_x86_state;
+struct xnu_kernel_tables_snapshot;
+
+/* The private loader-created root and exact copied descriptor-object offsets.
+ * These addresses/lengths are validated once by the loader, not supplied by an
+ * upcall. A synthetic clone is opt-in only for an explicitly identified test
+ * fixture; its exact root entries are compared to the loader's root. */
+struct xnu_descriptor_layout {
+    const void *boot_pt_va;
+    uint64_t boot_pt_pa, boot_pt_size, image_base, image_size;
+    uint64_t gdt, tss, early_idt, idt, ldt, smoke_root;
+};
+
+typedef int (*xnu_hook_desc_verify_fn)(
+    const struct xnu_kernel_tables_snapshot *ledger,
+    struct fki_x86_state *state, uint64_t tables_root, unsigned int stage);
+
+#define XNU_DESC_STAGE_BOOT 0U
+#define XNU_DESC_STAGE_TABLES 1U
+#define XNU_DESC_STAGE_READY 2U
+
 struct xnu_kernel_tables_snapshot {
 	const void *kc_va;
 	uint64_t kc_pa, kc_size, tail_offset;
 	uint64_t arena_pa, arena_size;
 	struct linux64_host_map expected;
+	struct xnu_descriptor_layout desc;
+	xnu_hook_desc_verify_fn verify_desc;
 };
 
 /* The boot page-table walk is restricted to the KC scratch view inside the

@@ -15,32 +15,7 @@
  */
 	.text
 
-	.equ XW_LINUX_RBX,    0
-	.equ XW_LINUX_RBP,    8
-	.equ XW_LINUX_R12,   16
-	.equ XW_LINUX_R13,   24
-	.equ XW_LINUX_R14,   32
-	.equ XW_LINUX_R15,   40
-	.equ XW_LINUX_RSP,   48
-	.equ XW_XNU_RBX,     56
-	.equ XW_XNU_RBP,     64
-	.equ XW_XNU_R12,     72
-	.equ XW_XNU_R13,     80
-	.equ XW_XNU_R14,     88
-	.equ XW_XNU_R15,     96
-	.equ XW_XNU_RSP,    104
-	.equ XW_LINUX_STATE,112
-	.equ XW_XNU_STATE,  224
-	.equ XW_XNU_STACK_TOP, 336
-	.equ XW_ENTRY_RIP,  344
-	.equ XW_ENTRY_ARG,  352
-	.equ XW_HOOK_COOKIE,360
-	.equ XW_FAULT_RIP,  368
-	.equ XW_RUNNING,    376
-	.equ XW_HOOK_CALL,  384
-	.equ XW_HOOK_A1,    392
-	.equ XW_HOOK_A2,    400
-	.equ XW_RUN_RESULT, 408
+#include "world_x86_layout.h"
 
 /*
  * Find this CPU's world. CPUID leaf 1 returns the initial APIC ID in EBX[31:24];
@@ -56,25 +31,13 @@
 	movq	(\reg,%rbx,8), \reg
 	.endm
 
-/*
- * Every XNU-to-Linux transition must select the Linux stack while its
- * mapping is still accessible in XNU, and THEN restore the host CR3.
- * The current Linux context was saved by fki_x86_enter(), which may
- * have run after Linux slept in a previous upcall.
- */
-	.macro LOAD_HOST_CR3
-	movq	XW_LINUX_STATE(%r15), %rax	/* fki_x86_state.cr3 at offset zero */
-	movq	%rax, fki_x86_phase_arg(%rip)
-	movq	$20, fki_x86_phase(%rip)
-#ifndef XNU_WORLD_STACK_TEST
-	movq	%rax, %cr3
-#endif
-	.endm
-
-/* The unprivileged stack test models CR3 by making the guest stack
- * inaccessible to the host. This code is not present in the module build. */
+/* The real FKI leave asm owns the transition, including CR3. In the
+ * unprivileged stack fixture model it here, before the mocked FKI C call. */
 	.macro TEST_HOST_CR3
 #ifdef XNU_WORLD_STACK_TEST
+	movq	XW_LINUX_STATE(%r15), %rax
+	movq	%rax, fki_x86_phase_arg(%rip)
+	movq	$20, fki_x86_phase(%rip)
 	movq	%rax, %rdi
 	call	xnu_world_test_switch_cr3
 #endif
@@ -115,6 +78,8 @@ xnu_world_call_x86:
 	leaq	XW_XNU_STATE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	call	fki_x86_enter
+	cmpq	$-1, %rax
+	je	.Lxnu_upcall_abort
 	movq	%rax, XW_HOOK_COOKIE(%r15)
 	movq	$10, fki_x86_phase(%rip)
 	movq	%rax, fki_x86_phase_arg(%rip)
@@ -144,12 +109,13 @@ xnu_world_abort_x86:
 	movq	%r8, XW_XNU_STATE(%r15)	/* actual final foreign CR3 */
 #endif
 	movq	XW_LINUX_RSP(%r15), %rsp
-	LOAD_HOST_CR3
 	TEST_HOST_CR3
 	movq	XW_HOOK_COOKIE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	leaq	XW_XNU_STATE(%r15), %rdx
 	call	fki_x86_leave
+	testl	%eax, %eax
+	jne	.Lxnu_upcall_abort
 
 	movq	XW_RUNNING(%r15), %rax
 	movq	XW_LINUX_RBX(%r15), %rbx
@@ -193,9 +159,8 @@ xnu_world_upcall_x86:
 	movq	%rsi, %r11
 	movq	%rdx, %r12
 	W	%r15
-	/* fki_x86_leave saves the other foreign state under Linux CR3 and
-	 * preserves this field. Do not retain the booter's stale PML4 after
-	 * XNU installed IdlePML4 (or switched address spaces again). */
+	/* The actual CR3 is captured at the trampoline and again by FKI's
+	 * raw owner capture, never inferred from the booter's stale PML4. */
 	movq	%r8, XW_XNU_STATE(%r15)	/* fki_x86_state.cr3, offset 0 */
 	movq	%r15, fki_x86_phase_arg(%rip)
 	movq	$22, fki_x86_phase(%rip)
@@ -215,13 +180,16 @@ xnu_world_upcall_x86:
 	 */
 	movq	%rsp, XW_XNU_RSP(%r15)
 	movq	XW_LINUX_RSP(%r15), %rsp
-	LOAD_HOST_CR3
-	movq	%r9, xnu_upcall_ret(%rip)	/* Linux-only diagnostic storage */
+	/* Preserve the return address across the raw capture / host reload. */
+	movq	%r9, %r13
 	TEST_HOST_CR3
 	movq	XW_HOOK_COOKIE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	leaq	XW_XNU_STATE(%r15), %rdx
 	call	fki_x86_leave
+	movq	%r13, xnu_upcall_ret(%rip)	/* Linux-only diagnostic storage */
+	testl	%eax, %eax
+	jne	.Lxnu_upcall_abort
 	movq	$23, fki_x86_phase(%rip)
 	movq	$74, fki_x86_phase(%rip)	/* fields saved, on Linux stack */
 	movq	$75, fki_x86_phase(%rip)	/* about to run host hook */
@@ -238,6 +206,8 @@ xnu_world_upcall_x86:
 	leaq	XW_XNU_STATE(%r15), %rdi
 	leaq	XW_LINUX_STATE(%r15), %rsi
 	call	fki_x86_enter
+	cmpq	$-1, %rax
+	je	.Lxnu_upcall_abort
 	movq	%rax, XW_HOOK_COOKIE(%r15)
 	movq	$24, fki_x86_phase(%rip)
 	movq	XW_XNU_RSP(%r15), %rsp

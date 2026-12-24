@@ -1,0 +1,209 @@
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -80,6 +80,7 @@
+ #include <vm/vm_kern.h>
+ #include <vm/vm_fault.h>
+ #include <vm/vm_map_xnu.h>
++#include <vm/pmap.h>
+ 
+ #include <kern/kern_types.h>
+ #include <kern/processor.h>
+@@ -92,6 +93,7 @@
+ #include <kern/spl.h>
+ #include <kern/misc_protos.h>
+ #include <kern/debug.h>
++#include <kern/startup.h>
+ #if CONFIG_TELEMETRY
+ #include <kern/telemetry.h>
+ #include <kern/trap_telemetry.h>
+@@ -653,6 +655,69 @@
+ 		}
+ 	}
+ 	return NULL;
++}
++
++/*
++ * Initially support only the hardware fault class that XNU's real
++ * VM-protect path generates for a present guest-owned RAM mapping:
++ * a supervisor write to a read-only page. The 0019 hosted memory map
++ * supplies only owned conventional memory to pmap_valid_page().
++ * VM still decides whether the write is permitted (including COW,
++ * object protection and code-signing checks); never modify a PTE here.
++ *
++ * Do not assume absent mappings, user addresses, kernel NX, reserved
++ * bits or host/shared mappings are repairable.
++ */
++static boolean_t
++linux64_guest_write_fault(const x86_saved_state64_t *saved_state,
++    thread_t thread, boolean_t intr, int trap_pl)
++{
++	ppnum_t ppn;
++	cpu_data_t *cdp;
++
++	if (saved_state->isf.trapno != T_PAGE_FAULT ||
++	    saved_state->isf.err != (T_PF_PROT | T_PF_WRITE) ||
++	    saved_state->isf.cs != KERNEL64_CS ||
++	    (saved_state->isf.rflags & EFL_IF) != 0 ||
++	    startup_phase < STARTUP_SUB_THREAD_CALL ||
++	    trap_pl != 0 || get_interrupt_level() != 0 ||
++	    (!intr && startup_phase >= STARTUP_SUB_EARLY_BOOT) ||
++	    thread == THREAD_NULL || kernel_map == NULL ||
++	    thread->map != kernel_map || vm_map_pmap(kernel_map) != kernel_pmap ||
++	    saved_state->cr2 < vm_map_min(kernel_map) ||
++	    saved_state->cr2 >= vm_map_max(kernel_map) ||
++	    get_cr3_base() != kernel_pmap->pm_cr3) {
++		return FALSE;
++	}
++
++	cdp = current_cpu_datap();
++	if (!cdp->cpu_running || cdp->cpu_int_state != NULL ||
++	    cdp->cpu_active_thread != thread) {
++		return FALSE;
++	}
++
++	/* The present frame must be conventional RAM of the validated
++	 * guest arena, not one of the shared Linux gate frames. */
++	ppn = pmap_find_phys_nofault(kernel_pmap, saved_state->cr2);
++	return ppn != 0 && pmap_valid_page(ppn);
++}
++
++/*
++ * Until user execution and the remaining fault classes are implemented,
++ * report these terminal exceptions via the existing scalar panic path.
++ * Never pass a fault structure on a guest-only stack to Linux.
++ */
++static void __dead2
++linux64_fatal_trap(boolean_t from_user, int vector, uint64_t error,
++    uint64_t cr2, uint64_t rip, uint64_t rsp, uint64_t rflags,
++    kern_return_t result)
++{
++	panic("LINUX64: unhandled %s trap vector %d error 0x%llx "
++	    "cr2 0x%llx rip 0x%llx rsp 0x%llx rflags 0x%llx vm_result %d",
++	    from_user ? "user" : "kernel", vector,
++	    (unsigned long long)error, (unsigned long long)cr2,
++	    (unsigned long long)rip, (unsigned long long)rsp,
++	    (unsigned long long)rflags, result);
+ }
+ 
+ /*
+@@ -702,23 +767,20 @@
+ 
+ 	is_user = (vaddr < VM_MAX_USER_PAGE_ADDRESS);
+ 
+-	/*
+-	 * LINUX64 (xnulinux): report a kernel fault to the Linux host before XNU
+-	 * panics. The host owns the page tables while XNU is parked, so it is the
+-	 * only side that can decide whether this address can be repaired.
+-	 */
+-	if (linux64_hook && (type == T_PAGE_FAULT || type == T_GENERAL_PROTECTION ||
+-	    type == T_INVALID_OPCODE || type == T_STACK_FAULT)) {
+-		struct linux64_x86_fault lx = {
+-		    .vector     = (uint64_t)type,
+-		    .error_code = saved_state->isf.err,
+-		    .cr2        = saved_state->cr2,
+-		    .rip        = saved_state->isf.rip,
+-		    .rsp        = saved_state->isf.rsp,
+-		    .rflags     = saved_state->isf.rflags,
+-		};
+-
+-		linux64_kernel_fault(&lx);
++	if (linux64_hook) {
++		/* The hardware interrupt gate has cleared real IF, but has
++		 * not changed XNU's virtual IF. Snapshot and mask the latter
++		 * for the trap prologue, without ever setting saved RFLAGS.IF. */
++		intr = ml_set_interrupts_enabled(FALSE);
++
++		if ((type == T_PAGE_FAULT &&
++		    !linux64_guest_write_fault(saved_state, thread, intr, trap_pl)) ||
++		    type == T_GENERAL_PROTECTION || type == T_INVALID_OPCODE ||
++		    type == T_STACK_FAULT) {
++			linux64_fatal_trap(FALSE, type, saved_state->isf.err,
++			    saved_state->cr2, saved_state->isf.rip,
++			    saved_state->isf.rsp, saved_state->isf.rflags, KERN_FAILURE);
++		}
+ 	}
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -822,7 +884,13 @@
+ 		}
+ 	}
+ 
+-	(void) ml_set_interrupts_enabled(intr);
++	if (linux64_hook) {
++		/* Restore the virtual flag itself. This is an exception
++		 * prologue, not a cooperative timer/AST polling boundary. */
++		linux64_vint[linux64_cpu_slot()] = intr;
++	} else {
++		(void) ml_set_interrupts_enabled(intr);
++	}
+ 
+ 	switch (type) {
+ 	case T_NO_FPU:
+@@ -954,6 +1022,15 @@
+ 			goto common_return;
+ 		}
+ debugger_entry:
++		if (linux64_hook && type == T_PAGE_FAULT) {
++			/* The guest VM path and ordinary recovery-table handling
++			 * have had their opportunity. No physical debugger or
++			 * host-side page-table repair is available. */
++			(void) ml_set_interrupts_enabled(FALSE);
++			linux64_fatal_trap(FALSE, type, saved_state->isf.err,
++			    saved_state->cr2, saved_state->isf.rip,
++			    saved_state->isf.rsp, saved_state->isf.rflags, fault_result);
++		}
+ 		/* Ensure that the i386_kernel_state at the base of the
+ 		 * current thread's stack (if any) is synchronized with the
+ 		 * context at the moment of the trap, to facilitate
+@@ -982,6 +1059,12 @@
+ 		traptrace_end(traptrace_index, mach_absolute_time());
+ 	}
+ #endif
++	if (linux64_hook) {
++		/* A recovery prologue can have returned before the normal
++		 * restore point. Preserve virtual IF independently of iret,
++		 * without polling on the exception-return stack. */
++		linux64_vint[linux64_cpu_slot()] = intr;
++	}
+ 	return;
+ }
+ 
+@@ -1131,16 +1214,8 @@
+ #endif
+ 		if (linux64_hook && (type == T_PAGE_FAULT || type == T_GENERAL_PROTECTION ||
+ 		    type == T_INVALID_OPCODE || type == T_STACK_FAULT)) {
+-			struct linux64_x86_fault lx = {
+-			    .vector     = (uint64_t)type,
+-			    .error_code = regs->isf.err,
+-			    .cr2        = regs->cr2,
+-			    .rip        = regs->isf.rip,
+-			    .rsp        = regs->isf.rsp,
+-			    .rflags     = regs->isf.rflags,
+-			};
+-
+-			linux64_user_fault(&lx);
++			linux64_fatal_trap(TRUE, type, regs->isf.err, regs->cr2,
++			    regs->isf.rip, regs->isf.rsp, regs->isf.rflags, KERN_FAILURE);
+ 		}
+ 	} else {
+ 		x86_saved_state32_t     *regs;
+@@ -1159,16 +1234,8 @@
+ #endif
+ 		if (linux64_hook && (type == T_PAGE_FAULT || type == T_GENERAL_PROTECTION ||
+ 		    type == T_INVALID_OPCODE || type == T_STACK_FAULT)) {
+-			struct linux64_x86_fault lx = {
+-			    .vector     = (uint64_t)type,
+-			    .error_code = regs->err,
+-			    .cr2        = regs->cr2,
+-			    .rip        = regs->eip,
+-			    .rsp        = regs->uesp,
+-			    .rflags     = regs->efl,
+-			};
+-
+-			linux64_user_fault(&lx);
++			linux64_fatal_trap(TRUE, type, regs->err, regs->cr2,
++			    regs->eip, regs->uesp, regs->efl, KERN_FAILURE);
+ 		}
+ 	}
+ 

@@ -13,7 +13,9 @@
 #ifndef _LINUX_FKI_X86_H
 #define _LINUX_FKI_X86_H
 
-#define FKI_X86_VERSION 2
+#define FKI_X86_VERSION 3
+#include "fki_x86_layout.h"
+#define FKI_X86_ENTER_FAILED (~0UL)
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -50,8 +52,10 @@ extern volatile unsigned long fki_x86_phase_arg;
 /* site3 snapshot of _linux64_hook before the CR3 switch (diagnostic). */
 extern volatile unsigned long xnu_site3_hook_pre;
 void fki_x86_phase_set(unsigned long phase, unsigned long arg);
-/* Fill a zeroed XSAVE buffer with a sane FPU/SIMD state for a foreign world. */
-void fki_x86_fpstate_save(void *buf);
+/* Allocate exactly the checked standard XSAVE geometry, then initialize
+ * a guest-owned buffer with a sane FP/SIMD state and an explicit XCR0. */
+int fki_x86_fpstate_size(unsigned long *bytes);
+int fki_x86_fpstate_init(void *buf, unsigned long bytes, fki_u64 *initial_mask);
 int fki_region_alloc(unsigned long size, struct fki_region *r);
 void fki_region_free(struct fki_region *r);
 /* A named blob from the firmware search path. */
@@ -149,14 +153,67 @@ struct fki_x86_state {
 	fki_u64 sfmask;
 	fki_u64 xsave_va;           /* caller-owned buffer */
 	fki_u64 xsave_size;
+	/* Captured selectors identify a descriptor owner, not its cached base.
+	 * gdt_rw_base and tss_access are validated by the Linux-side owner
+	 * preparation code before EACH load; never derived from STR alone. */
+	fki_u64 cs, ss, ldtr, gdt_rw_base, tss_access;
+	fki_u64 cr0, cr4, xcr0, fs_base;
+	fki_u64 ds, es, fs_sel, gs_sel;
+	fki_u64 sysenter_cs, sysenter_esp, sysenter_eip;
 };
 
-/* Enter/leave a foreign context on this CPU: no preemption, no IRQs.
- * The FP/SIMD/XSAVE state of the current task is saved first. */
-unsigned long fki_x86_enter(const struct fki_x86_state *foreign, struct fki_x86_state *saved);
-void fki_x86_leave(unsigned long cookie, struct fki_x86_state *saved, struct fki_x86_state *foreign);
-/* Swap only the GS-base pair and syscall MSRs (caller is already in the foreign world). */
-void fki_x86_swap_user_state(const struct fki_x86_state *load, struct fki_x86_state *save);
+/* The asm-only layout header and this C declaration must remain identical. */
+#ifdef __cplusplus
+#define FKI_STATE_STATIC_ASSERT static_assert
+#else
+#define FKI_STATE_STATIC_ASSERT _Static_assert
+#endif
+#define FKI_STATE_FIELD_CHECK(field, off) \
+	FKI_STATE_STATIC_ASSERT(__builtin_offsetof(struct fki_x86_state, field) == off, "fki_x86_state: " #field)
+FKI_STATE_FIELD_CHECK(cr3, FS_CR3);
+FKI_STATE_FIELD_CHECK(idt_base, FS_IDT_BASE);
+FKI_STATE_FIELD_CHECK(gdt_base, FS_GDT_BASE);
+FKI_STATE_FIELD_CHECK(idt_limit, FS_IDT_LIMIT);
+FKI_STATE_FIELD_CHECK(gdt_limit, FS_GDT_LIMIT);
+FKI_STATE_FIELD_CHECK(tr, FS_TR);
+FKI_STATE_FIELD_CHECK(gs_base, FS_GS_BASE);
+FKI_STATE_FIELD_CHECK(kernel_gs_base, FS_KERNEL_GS_BASE);
+FKI_STATE_FIELD_CHECK(star, FS_STAR);
+FKI_STATE_FIELD_CHECK(lstar, FS_LSTAR);
+FKI_STATE_FIELD_CHECK(cstar, FS_CSTAR);
+FKI_STATE_FIELD_CHECK(sfmask, FS_SFMASK);
+FKI_STATE_FIELD_CHECK(xsave_va, FS_XSAVE_VA);
+FKI_STATE_FIELD_CHECK(xsave_size, FS_XSAVE_SIZE);
+FKI_STATE_FIELD_CHECK(cs, FS_CS);
+FKI_STATE_FIELD_CHECK(ss, FS_SS);
+FKI_STATE_FIELD_CHECK(ldtr, FS_LDTR);
+FKI_STATE_FIELD_CHECK(gdt_rw_base, FS_GDT_RW_BASE);
+FKI_STATE_FIELD_CHECK(tss_access, FS_TSS_ACCESS);
+FKI_STATE_FIELD_CHECK(cr0, FS_CR0);
+FKI_STATE_FIELD_CHECK(cr4, FS_CR4);
+FKI_STATE_FIELD_CHECK(xcr0, FS_XCR0);
+FKI_STATE_FIELD_CHECK(fs_base, FS_FS_BASE);
+FKI_STATE_FIELD_CHECK(ds, FS_DS);
+FKI_STATE_FIELD_CHECK(es, FS_ES);
+FKI_STATE_FIELD_CHECK(fs_sel, FS_FS_SEL);
+FKI_STATE_FIELD_CHECK(gs_sel, FS_GS_SEL);
+FKI_STATE_FIELD_CHECK(sysenter_cs, FS_SYSENTER_CS);
+FKI_STATE_FIELD_CHECK(sysenter_esp, FS_SYSENTER_ESP);
+FKI_STATE_FIELD_CHECK(sysenter_eip, FS_SYSENTER_EIP);
+FKI_STATE_STATIC_ASSERT(sizeof(struct fki_x86_state) == FS_SIZE, "fki_x86_state size");
+#undef FKI_STATE_STATIC_ASSERT
+#undef FKI_STATE_FIELD_CHECK
+
+/* Enter/leave a foreign context on this CPU: mask real IRQs and preemption.
+ * Enter returns the original IRQ cookie, or FKI_X86_ENTER_FAILED after
+ * restoring Linux state if preparation rejected the transition. Leave must
+ * begin on the parked Linux stack while guest CR3 is still active; the raw
+ * asm captures the guest before switching CR3 and restoring Linux's owners.
+ * Leave returns nonzero if the captured guest state cannot safely resume;
+ * Linux state is already restored, and this includes terminal guest returns.
+ * This is a cooperative VM experiment, not an NMI-atomic isolation boundary. */
+unsigned long fki_x86_enter(struct fki_x86_state *foreign, struct fki_x86_state *saved);
+int fki_x86_leave(unsigned long cookie, struct fki_x86_state *saved, struct fki_x86_state *foreign);
 
 /* Cooperative BSP only: give Linux a slice after fki_x86_leave() has
  * restored its own CR3, IRQs and preemption. Idle takes a relative scalar

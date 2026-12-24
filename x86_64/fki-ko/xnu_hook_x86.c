@@ -49,6 +49,8 @@ static union {
 	struct {
 		xnu_hook_kernel_tables_fn verify;
 		const struct xnu_kernel_tables_snapshot *ledger;
+		uint64_t tables_root;
+		unsigned int desc_stage;
 	} state;
 	unsigned char page[PAGE_SIZE];
 } kernel_tables_registration __aligned(PAGE_SIZE);
@@ -150,10 +152,13 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		WRITE_ONCE(kernel_tables_registration.state.verify, NULL);
 		copy = (void *)READ_ONCE(kernel_tables_registration.state.ledger);
 		WRITE_ONCE(kernel_tables_registration.state.ledger, NULL);
+		kernel_tables_registration.state.tables_root = 0;
+		kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_BOOT;
+		fki_desc_private_reset();
 		vfree(copy);
 		return 0;
 	}
-	if (!xnu_kernel_tables_layout_valid(ledger))
+	if (!xnu_kernel_tables_layout_valid(ledger) || !ledger->verify_desc)
 		return -EINVAL;
 	if (READ_ONCE(kernel_tables_registration.state.verify) ||
 	    READ_ONCE(kernel_tables_registration.state.ledger))
@@ -163,16 +168,53 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		return -ENOMEM;
 	*copy = *ledger;
 	if (!kernel_tables_page_private(copy, &kernel_tables_registration) ||
-	    !kernel_tables_page_private(copy, copy)) {
+	    !kernel_tables_page_private(copy, copy) ||
+	    !kernel_tables_page_private(copy, fki_desc_private_page())) {
 		pr_err("xnu: KERNEL_TABLES ledger overlaps explicit shared mappings\n");
 		vfree(copy);
 		return -EACCES;
 	}
+	fki_desc_private_reset();
+	kernel_tables_registration.state.tables_root = 0;
+	kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_BOOT;
 	WRITE_ONCE(kernel_tables_registration.state.ledger, copy);
 	smp_store_release(&kernel_tables_registration.state.verify, fn);
 	return 0;
 }
 EXPORT_SYMBOL(xnu_hook_set_kernel_tables_verify);
+
+int fki_desc_check_guest(struct fki_x86_state *state)
+{
+    const struct xnu_kernel_tables_snapshot *ledger =
+        READ_ONCE(kernel_tables_registration.state.ledger);
+    if (!ledger || !ledger->verify_desc)
+        return -EINVAL;
+    return ledger->verify_desc(ledger, state,
+        kernel_tables_registration.state.tables_root,
+        kernel_tables_registration.state.desc_stage);
+}
+
+/* The two standard XSAVE areas are Linux-owned and deliberately absent from
+ * the foreign arena/bridge map. Bound each private backing page before use. */
+int fki_desc_buffers_private(const void *host, unsigned long host_size,
+    const void *guest, unsigned long guest_size)
+{
+    const struct xnu_kernel_tables_snapshot *ledger =
+        READ_ONCE(kernel_tables_registration.state.ledger);
+    unsigned long h = (unsigned long)host, g = (unsigned long)guest, i;
+    if (!ledger || !h || !g || ((h | g | host_size | guest_size) & (PAGE_SIZE - 1)) ||
+        !host_size || !guest_size || host_size > 65536 || guest_size > 65536 ||
+        host_size > ULONG_MAX - h || guest_size > ULONG_MAX - g ||
+        (h < g + guest_size && g < h + host_size))
+        return 0;
+    for (i = 0; i < host_size; i += PAGE_SIZE)
+        if (!kernel_tables_page_private(ledger, (const void *)(h + i)))
+            return 0;
+    for (i = 0; i < guest_size; i += PAGE_SIZE)
+        if (!kernel_tables_page_private(ledger, (const void *)(g + i)))
+            return 0;
+    return 1;
+}
 
 /* SITE_TAG markers go only to the lock-free ring; the logger thread writes
  * them to xnu-boot.log. No printk() here: the observed hang at tag 0x48 was
@@ -430,12 +472,36 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 
 		/* a1 is a raw CR3 value, not a dereferenceable guest pointer.
 		 * The loader owns the only bounded verification view. */
-		if (!verify || !ledger || a2) {
+        const struct fki_x86_state *capture = fki_desc_last_guest();
+		if (!verify || !ledger || a2 || !capture || capture->cr3 != a1 ||
+            kernel_tables_registration.state.desc_stage != XNU_DESC_STAGE_BOOT ||
+            verify(ledger, a1)) {
 			pr_err("xnu: invalid KERNEL_TABLES request\n");
 			return 1;
 		}
-		return verify(ledger, a1) ? 1 : 0;
+        kernel_tables_registration.state.tables_root = a1;
+        kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_TABLES;
+        return 0;
 	}
+
+    case LINUX64_CALL_DESC_READY: {
+        const struct xnu_kernel_tables_snapshot *ledger =
+            READ_ONCE(kernel_tables_registration.state.ledger);
+        const struct fki_x86_state *capture = fki_desc_last_guest();
+        struct fki_x86_state checked;
+        if (a1 != 1 || a2 || !ledger || !capture ||
+            kernel_tables_registration.state.desc_stage != XNU_DESC_STAGE_TABLES)
+            return 1;
+        checked = *capture;
+        if (ledger->verify_desc(ledger, &checked,
+            kernel_tables_registration.state.tables_root, XNU_DESC_STAGE_READY)) {
+            pr_err("xnu: descriptor readiness rejected\n");
+            return 1;
+        }
+        kernel_tables_registration.state.desc_stage = XNU_DESC_STAGE_READY;
+        pr_info("xnu: descriptor readiness verified live GDT/IDT/TSS/LDT\n");
+        return 0;
+    }
 
 	case LINUX64_CALL_CPU_START:
 	case LINUX64_CALL_CPU_HALT:

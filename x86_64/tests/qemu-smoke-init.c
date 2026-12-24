@@ -200,6 +200,7 @@ int main(void)
                 ready = strstr(trace, "site tag done a1=0x585301\n") &&
                         strstr(trace, "site tag done a1=0x585302\n") &&
                         strstr(trace, "site tag done a1=0x585304\n") &&
+                        strstr(trace, "site tag done a1=0x585305\n") &&
                         strstr(trace, "\nxnu log: XNUSMOKE LOG OK\n");
                 if (private_stack)
                     ready = ready && strstr(trace, "site tag done a1=0x585300\n") &&

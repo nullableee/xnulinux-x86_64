@@ -43,6 +43,7 @@ enum linux64_call {
 	LINUX64_CALL_IPI            = 841,	/* reserved for host IPI delivery; rejected in BSP-only mode */
 	LINUX64_CALL_CPU_HALT       = 842,	/* reserved for AP halt; rejected in BSP-only mode */
 	LINUX64_CALL_FAULT          = 843,	/* a1 = struct linux64_x86_fault: unhandled kernel fault, ends the run */
+	LINUX64_CALL_DESC_READY     = 844,	/* a1 = 1, a2 = 0; validate final BSP descriptor owner */
 	LINUX64_CALL_CONSOLE_READ   = 993,
 	LINUX64_CALL_RAMDISK_RW     = 994,
 	LINUX64_CALL_RAMDISK_SIZE   = 995,

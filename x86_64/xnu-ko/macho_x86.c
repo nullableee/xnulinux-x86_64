@@ -250,6 +250,68 @@ static int in_named_section(const struct xnu_image_x86 *img, const char *name,
 	return 0;
 }
 
+/* Descriptor bootstrap writes must remain entirely in the actual __HIB,__desc
+ * data section, never the adjacent executable trampoline or a segment hole. */
+int macho_x86_hib_desc_span(const struct xnu_image_x86 *img, u64_t va, u64_t size)
+{
+    FOR_EACH_LC(img, l) {
+        const struct seg64 *seg = (const void *)l;
+        const struct sect64 *sec;
+        u32_t i;
+
+        if (l->cmd != LC_SEGMENT_64 || !(seg->initprot & 2) ||
+            strncmp(seg->segname, "__HIB", sizeof(seg->segname)) ||
+            va < seg->vmaddr || !fits(va - seg->vmaddr, size, seg->vmsize))
+            continue;
+        sec = (const void *)(seg + 1);
+        for (i = 0; i < seg->nsects; i++, sec++)
+            if (!strncmp(sec->segname, "__HIB", sizeof(sec->segname)) &&
+                !strncmp(sec->sectname, "__desc", sizeof(sec->sectname)) &&
+                va >= sec->addr && fits(va - sec->addr, size, sec->size))
+                return 1;
+    }
+    return 0;
+}
+
+/* Explicit, original smoke image clone; not a generic guest-created root. */
+int macho_x86_hib_altroot_span(const struct xnu_image_x86 *img, u64_t va)
+{
+    FOR_EACH_LC(img, l) {
+        const struct seg64 *seg = (const void *)l;
+        const struct sect64 *sec;
+        u32_t i;
+        if (l->cmd != LC_SEGMENT_64 || !(seg->initprot & 2) ||
+            strncmp(seg->segname, "__HIB", sizeof(seg->segname)) ||
+            va < seg->vmaddr || !fits(va - seg->vmaddr, 4096, seg->vmsize))
+            continue;
+        sec = (const void *)(seg + 1);
+        for (i = 0; i < seg->nsects; i++, sec++)
+            if (!strncmp(sec->segname, "__HIB", sizeof(sec->segname)) &&
+                !strncmp(sec->sectname, "__altroot", sizeof(sec->sectname)) &&
+                va == sec->addr && sec->size == 4096 && (sec->flags & 0xffU) == 1)
+                return 1;
+    }
+    return 0;
+}
+
+int macho_x86_boot_trap_span(const struct xnu_image_x86 *img, u64_t va)
+{
+    FOR_EACH_LC(img, l) {
+        const struct seg64 *seg = (const void *)l;
+        const struct sect64 *sec;
+        u32_t i;
+        if (l->cmd != LC_SEGMENT_64 || !(seg->initprot & 4) ||
+            va < seg->vmaddr || !fits(va - seg->vmaddr, 1, seg->vmsize))
+            continue;
+        sec = (const void *)(seg + 1);
+        for (i = 0; i < seg->nsects; i++, sec++)
+            if (va >= sec->addr && fits(va - sec->addr, 1, sec->size) &&
+                (sec->flags & 0x80000400U)) /* instructions */
+                return 1;
+    }
+    return 0;
+}
+
 int macho_x86_hosted_layout(const struct xnu_image_x86 *img, u64_t entry,
     u64_t hook, u64_t slide)
 {

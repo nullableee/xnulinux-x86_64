@@ -1,0 +1,57 @@
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -659,7 +659,12 @@
+ 		master_boot_idt64
+ 	};
+ 
+-	if (master) {
++	if (linux64_hook) {
++		/* Hosted entry has already validated and encoded the real bootstrap
++		 * IDT, and has loaded the guest's canonical GDT, CS/SS and TSS.
++		 * Fixing these gates a second time would corrupt every handler. */
++		vstart_idt.size = sizeof(master_boot_idt64) - 1;
++	} else if (master) {
+ 		fix_desc64(master_boot_idt64, 32);
+ 	}
+ 	lidt((void *)&vstart_idt);
+@@ -883,19 +888,13 @@
+ 		Idle_PTs_init();
+ 		postcode(VSTART_IDLE_PTS_INIT);
+ 		if (linux64_hook) {
++			/* Idle_PTs_init has already installed the new CR3. Verify its
++			 * bridge and bootstrap descriptor mappings before any ordinary
++			 * upcall tries to resume via this new page-table owner. */
++			linux64_call2(LINUX64_CALL_KERNEL_TABLES,
++			    (unsigned long)ID_MAP_VTOP(IdlePML4), 0);
+ 			linux64_call2(LINUX64_CALL_KPRINTF,
+ 			    (unsigned long)"xnu: Idle_PTs_init done\n", 0);
+-		}
+-
+-		/*
+-		 * LINUX64: ask the host to install the shared kernel PML4 entries
+-		 * (host call gate, console and device windows) into our page table.
+-		 * The ID map is still active here, so this is the host's own CR3
+-		 * we are handing over: fki_x86_enter() will switch to IdlePML4.
+-		 */
+-		if (linux64_hook) {
+-			linux64_call2(LINUX64_CALL_KERNEL_TABLES,
+-			    (unsigned long)ID_MAP_VTOP(IdlePML4), 0);
+ 		}
+ 
+ #if KASAN
+@@ -915,6 +914,14 @@
+ 		cpu_desc_init(cpu_datap(0));
+ 		postcode(VSTART_CPU_DESC_INIT);
+ 		cpu_desc_load(cpu_datap(0));
++		if (linux64_hook) {
++			/* DESC_READY: scalar token, no guest pointer. Linux verifies the
++			 * observed GDTR/IDTR/TR/LDTR and exact DBLMAP PFNs before the
++			 * first re-entry using this final descriptor owner. Keep this
++			 * local so old external-header dependency closures stay valid.
++			 * Must match LINUX64_CALL_DESC_READY in the hosted ABI. */
++			linux64_call2(844, 1, 0);
++		}
+ 
+ 		postcode(VSTART_CPU_MODE_INIT);
+ 		cpu_syscall_init(cpu_datap(0)); /* cpu_syscall_init() will be
