@@ -1,0 +1,21 @@
+diff --git a/iokit/Makefile b/iokit/Makefile
+index b038fc2..6daab14 100644
+--- a/iokit/Makefile
++++ b/iokit/Makefile
+@@ -12,6 +12,16 @@ INSTINC_SUBDIRS = IOKit System IOKitUser Exclaves
+ # Command Line Tools.  They are not needed to build the hosted x86_64 kernel.
+ EXPINC_SUBDIRS = IOKit Exclaves
+ 
++# The Linux build may supply a verified IIG implementation/replay bundle.
++# Export those real declarations for all components, not only IOKit's local
++# build. In particular libkern's OSObject dispatch declarations must never
++# resolve to the incomplete EXTERNAL_HEADERS fallbacks in this mode.
++ifeq ($(XNU_HOST_PLATFORM),Linux)
++ifeq ($(XNU_REAL_IIG),1)
++EXPINC_SUBDIRS += DriverKit
++endif
++endif
++
+ COMP_SUBDIRS = conf
+ 
+ include $(MakeInc_rule)

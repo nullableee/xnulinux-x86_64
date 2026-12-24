@@ -27,6 +27,14 @@ linker needs private host libraries. XNU_HOST_MACHO_HEADERS and
 XNU_HOST_MACHO_LIBDIR select native cctools headers/libraries for Linux SETUP
 utilities. HOST_TCSH can select a locally provided tcsh. Build resource usage
 is limited to one make job.
+
+IIG_BUNDLE selects the unpacked verified Xcode-generated source bundle. No
+implicit fallback to the old local placeholder iig-linux is allowed.
+Alternatively, IIG_TOOL and IIG_TOOL_SHA256 select an explicit verified native
+IIG candidate; IIG_REFERENCE_KERNEL and IIG_REFERENCE_KERNEL_SHA256 provide
+an authenticated same-tag Apple-built XNU for the native RPC ID gate.
+Optional IIG_RESOURCE_DIR selects its host Clang resource directory.
+Native IIG preflight proves generated pairs and IDs, not complete Apple ABI.
 HELP
 }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
@@ -143,7 +151,8 @@ while (($#)); do
                 migcom) p=$XNU_LINUX_MIGCOM ;;
                 mig) p=$XNU_LINUX_MIG ;;
                 ld) p=$XNU_LINUX_WRAPPERS/darwin-ld ;;
-                ar|ranlib|lipo|nm|strip|libtool|otool|nmedit|unifdef|dsymutil|codesign_allocate|iig|ctf_insert|ctfconvert|ctfmerge|ctfdump) p=$XNU_LINUX_TC/bin/$2 ;;
+                iig) p=${XNU_LINUX_IIG:-} ;;
+                ar|ranlib|lipo|nm|strip|libtool|otool|nmedit|unifdef|dsymutil|codesign_allocate|ctf_insert|ctfconvert|ctfmerge|ctfdump) p=$XNU_LINUX_TC/bin/$2 ;;
                 gm4) p=$(command -v m4) ;;
                 git|python3|flex|bison|gawk|tcsh) p=$(command -v "$2") ;;
                 objdump) p=$(command -v llvm-objdump) ;;
@@ -325,6 +334,83 @@ fi
 if ! grep -q 'XNU_TARGET_DEPLOYMENT_VERSION' "$src/makedefs/MakeInc.def"; then
     blocked 'Source build rules need a separate target deployment version (26.0) without falsifying SDKVERSION.'
 fi
+# The old ravynOS iig-linux writes raw DSL/empty implementation comments. Do
+# not discover it automatically, even if it is executable. Either replay an
+# exact authenticated Xcode-generated source bundle or explicitly validate a
+# native candidate against the known Apple-built XNU artifact.
+iig_replay="$here/linux/iig-replay.py"
+iig_selected=
+if ! grep -Fq 'ifeq ($(XNU_REAL_IIG),1)' "$src/iokit/Makefile"; then
+    blocked 'Source lacks Linux-only restoration of real DriverKit header export (driverkit-export.patch).'
+fi
+if [[ -n ${IIG_BUNDLE:-} && -n ${IIG_TOOL:-} ]]; then
+    blocked 'Specify IIG_BUNDLE or IIG_TOOL, not both.'
+elif [[ -n ${IIG_BUNDLE:-} ]]; then
+    if iig_bundle=$(realpath -e -- "$IIG_BUNDLE") &&
+       "$iig_replay" --verify "$src" "$iig_bundle" > "$run/probe/iig.log" 2>&1; then
+        manifest_sha=$(sed -n 's/^.*manifest SHA256 //p' "$run/probe/iig.log")
+        if [[ $manifest_sha =~ ^[0-9a-f]{64}$ ]]; then
+            export XNU_IIG_SOURCE="$src" XNU_IIG_BUNDLE="$iig_bundle" XNU_IIG_OUTPUT_ROOT="$run/obj"
+            export XNU_IIG_MANIFEST_SHA256="$manifest_sha"
+            iig_selected="$iig_replay"
+            cat "$run/probe/iig.log"
+            printf 'iig_source=bundle\niig_manifest_sha256=%s\n' "$manifest_sha" >> "$run/inputs.txt"
+        else
+            blocked 'IIG manifest verification did not return a digest.'
+        fi
+    else
+        blocked "IIG generated-source bundle validation failed: $run/probe/iig.log"
+    fi
+elif [[ -n ${IIG_TOOL:-} ]]; then
+    candidate=$(command -v -- "$IIG_TOOL" || true)
+    if [[ $candidate != /* || ! -x $candidate || $candidate == *[[:space:]]* || ! ${IIG_TOOL_SHA256:-} =~ ^[0-9a-f]{64}$ ]] ||
+       ! printf '%s  %s\n' "$IIG_TOOL_SHA256" "$candidate" | sha256sum -c - > "$run/probe/iig-tool-sha.log" 2>&1; then
+        blocked 'IIG_TOOL needs an absolute, executable verified native generator and expected IIG_TOOL_SHA256.'
+    elif [[ -z ${IIG_REFERENCE_KERNEL:-} || ! ${IIG_REFERENCE_KERNEL_SHA256:-} =~ ^[0-9a-f]{64}$ ]]; then
+        blocked 'Native IIG requires IIG_REFERENCE_KERNEL and IIG_REFERENCE_KERNEL_SHA256 for an authenticated same-tag Apple-built kernel.'
+    else
+        export XNU_IIG_NATIVE_TOOL="$candidate"
+        export XNU_IIG_RESOURCE_DIR="${IIG_RESOURCE_DIR:-$("$host_cc" -print-resource-dir)}"
+        cat > "$run/bin/native-iig" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+# A source-built Linux IIG uses the host Clang resource headers but targets
+# Darwin. Append those two flags after the IIG/compiler argument delimiter.
+[[ " $* " == *" -- "* ]] || exit 2
+exec "$XNU_IIG_NATIVE_TOOL" "$@" --target=x86_64-apple-macos26.0 -resource-dir "$XNU_IIG_RESOURCE_DIR"
+WRAPPER
+        chmod 700 "$run/bin/native-iig"
+        probe_iig="$run/probe/native-iig"
+        mkdir -p "$probe_iig/bsd/sys" "$probe_iig/iokit/DriverKit" "$probe_iig/iokit/Tests/TestServices"
+        if [[ -d $XNU_IIG_RESOURCE_DIR/include ]] && (
+            # Use real, freshly generated XNU setup headers, not another
+            # build's stale exported headers or a dummy symbol-alias file.
+            "$src/bsd/sys/make_posix_availability.sh" "$probe_iig/bsd/sys/_posix_availability.h" || exit 1
+            "$src/bsd/sys/make_symbol_aliasing.sh" "$sdk" "$probe_iig/bsd/sys/_symbol_aliasing.h" || exit 1
+            flags=(-I"$src/iokit" -I"$src/osfmk" -I"$src/bsd" -I"$probe_iig/bsd" -I"$src/EXTERNAL_HEADERS" -isysroot "$sdk"
+                   -x c++ -std=gnu++2b -D__IIG=1 -DDRIVERKIT_PRIVATE=1 -DPRIVATE_WIFI_ONLY=1 -DXNU_PLATFORM_MacOSX)
+            for definition in "$src"/iokit/DriverKit/*.iig "$src"/iokit/Tests/TestServices/*.iig; do
+                rel=${definition#"$src/"}
+                stem=${rel%.iig}
+                extra=()
+                [[ $rel != iokit/DriverKit/* ]] || extra=(--framework-name DriverKit)
+                "$run/bin/native-iig" --def "$definition" --header "$probe_iig/$stem.h" \
+                    --impl "$probe_iig/$stem.iig.cpp" "${extra[@]}" -- "${flags[@]}" || exit 1
+            done
+            "$iig_replay" --verify-native "$src" "$probe_iig" "$IIG_REFERENCE_KERNEL" "$IIG_REFERENCE_KERNEL_SHA256" || exit 1
+        ) > "$run/probe/iig.log" 2>&1; then
+            iig_selected="$run/bin/native-iig"
+            tail -1 "$run/probe/iig.log"
+            printf 'iig_source=native-provisional\niig_tool=%s\niig_tool_sha256=%s\niig_reference_kernel_sha256=%s\n' \
+                "$candidate" "$IIG_TOOL_SHA256" "$IIG_REFERENCE_KERNEL_SHA256" >> "$run/inputs.txt"
+        else
+            blocked "Native IIG semantic/reference-ID verification failed: $run/probe/iig.log"
+        fi
+    fi
+else
+    blocked 'Verified IIG_BUNDLE or explicit IIG_TOOL with expected tool/reference kernel SHA256 required; old iig-linux is not valid.'
+fi
+export XNU_LINUX_IIG="$iig_selected"
 printf 'Preflight: %d blocker(s).\n' "$blockers"
 (( blockers == 0 )) || exit 3
 [[ $mode == build ]] || { echo 'PASS: preflight only; no full kernel build attempted.'; exit 0; }
@@ -339,7 +425,7 @@ mkdir -p "$run/obj" "$run/sym" "$run/dst"
 # Command-line overrides avoid Darwin-specific xcrun/sysctl discovery in the
 # unmodified top-level makefiles. SDKVERSION remains the real SDK version.
 opts=(
-    SHELL=/bin/bash XNU_HOST_PLATFORM=Linux ARCH_CONFIGS=X86_64 KERNEL_CONFIGS=DEVELOPMENT
+    SHELL=/bin/bash XNU_HOST_PLATFORM=Linux XNU_REAL_IIG=1 ARCH_CONFIGS=X86_64 KERNEL_CONFIGS=DEVELOPMENT
     RC_DARWIN_KERNEL_VERSION=25.5.0 RC_ProjectSourceVersion=12377.121.6
     BUILD_LTO=0 BUILD_WERROR=0 BUILD_DSYM=0 DO_CTFMERGE=0
     MAKEJOBS=-j1 KERNEL_BUILDS_IN_PARALLEL=1 SYSCTL_HW_PHYSICALCPU=1 SYSCTL_HW_LOGICALCPU=1
@@ -355,7 +441,7 @@ opts=(
     PYTHON="$(command -v python3)" GIT="$(command -v git)" AWK="$(command -v gawk)" PLUTIL="$plutil"
     OBJROOT="$run/obj" SYMROOT="$run/sym" DSTROOT="$run/dst"
 )
-[[ ! -x $tc/bin/iig ]] || opts+=(IIG="$tc/bin/iig")
+opts+=(IIG="$iig_selected")
 printf '%q ' make -j1 -C "$src" build "${opts[@]}" > "$run/make-command.txt"
 printf '\n' >> "$run/make-command.txt"
 log="$run/xnu-build.log"
