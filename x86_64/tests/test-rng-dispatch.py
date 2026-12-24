@@ -28,7 +28,7 @@ funcs = "\n".join(function(prefix) for prefix in (
     "static long fki_bounded_reply(",
 ))
 start = hook.index("\tcase LINUX64_CALL_RANDOM:", hook.index("long xnu_hook_x86("))
-cases = hook[start:hook.index("\tcase LINUX64_CALL_CONSOLE_WRITE:", start)]
+cases = hook[start:hook.index("\tcase LINUX64_CALL_AES_CBC:", start)]
 assert "hx(" not in funcs and "hx(" not in cases
 
 preamble = r'''

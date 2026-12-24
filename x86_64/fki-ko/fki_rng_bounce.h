@@ -47,26 +47,18 @@ fki_rng_bounce_layout_valid(const struct xnu_kernel_tables_snapshot *l)
 }
 
 /* The guest is parked on its single BSP and Linux owns the CPU. `capture`
- * is the private hardware snapshot from the gate, not a guest-provided
- * address or page-table pointer. `fill` is a host-local implementation and
- * gets exactly the validated KC physical backing's corresponding VA.
- * No write, including the completion word, occurs on any invalid request.
- * A host fill callback must validate its own inputs before its first write. */
+ * is a private hardware snapshot of the gate, not a guest-provided address.
+ * Verify the exact fixed page's live root/PFN/writability before accessing
+ * even the completion word. On rejection do not change the page or output. */
 static inline int
-fki_rng_bounce(const struct xnu_kernel_tables_snapshot *l,
+fki_reply_slot(const struct xnu_kernel_tables_snapshot *l,
     const struct fki_x86_state *capture, uint64_t tables_root,
-    unsigned int stage, unsigned long call, unsigned long a1, unsigned long a2,
-    int (*fill)(void *, unsigned int))
+    unsigned int stage, unsigned char **out)
 {
 	unsigned char *page;
-	uint64_t *completion;
 	int err;
-
-	if (!capture || !fill || a2 || !a1 ||
-	    (call != LINUX64_CALL_RANDOM && call != LINUX64_CALL_WALLCLOCK) ||
-	    a1 > LINUX64_REPLY_MAX_BYTES ||
-	    (call == LINUX64_CALL_WALLCLOCK && a1 != LINUX64_WALLCLOCK_BYTES) ||
-	    stage > XNU_DESC_STAGE_READY || !fki_rng_bounce_layout_valid(l))
+	if (!capture || !out || stage > XNU_DESC_STAGE_READY ||
+	    !fki_rng_bounce_layout_valid(l))
 		return -EINVAL;
 	if (stage == XNU_DESC_STAGE_BOOT) {
 		if (tables_root || !l->desc.boot_pt_pa ||
@@ -81,15 +73,38 @@ fki_rng_bounce(const struct xnu_kernel_tables_snapshot *l,
 	if (err)
 		return err;
 	page = (unsigned char *)l->kc_va + l->rng_offset;
-	completion = (uint64_t *)page;
-	if (__atomic_load_n(completion, __ATOMIC_ACQUIRE))
+	if (__atomic_load_n((uint64_t *)page, __ATOMIC_ACQUIRE))
 		return -EBUSY;
+	*out = page;
+	return 0;
+}
+
+/* A host fill callback must validate its own inputs before its first write.
+ * No write, including the completion word, occurs on any invalid request. */
+static inline int
+fki_rng_bounce(const struct xnu_kernel_tables_snapshot *l,
+    const struct fki_x86_state *capture, uint64_t tables_root,
+    unsigned int stage, unsigned long call, unsigned long a1, unsigned long a2,
+    int (*fill)(void *, unsigned int))
+{
+	unsigned char *page;
+	int err;
+
+	if (!fill || a2 || !a1 ||
+	    (call != LINUX64_CALL_RANDOM && call != LINUX64_CALL_WALLCLOCK) ||
+	    a1 > LINUX64_REPLY_MAX_BYTES ||
+	    (call == LINUX64_CALL_WALLCLOCK && a1 != LINUX64_WALLCLOCK_BYTES))
+		return -EINVAL;
+	err = fki_reply_slot(l, capture, tables_root, stage, &page);
+	if (err)
+		return err;
 	err = fill(page + LINUX64_REPLY_HEADER_SIZE, (unsigned int)a1);
 	if (err)
 		return err;
 	/* Ensure real payload writes are visible before guest observes success.
 	 * The exact token also detects old hosts that ignored scalar requests. */
-	__atomic_store_n(completion, ((uint64_t)call << 32) | a1, __ATOMIC_RELEASE);
+	__atomic_store_n((uint64_t *)page, ((uint64_t)call << 32) | a1, __ATOMIC_RELEASE);
 	return 0;
 }
+
 #endif

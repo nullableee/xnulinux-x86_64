@@ -44,6 +44,7 @@ enum linux64_call {
 	LINUX64_CALL_CPU_HALT       = 842,	/* reserved for AP halt; rejected in BSP-only mode */
 	LINUX64_CALL_FAULT          = 843,	/* a1 = struct linux64_x86_fault: unhandled kernel fault, ends the run */
 	LINUX64_CALL_DESC_READY     = 844,	/* a1 = 1, a2 = 0; validate final BSP descriptor owner */
+	LINUX64_CALL_AES_CBC        = 845,	/* a1 = key bytes | decrypt flag, a2 = block count; fixed image mailbox */
 	LINUX64_CALL_CONSOLE_READ   = 993,
 	LINUX64_CALL_RAMDISK_RW     = 994,
 	LINUX64_CALL_RAMDISK_SIZE   = 995,
@@ -67,6 +68,18 @@ enum linux64_call {
 #define LINUX64_REPLY_HEADER_SIZE 8u
 #define LINUX64_REPLY_MAX_BYTES (LINUX64_REPLY_PAGE_SIZE - LINUX64_REPLY_HEADER_SIZE)
 #define LINUX64_WALLCLOCK_BYTES 16u
+
+/* AES CBC uses the same fixed image mailbox, with no secret scalar args.
+ * Completion is initially zero. Key is padded to 32 bytes, IV is 16 bytes,
+ * and exactly blocks * 16 input bytes are replaced by actual output.
+ * Host wipes key/IV, guest wipes used payload before releasing the mailbox. */
+#define LINUX64_AES_KEY_MAX 32u
+#define LINUX64_AES_BLOCK_BYTES 16u
+#define LINUX64_AES_MAX_BLOCKS 32u
+#define LINUX64_AES_DECRYPT 0x100u
+#define LINUX64_AES_KEY_OFFSET 8u
+#define LINUX64_AES_IV_OFFSET 40u
+#define LINUX64_AES_DATA_OFFSET 56u
 
 /* x86-only scalar console message. Low byte is a count (0..8).
  * FLUSH terminates the current line even without a newline. */

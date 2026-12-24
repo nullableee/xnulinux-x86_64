@@ -1,0 +1,539 @@
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+@@ -43,6 +43,7 @@
+ 	LINUX64_CALL_IPI            = 841,	/* a1 = target APIC ID: set its pending-IPI word and wake it */
+ 	LINUX64_CALL_CPU_HALT       = 842,	/* a1 = APIC ID: park a secondary CPU until CPU_START */
+ 	LINUX64_CALL_FAULT          = 843,	/* a1 = struct linux64_x86_fault: unhandled kernel fault, ends the run */
++	LINUX64_CALL_AES_CBC        = 845,	/* a1 = key bytes | decrypt flag, a2 = block count; fixed image mailbox */
+ 	LINUX64_CALL_CONSOLE_READ   = 993,
+ 	LINUX64_CALL_RAMDISK_RW     = 994,
+ 	LINUX64_CALL_RAMDISK_SIZE   = 995,
+@@ -53,6 +54,18 @@
+ 	LINUX64_CALL_LOG_WORD       = 1002, /* a1 = packed bytes, a2 = length and flags; no pointer */
+ 	LINUX64_CALL_USER_ENTER     = 9100,	/* a1 = first user RIP */
+ };
++
++/* AES CBC uses the same fixed image mailbox, with no secret scalar args.
++ * Completion is initially zero. Key is padded to 32 bytes, IV is 16 bytes,
++ * and exactly blocks * 16 input bytes are replaced by actual output.
++ * Host wipes key/IV, guest wipes used payload before releasing the mailbox. */
++#define LINUX64_AES_KEY_MAX 32u
++#define LINUX64_AES_BLOCK_BYTES 16u
++#define LINUX64_AES_MAX_BLOCKS 32u
++#define LINUX64_AES_DECRYPT 0x100u
++#define LINUX64_AES_KEY_OFFSET 8u
++#define LINUX64_AES_IV_OFFSET 40u
++#define LINUX64_AES_DATA_OFFSET 56u
+ 
+ /* x86-only scalar console message. Low byte is a count (0..8).
+  * FLUSH terminates the current line even without a newline. */
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+--- a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+@@ -109,6 +109,12 @@
+ void linux64_random(void *buf, unsigned long len);
+ __UINT64_TYPE__ linux64_random_uniform(__UINT64_TYPE__ bound);
+ void linux64_read_wallclock(__UINT64_TYPE__ out[2]);
++/* Hosted AES CBC: bounded 1..32 blocks, 16/24/32-byte keys, explicit IV.
++ * All buffers stay in XNU; only verified mailbox bytes cross domains. */
++int linux64_aes_span_valid(const void *buffer, unsigned long len);
++void linux64_aes_cbc_chunk(unsigned int key_len, unsigned int decrypt,
++    const void *key, const void *iv, const void *input, void *output,
++    unsigned int blocks);
+ 
+ static inline void
+ linux64_count(enum linux64_counter c)
+diff --git a/osfmk/i386/linux64_x86.c b/osfmk/i386/linux64_x86.c
+--- a/osfmk/i386/linux64_x86.c
++++ b/osfmk/i386/linux64_x86.c
+@@ -176,6 +176,117 @@
+ 	}
+ }
+ 
++/* AES shares the already verified one-BSP reply page and its busy flag.
++ * Stage caller memory before claiming the page; a legitimate guest VM
++ * write fault must occur only after a response is private and VIF restored.
++ * No guest scheduling or recursive host reply while claimed. */
++int
++linux64_aes_span_valid(const void *buffer, unsigned long len)
++{
++	return linux64_reply_target_valid(buffer, len);
++}
++
++#define LINUX64_AES_LOCAL_PREFIX (LINUX64_AES_DATA_OFFSET - LINUX64_AES_KEY_OFFSET)
++#define LINUX64_AES_LOCAL_BYTES (LINUX64_AES_LOCAL_PREFIX + LINUX64_AES_MAX_BLOCKS * LINUX64_AES_BLOCK_BYTES)
++
++_Static_assert(LINUX64_AES_KEY_OFFSET == sizeof(__UINT64_TYPE__) &&
++    LINUX64_AES_IV_OFFSET == LINUX64_AES_KEY_OFFSET + LINUX64_AES_KEY_MAX &&
++    LINUX64_AES_DATA_OFFSET == LINUX64_AES_IV_OFFSET + LINUX64_AES_BLOCK_BYTES &&
++    LINUX64_AES_LOCAL_BYTES <= LINUX64_REPLY_PAYLOAD_BYTES,
++    "Linux64 AES mailbox offsets");
++
++void
++linux64_aes_cbc_chunk(unsigned int key_len, unsigned int decrypt,
++    const void *key, const void *iv, const void *input, void *output,
++    unsigned int blocks)
++{
++	volatile unsigned char local[LINUX64_AES_LOCAL_BYTES];
++	const unsigned char *k = key, *v = iv, *src = input;
++	unsigned char *dst = output;
++	unsigned int slot, prior_vif;
++	unsigned long len, used, i;
++	__UINT64_TYPE__ token;
++	boolean_t valid;
++
++	if (!linux64_hook || (key_len != 16 && key_len != 24 && key_len != 32) ||
++	    decrypt > 1 || blocks == 0 || blocks > LINUX64_AES_MAX_BLOCKS) {
++		panic("LINUX64: invalid AES request shape");
++	}
++	len = blocks * LINUX64_AES_BLOCK_BYTES;
++	used = LINUX64_AES_LOCAL_PREFIX + len;
++	if (!linux64_aes_span_valid(key, key_len) ||
++	    !linux64_aes_span_valid(iv, LINUX64_AES_BLOCK_BYTES) ||
++	    !linux64_aes_span_valid(input, len) ||
++	    !linux64_aes_span_valid(output, len)) {
++		panic("LINUX64: invalid AES buffer");
++	}
++	if (__atomic_load_n(&linux64_reply_busy, __ATOMIC_ACQUIRE)) {
++		panic("LINUX64: recursive AES request");
++	}
++	/* Snapshot and zero pad; all caller memory is accessed under its own CR3
++	 * and with its original VIF. The local payload is private guest stack. */
++	for (i = 0; i < LINUX64_AES_KEY_MAX; i++) {
++		local[i] = i < key_len ? k[i] : 0;
++	}
++	for (i = 0; i < LINUX64_AES_BLOCK_BYTES; i++) {
++		local[LINUX64_AES_IV_OFFSET - LINUX64_AES_KEY_OFFSET + i] = v[i];
++	}
++	for (i = 0; i < len; i++) {
++		local[LINUX64_AES_LOCAL_PREFIX + i] = src[i];
++	}
++	token = ((__UINT64_TYPE__)LINUX64_CALL_AES_CBC << 32) | len;
++	slot = linux64_cpu_slot();
++	prior_vif = __atomic_exchange_n(&linux64_vint[slot], 0, __ATOMIC_ACQ_REL);
++	if (prior_vif > 1 || __atomic_exchange_n(&linux64_reply_busy, 1, __ATOMIC_ACQUIRE)) {
++		for (i = 0; i < used; i++) {
++			local[i] = 0;
++		}
++		panic("LINUX64: recursive AES request");
++	}
++	if (__atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) != 0) {
++		for (i = 0; i < used; i++) {
++			local[i] = 0;
++		}
++		__atomic_store_n(&linux64_reply_busy, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&linux64_vint[slot], prior_vif, __ATOMIC_RELEASE);
++		panic("LINUX64: stale AES reply");
++	}
++	for (i = 0; i < used; i++) {
++		linux64_rng_bounce.bytes[i] = local[i];
++		local[i] = 0;
++	}
++	/* Volatile stores and the call2 compiler memory clobber precede the
++	 * world switch. Only shape metadata, never keys/IV/data, is logged. */
++	linux64_call2(LINUX64_CALL_AES_CBC,
++	    key_len | (decrypt ? LINUX64_AES_DECRYPT : 0), blocks);
++	valid = __atomic_load_n(&linux64_rng_bounce.completed, __ATOMIC_ACQUIRE) == token;
++	for (i = 0; i < used; i++) {
++		if (i < LINUX64_AES_LOCAL_PREFIX) {
++			/* A correct host consumed and scrubbed the key and IV. */
++			if (linux64_rng_bounce.bytes[i] != 0) {
++				valid = FALSE;
++			}
++		} else {
++			local[i] = linux64_rng_bounce.bytes[i];
++		}
++		linux64_rng_bounce.bytes[i] = 0;
++	}
++	__atomic_store_n(&linux64_rng_bounce.completed, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_reply_busy, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&linux64_vint[slot], prior_vif, __ATOMIC_RELEASE);
++	__asm__ volatile ("" ::: "memory");
++	if (!valid) {
++		for (i = 0; i < used; i++) {
++			local[i] = 0;
++		}
++		panic("LINUX64: missing or invalid AES reply");
++	}
++	for (i = 0; i < len; i++) {
++		dst[i] = local[LINUX64_AES_LOCAL_PREFIX + i];
++		local[LINUX64_AES_LOCAL_PREFIX + i] = 0;
++	}
++}
++
+ void
+ linux64_assert_report(const char *file, int line, const char *expr)
+ {
+diff --git a/libkern/crypto/corecrypto_aes.c b/libkern/crypto/corecrypto_aes.c
+--- a/libkern/crypto/corecrypto_aes.c
++++ b/libkern/crypto/corecrypto_aes.c
+@@ -31,10 +31,153 @@
+ #include <corecrypto/ccmode.h>
+ #include <corecrypto/ccaes.h>
+ #include <kern/debug.h>
++#include <libkern/libkern.h>
++#include <linux64/linux64_x86_64.h>
++
++/* The thin hosted kernel has no registered corecrypto kext. Do not invent
++ * g_crypto_funcs or reinterpret a native expanded context. For this x86
++ * hosted lifetime all legacy CBC/ECB contexts belong to Linux's bounded
++ * AES backend; native XNU always keeps the original provider path.
++ * Only CBC/ECB are provided here, never a fake GCM or general table. */
++#define LINUX64_AES_CONTEXT_MAGIC 0x4c36344145534331ULL
++struct linux64_aes_context {
++	uint64_t magic;
++	uint32_t key_len;
++	uint32_t decrypt;
++	unsigned char key[LINUX64_AES_KEY_MAX];
++};
++_Static_assert(sizeof(struct linux64_aes_context) <= sizeof(aes_encrypt_ctx),
++    "Linux64 AES encrypt context fits");
++_Static_assert(sizeof(struct linux64_aes_context) <= sizeof(aes_decrypt_ctx),
++    "Linux64 AES decrypt context fits");
++
++static void
++linux64_aes_wipe(void *p, size_t len)
++{
++	volatile unsigned char *v = p;
++	while (len-- != 0) {
++		*v++ = 0;
++	}
++}
++
++static int
++linux64_aes_overlap(const void *a, size_t alen, const void *b, size_t blen)
++{
++	/* Call only after both full spans have passed overflow validation. */
++	uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
++	return x < y + blen && y < x + alen;
++}
++
++static aes_rval
++linux64_aes_set_key(const unsigned char *key, int key_len, void *cx,
++    size_t cx_len, unsigned int decrypt)
++{
++	struct linux64_aes_context local = { 0 };
++	unsigned char zero[LINUX64_AES_BLOCK_BYTES] = { 0 };
++	unsigned char result[LINUX64_AES_BLOCK_BYTES];
++
++	if (!linux64_aes_span_valid(cx, cx_len) || cx_len < sizeof(local)) {
++		return aes_error;
++	}
++	/* aes.h also documents bit sizes; accept exactly the three AES widths. */
++	if (key_len == 128 || key_len == 192 || key_len == 256) {
++		key_len /= 8;
++	}
++	if ((key_len != 16 && key_len != 24 && key_len != 32) ||
++	    decrypt > 1 || !linux64_aes_span_valid(key, (unsigned long)key_len)) {
++		linux64_aes_wipe(cx, cx_len);
++		return aes_error;
++	}
++	local.key_len = (uint32_t)key_len;
++	local.decrypt = decrypt;
++	memcpy(local.key, key, (size_t)key_len);
++	/* Invalidate any previous key before demanding actual host AES. A
++	 * missing/wrong completion panics before callers that ignore aes_rval
++	 * can proceed with an uninitialized or pretend key. */
++	linux64_aes_wipe(cx, cx_len);
++	linux64_aes_cbc_chunk(local.key_len, decrypt, local.key, zero, zero,
++	    result, 1);
++	linux64_aes_wipe(result, sizeof(result));
++	local.magic = LINUX64_AES_CONTEXT_MAGIC;
++	memcpy(cx, &local, sizeof(local));
++	linux64_aes_wipe(&local, sizeof(local));
++	return aes_good;
++}
++
++static aes_rval
++linux64_aes_cbc(const unsigned char *input, const unsigned char *iv,
++    unsigned int blocks, unsigned char *output, const void *cx,
++    size_t cx_len, unsigned int decrypt)
++{
++	struct linux64_aes_context local;
++	unsigned char chain[LINUX64_AES_BLOCK_BYTES] = { 0 };
++	unsigned char next[LINUX64_AES_BLOCK_BYTES] = { 0 };
++	size_t len;
++	aes_rval result = aes_error;
++	unsigned int i;
++
++	if (!linux64_aes_span_valid(cx, cx_len) || cx_len < sizeof(local)) {
++		return aes_error;
++	}
++	memcpy(&local, cx, sizeof(local));
++	if (local.magic != LINUX64_AES_CONTEXT_MAGIC || local.decrypt != decrypt ||
++	    decrypt > 1 || (local.key_len != 16 && local.key_len != 24 &&
++	    local.key_len != 32)) {
++		goto done;
++	}
++	for (i = local.key_len; i < sizeof(local.key); i++) {
++		if (local.key[i] != 0) {
++			goto done;
++		}
++	}
++	if (blocks == 0) {
++		result = aes_good;
++		goto done;
++	}
++	if (__builtin_mul_overflow((size_t)blocks, (size_t)LINUX64_AES_BLOCK_BYTES, &len) ||
++	    !linux64_aes_span_valid(input, len) || !linux64_aes_span_valid(output, len) ||
++	    (input != output && linux64_aes_overlap(input, len, output, len)) ||
++	    linux64_aes_overlap(cx, cx_len, input, len) ||
++	    linux64_aes_overlap(cx, cx_len, output, len)) {
++		goto done;
++	}
++	if (iv != NULL) {
++		if (!linux64_aes_span_valid(iv, sizeof(chain)) ||
++		    linux64_aes_overlap(cx, cx_len, iv, sizeof(chain))) {
++			goto done;
++		}
++		memcpy(chain, iv, sizeof(chain));
++	}
++	while (blocks != 0) {
++		unsigned int n = blocks > LINUX64_AES_MAX_BLOCKS ? LINUX64_AES_MAX_BLOCKS : blocks;
++		size_t bytes = n * LINUX64_AES_BLOCK_BYTES;
++		/* Decryption needs the last input ciphertext BEFORE the chunk is
++		 * overwritten for exact in-place decryption. Encryption chains on
++		 * the last real output. Caller IV is never mutated. */
++		if (decrypt) {
++			memcpy(next, input + bytes - sizeof(next), sizeof(next));
++		}
++		linux64_aes_cbc_chunk(local.key_len, decrypt, local.key, chain,
++		    input, output, n);
++		memcpy(chain, decrypt ? next : output + bytes - sizeof(chain), sizeof(chain));
++		input += bytes;
++		output += bytes;
++		blocks -= n;
++	}
++	result = aes_good;
++done:
++	linux64_aes_wipe(&local, sizeof(local));
++	linux64_aes_wipe(chain, sizeof(chain));
++	linux64_aes_wipe(next, sizeof(next));
++	return result;
++}
+ 
+ aes_rval
+ aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
+ {
++	if (linux64_hook) {
++		return linux64_aes_set_key(key, key_len, cx, sizeof(*cx), 0);
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+@@ -49,6 +192,9 @@
+ aes_encrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_encrypt_ctx cx[1])
+ {
++	if (linux64_hook) {
++		return linux64_aes_cbc(in_blk, in_iv, num_blk, out_blk, cx, sizeof(*cx), 0);
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+@@ -72,6 +218,9 @@
+ aes_rval
+ aes_decrypt_key(const unsigned char *key, int key_len, aes_decrypt_ctx cx[1])
+ {
++	if (linux64_hook) {
++		return linux64_aes_set_key(key, key_len, cx, sizeof(*cx), 1);
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+@@ -86,6 +235,9 @@
+ aes_decrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_decrypt_ctx cx[1])
+ {
++	if (linux64_hook) {
++		return linux64_aes_cbc(in_blk, in_iv, num_blk, out_blk, cx, sizeof(*cx), 1);
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+@@ -134,6 +286,9 @@
+ aes_rval
+ aes_encrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -145,6 +300,9 @@
+ aes_rval
+ aes_encrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -156,6 +314,9 @@
+ aes_rval
+ aes_encrypt_set_iv_gcm(const unsigned char *in_iv, unsigned int len, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -167,6 +328,9 @@
+ aes_rval
+ aes_encrypt_reset_gcm(ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -178,6 +342,9 @@
+ aes_rval
+ aes_encrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -189,6 +356,9 @@
+ aes_rval
+ aes_encrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -201,6 +371,9 @@
+ aes_encrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+     unsigned char *out_blk, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -212,6 +385,9 @@
+ aes_rval
+ aes_encrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -228,6 +404,9 @@
+ aes_rval
+ aes_decrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -239,6 +418,9 @@
+ aes_rval
+ aes_decrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -250,6 +432,9 @@
+ aes_rval
+ aes_decrypt_set_iv_gcm(const unsigned char *in_iv, size_t len, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -266,6 +451,9 @@
+ aes_rval
+ aes_decrypt_reset_gcm(ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -277,6 +465,9 @@
+ aes_rval
+ aes_decrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -288,6 +479,9 @@
+ aes_rval
+ aes_decrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -300,6 +494,9 @@
+ aes_decrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+     unsigned char *out_blk, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -311,6 +508,9 @@
+ aes_rval
+ aes_decrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return aes_error;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+ 	if (!gcm) {
+ 		return aes_error;
+@@ -327,6 +527,9 @@
+ size_t
+ aes_encrypt_get_ctx_size_gcm(void)
+ {
++	if (linux64_hook && !g_crypto_funcs) {
++		return 0;
++	}
+ 	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
+ 	if (!gcm) {
+ 		return 0;
+@@ -337,9 +540,12 @@
+ size_t
+ aes_decrypt_get_ctx_size_gcm(void)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
+-	if (!gcm) {
++	if (linux64_hook && !g_crypto_funcs) {
+ 		return 0;
+ 	}
++	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	if (!gcm) {
++		return 0;
++	}
+ 	return cc_ctx_sizeof(ccgcm_ctx, gcm->size);
+ }

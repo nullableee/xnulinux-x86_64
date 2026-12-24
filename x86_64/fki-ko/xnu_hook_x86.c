@@ -12,6 +12,8 @@
 #include "../include/linux64_abi_x86_64.h"
 #include "fki_log_word.h"
 #include "fki_rng_bounce.h"
+#include "fki_aes_bounce.h"
+#include <crypto/aes.h>
 
 #include <linux/kernel.h>
 #include <linux/minmax.h>
@@ -278,6 +280,60 @@ static long fki_bounded_reply(unsigned long call, unsigned long a1, unsigned lon
 	return 1;
 }
 
+/* Use the actual built-in Linux AES library, not a fake provider or an
+ * opaque host context exposed to the guest. The modern kernel's aes_key
+ * API owns its architecture-specific round keys; keep it private and wipe
+ * it before returning to XNU. The real host CPU context is already restored. */
+static int fki_aes_prepare(void *ctx, const unsigned char *key, unsigned int keylen)
+{
+	return aes_preparekey(ctx, key, keylen);
+}
+
+static void fki_aes_encrypt_block(const void *ctx, unsigned char *out,
+    const unsigned char *in)
+{
+	aes_encrypt((const struct aes_key *)ctx, out, in);
+}
+
+static void fki_aes_decrypt_block(const void *ctx, unsigned char *out,
+    const unsigned char *in)
+{
+	aes_decrypt((const struct aes_key *)ctx, out, in);
+}
+
+static void fki_aes_clear(void *ctx)
+{
+	memzero_explicit(ctx, sizeof(struct aes_key));
+}
+
+static long fki_bounded_aes(unsigned long a1, unsigned long a2)
+{
+	const struct xnu_kernel_tables_snapshot *ledger =
+	    READ_ONCE(kernel_tables_registration.state.ledger);
+	const struct fki_x86_state *capture = fki_desc_last_guest();
+	const struct fki_aes_ops ops = {
+		.prepare = fki_aes_prepare, .encrypt = fki_aes_encrypt_block,
+		.decrypt = fki_aes_decrypt_block, .clear = fki_aes_clear,
+	};
+	struct aes_key expanded = {0};
+	char trace[64];
+	int err, n;
+
+	err = fki_aes_bounce(ledger, capture,
+	    kernel_tables_registration.state.tables_root,
+	    kernel_tables_registration.state.desc_stage, a1, a2, &expanded, &ops);
+	/* Also clear a context that was never prepared (e.g. invalid shape). */
+	memzero_explicit(&expanded, sizeof(expanded));
+	if (!err)
+		return 0;
+	/* Only status, never guest key/IV/plaintext/ciphertext. */
+	n = snprintf(trace, sizeof(trace), "xnu: bounded AES rejected (%d)\n", err);
+	if (n > 0)
+		fki_trace_push(trace, min_t(int, n, sizeof(trace) - 1));
+	pr_err("xnu: bounded AES rejected (%d)\n", err);
+	return 1;
+}
+
 /* SITE_TAG markers go only to the lock-free ring; the logger thread writes
  * them to xnu-boot.log. No printk() here: the observed hang at tag 0x48 was
  * between the upcall line (already in the ring) and this marker, i.e. inside
@@ -439,6 +495,9 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	case LINUX64_CALL_RANDOM:
 	case LINUX64_CALL_WALLCLOCK:
 		return fki_bounded_reply(call, a1, a2);
+
+	case LINUX64_CALL_AES_CBC:
+		return fki_bounded_aes(a1, a2);
 
 	case LINUX64_CALL_CONSOLE_WRITE: {
 		const char *s = (const char *)(uintptr_t)hx(a1);

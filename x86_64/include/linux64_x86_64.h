@@ -109,6 +109,12 @@ linux64_log_buffer(const char *text, unsigned long len, int flush)
 void linux64_random(void *buf, unsigned long len);
 __UINT64_TYPE__ linux64_random_uniform(__UINT64_TYPE__ bound);
 void linux64_read_wallclock(__UINT64_TYPE__ out[2]);
+/* Hosted AES CBC: bounded 1..32 blocks, 16/24/32-byte keys, explicit IV.
+ * All buffers stay in XNU; only verified mailbox bytes cross domains. */
+int linux64_aes_span_valid(const void *buffer, unsigned long len);
+void linux64_aes_cbc_chunk(unsigned int key_len, unsigned int decrypt,
+    const void *key, const void *iv, const void *input, void *output,
+    unsigned int blocks);
 
 static inline void
 linux64_count(enum linux64_counter c)

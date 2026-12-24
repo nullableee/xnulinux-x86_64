@@ -16,7 +16,8 @@ ENTRY_OFFSET = 0x300
 TRAP_OFFSET = 0xfe0
 PAGE = 0x1000
 HOOK_OFFSET = PAGE
-DATA_SIZE = 24
+DATA_VARS = 40
+DATA_SIZE = DATA_VARS + 4 * 184
 BOUNCE = TEXT + 2 * PAGE
 GUARD = BOUNCE + PAGE
 DESC_OFFSET = 2 * PAGE
@@ -41,7 +42,7 @@ def descriptor_payload():
 
 
 def generate(payload):
-    if len(payload) != PAGE - ENTRY_OFFSET + DATA_SIZE or payload[-DATA_SIZE:] != bytes(DATA_SIZE):
+    if len(payload) != PAGE - ENTRY_OFFSET + DATA_SIZE or payload[PAGE-ENTRY_OFFSET:PAGE-ENTRY_OFFSET+DATA_VARS] != bytes(DATA_VARS):
         raise ValueError("unexpected payload size or symbol layout")
     if payload[TRAP_OFFSET-ENTRY_OFFSET:TRAP_OFFSET-ENTRY_OFFSET+4] != bytes.fromhex('faf4ebfd'):
         raise ValueError("invalid synthetic trap target")

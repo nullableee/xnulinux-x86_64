@@ -45,30 +45,35 @@ prologue = r'''
 #include <sys/syscall.h>
 #include <unistd.h>
 
-enum { ABORT_MODE = 1, RETURN_MODE = 2, RNG_INVALID = 4, CLOCK_INVALID = 8 };
-enum { TRACE_GOOD, TRACE_PRIVATE, TRACE_MISSING, TRACE_PRIVATE_MISSING, TRACE_RNG_INVALID, TRACE_CLOCK_INVALID };
+enum { ABORT_MODE = 1, RETURN_MODE = 2, RNG_INVALID = 4, CLOCK_INVALID = 8, AES_INVALID = 16 };
+enum { TRACE_GOOD, TRACE_PRIVATE, TRACE_MISSING, TRACE_PRIVATE_MISSING, TRACE_RNG_INVALID, TRACE_CLOCK_INVALID, TRACE_AES_INVALID };
 static const char good_trace[] =
     "site tag done a1=0x585301\nsite tag done a1=0x585302\n"
-    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nxnu log: XNUSMOKE LOG OK\n";
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nxnu log: XNUSMOKE LOG OK\n";
 static const char private_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
     "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
-    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x585303\n";
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nsite tag done a1=0x585303\n";
 static const char private_missing_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
-    "site tag done a1=0x585302\nsite tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nxnu log: XNUSMOKE LOG OK\n";
+    "site tag done a1=0x585302\nsite tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nxnu log: XNUSMOKE LOG OK\n";
 static const char missing_trace[] = "site tag done a1=0x585301\n";
 static const char rng_invalid_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
     "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
-    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x585303\n"
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nsite tag done a1=0x585303\n"
     "site tag done a1=0x585309\nxnu: bounded RANDOM rejected (-22)\n";
 static const char clock_invalid_trace[] =
     "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
     "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
-    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x585303\n"
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nsite tag done a1=0x585303\n"
     "site tag done a1=0x585309\nxnu: bounded WALLCLOCK rejected (-22)\n";
-static const char *variants[] = {good_trace, private_trace, missing_trace, private_missing_trace, rng_invalid_trace, clock_invalid_trace};
+static const char aes_invalid_trace[] =
+    "site tag done a1=0x585300\nsite tag done a1=0x585301\n"
+    "site tag done a1=0x585302\nxnu log: XNUSMOKE LOG OK\n"
+    "site tag done a1=0x585304\nsite tag done a1=0x585305\nsite tag done a1=0x585308\nsite tag done a1=0x58530a\nsite tag done a1=0x585303\n"
+    "site tag done a1=0x585309\nxnu: bounded AES rejected (-22)\n";
+static const char *variants[] = {good_trace, private_trace, missing_trace, private_missing_trace, rng_invalid_trace, clock_invalid_trace, aes_invalid_trace};
 
 struct scenario {
     int mode, private_stack, load_err, initial_present, unload_err, post_present, trace;
@@ -106,6 +111,7 @@ static int fake_access(const char *path, int mode) {
     else if (strcmp(path, "/xnulinux-smoke-world-private-stack") == 0) exists = config.private_stack;
     else if (strcmp(path, "/xnulinux-smoke-world-rng-invalid") == 0) exists = config.mode & RNG_INVALID;
     else if (strcmp(path, "/xnulinux-smoke-world-clock-invalid") == 0) exists = config.mode & CLOCK_INVALID;
+    else if (strcmp(path, "/xnulinux-smoke-world-aes-invalid") == 0) exists = config.mode & AES_INVALID;
     else assert(0);
     if (!exists) { errno = ENOENT; return -1; }
     return 0;
@@ -181,9 +187,9 @@ static void run(const struct scenario *s) {
             s->mode, s->load_err, s->initial_present, s->unload_err, s->post_present, s->trace, output);
         abort();
     }
+    int invalid_count = !!(s->mode & RNG_INVALID) + !!(s->mode & CLOCK_INVALID) + !!(s->mode & AES_INVALID);
     if ((s->mode & (ABORT_MODE|RETURN_MODE)) == (ABORT_MODE|RETURN_MODE) ||
-        ((s->mode & (RNG_INVALID|CLOCK_INVALID)) && (!(s->mode & ABORT_MODE) || !s->private_stack ||
-            (s->mode & (RNG_INVALID|CLOCK_INVALID)) == (RNG_INVALID|CLOCK_INVALID)))) {
+        invalid_count > 1 || (invalid_count && (!(s->mode & ABORT_MODE) || !s->private_stack))) {
         assert(!loads && has("XNUSMOKE:FAIL") && !has("XNUSMOKE:WORLD_COMPLETE"));
         return;
     }
@@ -237,6 +243,10 @@ int main(void) {
         {ABORT_MODE | CLOCK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_RNG_INVALID, 0, 0},
         {ABORT_MODE | RNG_INVALID, 0, ECANCELED, 0, 0, 0, TRACE_RNG_INVALID, 0, 0},
         {ABORT_MODE | RNG_INVALID | CLOCK_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_RNG_INVALID, 0, 0},
+        {ABORT_MODE | AES_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_AES_INVALID, 1, 0},
+        {ABORT_MODE | AES_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_PRIVATE, 0, 0},
+        {ABORT_MODE | AES_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_CLOCK_INVALID, 0, 0},
+        {ABORT_MODE | RNG_INVALID | AES_INVALID, 1, ECANCELED, 0, 0, 0, TRACE_AES_INVALID, 0, 0},
     };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) run(&cases[i]);
     puts("PASS: actual guest errno/presence verdict, non-forced unload, trace and cleanup markers");
@@ -260,11 +270,20 @@ common_lines = [
     "site tag done a1=0x585304",
     "site tag done a1=0x585305",
     "site tag done a1=0x585308",
+    "site tag done a1=0x58530a",
     "upcall#4 call=810 ret=0xffffff8000200350 a1=0xf4240 a2=0x0",
     "upcall#5 call=811 ret=0xffffff8000200370 a1=0x1 a2=0x0",
     "upcall#6 call=822 ret=0xffffff8000200400 a1=0x1 a2=0x0",
     "upcall#7 call=822 ret=0xffffff8000200410 a1=0xff8 a2=0x0",
     "upcall#8 call=812 ret=0xffffff8000200420 a1=0x10 a2=0x0",
+    "upcall#9 call=845 ret=0xffffff8000200420 a1=0x10 a2=0x4",
+    "upcall#10 call=845 ret=0xffffff8000200420 a1=0x110 a2=0x4",
+    "upcall#11 call=845 ret=0xffffff8000200420 a1=0x18 a2=0x4",
+    "upcall#12 call=845 ret=0xffffff8000200420 a1=0x118 a2=0x4",
+    "upcall#13 call=845 ret=0xffffff8000200420 a1=0x20 a2=0x4",
+    "upcall#14 call=845 ret=0xffffff8000200420 a1=0x120 a2=0x4",
+    "upcall#15 call=845 ret=0xffffff8000200420 a1=0x10 a2=0x1",
+    "upcall#16 call=845 ret=0xffffff8000200420 a1=0x110 a2=0x1",
     "xnu log: XNUSMOKE LOG OK",
     "XNUSMOKE:WORLD_UNLOADED",
     "XNUSMOKE:WORLD_COMPLETE",
@@ -326,9 +345,9 @@ with tempfile.TemporaryDirectory(prefix="xnu-smoke-world-verdict.") as td:
                    mode, private, False)
             verify(lines + ["XNUSMOKE synthetic register check FAILED"], mode, private, False)
 
-    for kind, call, length, reason in (("rng",822,"ff9","RANDOM"),("clock",812,"f","WALLCLOCK")):
+    for kind, call, length, arg2, reason in (("rng",822,"ff9","0","RANDOM"),("clock",812,"f","0","WALLCLOCK"),("aes",845,"10","21","AES")):
         lines = common_lines + private_lines + [line for line in abort_lines if "panic:" not in line] + [
-            "site tag done a1=0x585309", f"upcall#99 call={call} ret=0xffffff8000200500 a1=0x{length} a2=0x0",
+            "site tag done a1=0x585309", f"upcall#99 call={call} ret=0xffffff8000200500 a1=0x{length} a2=0x{arg2}",
             f"xnu: bounded {reason} rejected (-22)",
         ]
         verify(lines,"abort",True,True,invalid=kind)

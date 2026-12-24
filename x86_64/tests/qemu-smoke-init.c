@@ -177,8 +177,10 @@ int main(void)
         int private_stack = access("/xnulinux-smoke-world-private-stack", R_OK) == 0;
         int rng_invalid = access("/xnulinux-smoke-world-rng-invalid", R_OK) == 0;
         int clock_invalid = access("/xnulinux-smoke-world-clock-invalid", R_OK) == 0;
-        if ((rng_invalid && clock_invalid) ||
-            ((rng_invalid || clock_invalid) && (!abort_expected || !private_stack))) end_guest(0);
+        int aes_invalid = access("/xnulinux-smoke-world-aes-invalid", R_OK) == 0;
+        int invalid_count = rng_invalid + clock_invalid + aes_invalid;
+        if (invalid_count > 1 ||
+            (invalid_count && (!abort_expected || !private_stack))) end_guest(0);
         puts("XNUSMOKE:WORLD_BEGIN");
         if (private_stack) puts("XNUSMOKE:PRIVATE_STACK_BEGIN");
         err = load("/xnu_x86.ko",
@@ -206,14 +208,16 @@ int main(void)
                         strstr(trace, "site tag done a1=0x585304\n") &&
                         strstr(trace, "site tag done a1=0x585305\n") &&
                         strstr(trace, "site tag done a1=0x585308\n") &&
+                        strstr(trace, "site tag done a1=0x58530a\n") &&
                         strstr(trace, "\nxnu log: XNUSMOKE LOG OK\n");
                 if (private_stack)
                     ready = ready && strstr(trace, "site tag done a1=0x585300\n") &&
                             strstr(trace, "site tag done a1=0x585303\n");
-                if (rng_invalid || clock_invalid)
+                if (invalid_count)
                     ready = ready && strstr(trace, "site tag done a1=0x585309\n") &&
                             strstr(trace, rng_invalid ? "xnu: bounded RANDOM rejected (-22)\n" :
-                                                       "xnu: bounded WALLCLOCK rejected (-22)\n");
+                                          clock_invalid ? "xnu: bounded WALLCLOCK rejected (-22)\n" :
+                                                          "xnu: bounded AES rejected (-22)\n");
             }
             if (!ready) usleep(100000);
         }
