@@ -17,9 +17,8 @@ permissions:
 jobs:
   kernel:
     name: XNU x86_64 hosted kernel
-    # Intel runner keeps the target and host architectures identical.
-    # If the label is unavailable on the fork, switch to macos-15.
-    runs-on: macos-15-intel
+    # Cross-compile for X86_64 on an ARM64 runner; host tools run natively.
+    runs-on: macos-26
     timeout-minutes: 90
 
     steps:
@@ -34,6 +33,8 @@ jobs:
             sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           fi
           xcode-select -p
+          test "$(uname -m)" = arm64
+          case "$(xcrun --sdk macosx --show-sdk-version)" in 26.*) ;; *) echo "Expected macOS 26 SDK" >&2; exit 1 ;; esac
           xcrun --sdk macosx --show-sdk-path
           xcrun --sdk macosx --show-sdk-version
           for tool in clang clang++ mig migcom unifdef; do
@@ -100,6 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           file "$RUNNER_TEMP/xnu-hosted.kernel"
+          test "$(xcrun lipo -archs "$RUNNER_TEMP/xnu-hosted.kernel")" = x86_64
           ls -lh "$RUNNER_TEMP/xnu-hosted.kernel"
 
       - name: Upload kernel artifact
