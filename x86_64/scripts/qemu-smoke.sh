@@ -1,23 +1,30 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Unprivileged Linux guest smoke test: no Apple firmware, host module loads or disks.
+# Unprivileged Linux guest smoke tests. No host module loads or guest disks.
 set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --real HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
-Boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB RAM using
+By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
-the expected missing-firmware error. This does NOT execute XNU or boot macOS.
+the expected missing-firmware error. The default does NOT execute XNU.
 No network, disk, host kernel module loads, SDK or firmware required.
 Use two uncompressed modules built for the supplied x86_64 kernel.
-Requires Bash, Python 3, modinfo, native static C toolchain, QEMU and timeout.
---check validates file formats, module identities and kernel release only.
+Requires Bash, Python 3.11+, modinfo, native static C toolchain, QEMU and timeout.
+--check validates inputs only; no compilation or guest run.
 --prepare also builds the disposable initramfs but does not start QEMU.
 --world additionally executes an original synthetic Mach-O payload (two
-SITE_TAG upcalls and foreign abort, no XNU code). --world-return tests
+SITE_TAG upcalls, scalar LOG_WORD/flush and foreign abort, no XNU code).
+--world-return tests
 two upcalls followed by normal return instead. Both need objcopy.
+--real is a diagnostic run, not a boot-success test. Pack an explicitly
+supplied, locally built hosted XNU in the guest initramfs after checking its
+trusted SHA256 and x86_64 Mach-O header. Only a loader offering conservative_boot
+is accepted; no instruction rewriting. Uses 2 emulated Intel Haswell-noTSX
+vCPUs and 768 MiB RAM (not a test on AMD hardware);
+bounded to 120 seconds. No host firmware installs, host mounts or networking.
 Serial output and test artifacts are in a fresh private directory under TMPDIR.
 HELP
 }
@@ -25,7 +32,12 @@ case "${1:-}" in -h|--help) usage; exit 0;; esac
 mode=run
 case "${1:-}" in --check) mode=check; shift;; --prepare) mode=prepare; shift;; esac
 world=none
-case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shift;; esac
+firmware=
+expected=
+case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shift;;
+    --real) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+        world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
+esac
 [[ $# == 3 ]] || { usage >&2; exit 2; }
 # Refuse to run the emulator or compiler as the real machine's root.
 (( EUID != 0 )) || { echo 'Run as an ordinary user, not root.' >&2; exit 2; }
@@ -66,24 +78,47 @@ for var in fki xnu; do
     [[ "${version%% *}" == "$release" ]] ||
         { echo "Wrong module release: ${version%% *}; kernel: $release" >&2; exit 2; }
 done
+if [[ $world == real ]]; then
+    [[ -f $firmware && -r $firmware && $expected =~ ^[0-9a-f]{64}$ ]] ||
+        { echo 'Real mode requires a readable kernel and its trusted 64-digit SHA256' >&2; exit 2; }
+    # Validate in check-only mode too. Repeat the digest on the exact bytes
+    # placed into the archive to fail closed if an input changed meanwhile.
+    python3 - "$firmware" "$expected" <<'VALIDATE'
+import hashlib, os, struct, sys
+with open(sys.argv[1], 'rb') as f:
+    size = os.fstat(f.fileno()).st_size
+    if not 32 <= size <= 128*1024*1024:
+        sys.exit('Hosted kernel size outside 32 B..128 MiB')
+    magic, cpu, subtype, kind = struct.unpack('<IIII', f.read(16))
+    if (magic, cpu, kind) != (0xfeedfacf, 0x01000007, 2):
+        sys.exit('Hosted kernel must be a thin x86_64 Mach-O executable')
+    f.seek(0)
+    if hashlib.file_digest(f, 'sha256').hexdigest() != sys.argv[2]:
+        sys.exit('Hosted kernel SHA256 mismatch')
+VALIDATE
+    parms="$(modinfo -F parmtype "$xnu")"
+    grep -Eq '^conservative_boot:(bool|int)$' <<<"$parms" ||
+        { echo 'Refusing older loader: conservative_boot parameter missing' >&2; exit 2; }
+    echo "Real XNU SHA256: $expected"
+fi
 echo "Inputs: x86_64 Linux $release and matching fki_x86/xnu_x86 modules"
 [[ $mode != check ]] || exit 0
 umask 077
 work="$(mktemp -d -- "${TMPDIR:-/tmp}/xnulinux-qemu.XXXXXXXX")"
 echo "Private work dir: $work"
 cc -static -Os -Wall -Wextra -Werror "$here/../tests/qemu-smoke-init.c" -o "$work/init"
-if [[ $world != none ]]; then
+if [[ $world == abort || $world == return ]]; then
     flags=()
     [[ $world != return ]] || flags+=(-DSMOKE_NORMAL_RETURN)
     cc -c "${flags[@]}" "$here/../tests/qemu-smoke-world.S" -o "$work/world.o"
     objcopy -O binary -j .text "$work/world.o" "$work/world.bin"
     python3 "$here/../tests/make-smoke-world.py" "$work/world.bin" "$work/world.kernel"
 fi
-python3 - "$work" "$fki" "$xnu" "$world" <<'PY'
+python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" <<'PY'
 # Write a tiny newc (root-owned *inside the archive*), including /dev/console
 # without ever making a device node on the host.
 from pathlib import Path
-import stat, sys
+import hashlib, stat, sys
 w = Path(sys.argv[1])
 with (w/'initramfs.cpio').open('wb') as out:
     ino = 0
@@ -105,20 +140,61 @@ with (w/'initramfs.cpio').open('wb') as out:
     if sys.argv[4] != 'none':
         for name in ('lib','lib/firmware'):
             entry(name, stat.S_IFDIR | 0o755)
-        entry('lib/firmware/xnulinux-smoke-world.kernel', stat.S_IFREG | 0o400, (w/'world.kernel').read_bytes())
-        entry('xnulinux-smoke-world-'+sys.argv[4], stat.S_IFREG | 0o444)
+        if sys.argv[4] == 'real':
+            with open(sys.argv[5], 'rb') as f:
+                data = f.read(128*1024*1024+1)
+            if len(data) > 128*1024*1024 or hashlib.sha256(data).hexdigest() != sys.argv[6]:
+                sys.exit('Hosted kernel changed before archiving')
+            entry('lib/firmware/xnulinux-hosted-real.kernel', stat.S_IFREG | 0o400, data)
+            entry('xnulinux-smoke-real', stat.S_IFREG | 0o444)
+        else:
+            entry('lib/firmware/xnulinux-smoke-world.kernel', stat.S_IFREG | 0o400, (w/'world.kernel').read_bytes())
+            entry('xnulinux-smoke-world-'+sys.argv[4], stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)
     out.write(b'\0' * (-out.tell() % 512))
 PY
 [[ $mode != prepare ]] || { echo "Prepared: $work/initramfs.cpio"; exit 0; }
 log="$work/serial.log"
 # No KVM, external firmware, network, guest disks, shared directories or user QEMU config.
-if ! timeout --kill-after=5s 120s qemu-system-x86_64 \
-    -no-user-config -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 512M \
+cpu=max
+memory=512M
+extra=()
+if [[ $world == real ]]; then
+    cpu=Haswell-noTSX
+    memory=768M
+    extra=(-d int,cpu_reset,guest_errors -D "$work/qemu-debug.log")
+    echo "REAL: conservative loader, $cpu, 2 vCPUs, $memory. Live serial: $log"
+fi
+rc=0
+(ulimit -f 65536; timeout --kill-after=5s 120s qemu-system-x86_64 \
+    -no-user-config -nodefaults -machine q35,accel=tcg -cpu "$cpu" -smp 2 -m "$memory" "${extra[@]}" \
     -display none -monitor none -serial stdio -nic none -no-reboot \
     -kernel "$kernel" -initrd "$work/initramfs.cpio" \
     -append 'console=ttyS0,115200 rdinit=/init loglevel=7 panic=1 panic_on_warn=1 no5lvl' \
-    >"$log" 2>&1; then
+    >"$log" 2>&1) || rc=$?
+if [[ $world == real ]]; then
+    echo "Real XNU evidence: $log (QEMU exit $rc; diagnostic: $work/qemu-debug.log)"
+    # These are guest-side messages, not the Linux loader's optimistic
+    # "entering vstart" banner. A heartbeat or clean QEMU exit is not proof.
+    if ! grep -Ea 'xnu] xnu: (vstart entry|slide kc hdrs|slide done|PE_init_platform|Idle_PTs_init)' "$log" | tail -8; then
+        echo 'No XNU-side milestone captured on serial.'
+    fi
+    if (( rc != 0 )); then
+        echo 'INCOMPLETE: timeout or QEMU error; inspect serial for the last observed stage.' >&2
+        exit "$rc"
+    fi
+    if grep -Ea 'xnu: panic:|Kernel panic - not syncing:|xnu86: vstart returned (-|[1-9])' "$log" >/dev/null; then
+        echo 'STOP: a guest panic or XNU abort was observed. See serial evidence.' >&2
+        exit 1
+    fi
+    if ! grep -Ea '^XNUSMOKE:REAL_LOAD_RETURN errno=0[[:space:]]*$' "$log" >/dev/null; then
+        echo 'INCOMPLETE: no successful loader return recorded. A reset is not a boot.' >&2
+        exit 1
+    fi
+    echo 'Loader returned; inspect serial for XNU-side milestones. This does not certify a macOS boot.'
+    exit 0
+fi
+if (( rc != 0 )); then
     echo "FAIL: guest timeout or emulator failure. See $log" >&2; exit 1
 fi
 # ENOENT alone can also mean unresolved module symbols; require the loader's
@@ -139,6 +215,9 @@ if [[ $world != none ]]; then
         grep -Fq -- "$marker" "$log" ||
             { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }
     done
+    if ! grep -Ea '^xnu log: XNUSMOKE LOG OK[[:space:]]*$' "$log" >/dev/null; then
+        echo "FAIL: exact scalar LOG_WORD roundtrip missing. See $log" >&2; exit 1
+    fi
     if [[ $world == return ]]; then
         grep -Fq -- 'xnu86: vstart returned 0' "$log" ||
             { echo "FAIL: synthetic normal return missing. See $log" >&2; exit 1; }
@@ -151,5 +230,5 @@ if [[ $world != none ]]; then
     if grep -Fq -- 'XNUSMOKE synthetic register check FAILED' "$log"; then
         echo "FAIL: foreign register corruption. See $log" >&2; exit 1
     fi
-    echo "PASS: synthetic foreign entry, both host upcalls and $world verified (no Apple code)."
+    echo "PASS: synthetic foreign entry, both SITE_TAGs, scalar LOG_WORD/flush and $world verified (no Apple code)."
 fi

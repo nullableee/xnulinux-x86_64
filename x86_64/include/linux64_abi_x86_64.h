@@ -51,8 +51,15 @@ enum linux64_call {
 	LINUX64_CALL_KPRINTF        = 998,
 	LINUX64_CALL_PANIC          = 999,
 	LINUX64_CALL_SITE_TAG       = 1001,	/* a1 = diagnostic site id (host-only probing) */
+	LINUX64_CALL_LOG_WORD       = 1002, /* a1 = packed bytes, a2 = length and flags; no pointer */
 	LINUX64_CALL_USER_ENTER     = 9100,	/* a1 = first user RIP */
 };
+
+/* x86-only scalar console message. Low byte is a count (0..8).
+ * FLUSH terminates the current line even without a newline. */
+#define LINUX64_LOG_WORD_MAX 8u
+#define LINUX64_LOG_WORD_COUNT_MASK 0xffu
+#define LINUX64_LOG_WORD_FLUSH 0x100u
 
 struct linux64_buf_req {
 	void *buf;

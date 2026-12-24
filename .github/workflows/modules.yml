@@ -49,6 +49,7 @@ jobs:
         shell: bash
         run: |
           bash x86_64/tests/test-trace-ring.sh
+          bash x86_64/tests/test-log-word.sh
           bash x86_64/tests/world-stack.sh
           bash x86_64/scripts/test-macho-loader.sh
           python3 -B x86_64/tests/test_boot_trace.py

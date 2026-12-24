@@ -9,8 +9,10 @@ Apply in order to a pristine source tree:
 for p in x86_64/patches/0*.patch; do git apply "$p"; done
 ```
 
-All twelve patches apply cleanly, in order, to the stock `xnu-12377.121.6` tree
-(verified with a detached worktree at the baseline commit).
+The original twelve patches apply cleanly, in order, to the stock `xnu-12377.121.6` tree
+(verified with a detached worktree at the baseline commit). Patch 0013 was
+checked against the exact upstream serial files and prior touched headers; its
+full Xcode kernel build and isolated boot still need verification.
 
 | # | File | Contents | Status |
 |---|---|---|---|
@@ -25,7 +27,19 @@ All twelve patches apply cleanly, in order, to the stock `xnu-12377.121.6` tree
 | 0009 | `0009-trustcache-api-stub.patch` | Minimal `TrustCache/API.h` stub for missing SDK header | applied OK |
 | 0010 | `0010-sdk-header-stubs.patch` | Minimal CodeSignature, CoreEntitlements V2, generated DriverKit and libfirehose header stubs | applied OK |
 | 0011 | `0011-linux64-x86-idle-pts-image-map.patch` | Copy host mappings into `IdlePML4` and remap `__TEXT` onward, including `__HIB` at `vmlow` | applied OK |
-| 0012 | `0012-linux64-x86-vstart-trace.patch` | Early `vstart()` trace hooks used with `kprintf_probe=1` | applied OK |
+| 0012 | `0012-linux64-x86-vstart-trace.patch` | Source-level early `vstart()` trace hooks; no loader instruction patching required | applied OK |
+| 0013 | `0013-linux64-x86-hosted-console.patch` | Skip native UART hardware probing in hosted mode; bounded scalar serial and formatted console logging | patch applies; runtime pending |
+
+### Hosted console ABI
+
+`LINUX64_CALL_LOG_WORD` (1002) sends up to eight bytes in `a1` (little-endian
+byte order), with `a2` low byte containing the length (0–8) and optional
+bit `0x100` flushing the partial line. Count zero is valid only for a flush;
+unknown bits or counts greater than eight are ignored. FKI buffers bounded
+240-byte per-CPU lines in its existing nonblocking trace ring, never follows
+a guest pointer for this call and does not emit a verbose upcall per word.
+Source-level constant `vstart` breadcrumbs keep their original KPRINTF (998)
+path. Only hosted console output changes; native serial paths remain intact.
 
 ## Still missing after this series
 

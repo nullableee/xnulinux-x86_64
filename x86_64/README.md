@@ -28,7 +28,7 @@ and a separate project.
 | `fki-ko/fki.h`, `fki-ko/fki_x86_mod.c`, `fki-ko/fki_hostcall.c`, `xnu_hook_x86.c` | FKI-X86 v1: semantic host services, CR3/IDT/GS and host-call dispatch | GPL-2.0-only |
 | `xnu-ko/world_x86.h`, `world_x86.S`, `world_x86_host.c` | per-CPU world switch, APIC-ID world lookup, host hook, fault abort | APSL-2.0 |
 | `xnu-ko/macho_x86.c/h`, `xnu_main_x86.c` | host loader: fileset KC, initial page tables, boot_args, vstart entry | APSL-2.0 |
-| `patches/0001..0012` | machine layer, host devices, boot/userland, PV locks, exceptions, build env, SDK stubs, page-table map and boot trace | APSL-2.0 |
+| `patches/0001..0013` | machine layer, host devices, boot/userland, PV locks, exceptions, build env, SDK stubs, page-table map, boot trace and hosted console | APSL-2.0 |
 | `scripts/` | XNU 26 x86_64 fetch/build helpers | APSL-2.0 |
 | `docs/audit.md` | stage 1/2 audit, porting table and current checklist | APSL-2.0 |
 | `docs/build-prereqs.md` | exact missing packages and build commands for this machine | APSL-2.0 |
@@ -50,25 +50,30 @@ and a separate project.
   is reported through `LINUX64_CALL_USER_ENTER`.
 - A working loader: kernel collection from `/lib/firmware/xnu26.kernel`,
   segment remap, synthesized boot args, symbol lookup and a call into `_vstart`.
-- `kprintf_probe=1` installs numbered `SITE_TAG` breadcrumbs around the early
-  boot path and replays the overwritten instructions. The descriptor path in
-  `cpu_desc_load()` and `cpu_syscall_init()` now completes; execution stops in
-  the early calls of `i386_init()`. See [boot debug notes](docs/boot-debug.md)
-  for the probe map and the interpretation of a trace.
+- The conservative loader initializes only validated `_linux64_hook` and
+  `_linux64_slide` data slots; it does not rewrite XNU instructions.
+  `conservative_boot=1 kprintf_probe=0 boot_line=-v` are defaults.
+  `kprintf_probe=1` is rejected: the old probe assembly contains addresses
+  from a different kernel. See the [historical trace map](docs/boot-debug.md).
 
-This is **instrumented early boot**, not a bootable macOS kernel. See
-`docs/audit.md` for the stage-2 checkpoint and the remaining porting work.
+This is **instrumented early boot**, not a bootable macOS kernel. The current
+artifact executes `vstart` and the first hosted upcall in isolated QEMU;
+the next verified blocker is early UART MMIO. See
+[the current bring-up evidence](docs/resume-2026-12-24.md) and
+`docs/audit.md` for the historical checkpoint.
 
 ## Order of work
 
 1. Build stock `xnu-12377.121.6` for `X86_64` with `config/MASTER.x86_64` and
-   link a kernel collection. **Done** (CI artifact, used as firmware).
+   link the hosted kernel. **Done** (thin x86_64 Mach-O CI artifact).
 2. Port the patch series `patches/0001..0012`. **Done**, applies cleanly.
+   Patch `0013` avoids UART MMIO and adds scalar logging; new XNU build and
+   boot verification pending.
 3. Host loader `xnu-ko/xnu_main_x86.c`: KC from firmware, identity + XNU-half
    page tables, boot_args synthesis, symbol globals and `_vstart` entry. **Done**.
-4. Debug early `vstart()`/`i386_init()` with `kprintf_probe=1`. **Current step**:
-   the trace passes descriptor setup and stops in `i386_init()`; next milestone
-   is `kprintf initialized`.
+4. Run the verified hosted Mach-O in a disposable QEMU Linux guest and
+   follow source-level trace messages from `vstart()`; do not infer a current
+   descriptor milestone from historical `SITE_TAG` numbers.
 5. Real interrupt/timer injection and full ring-3 execution.
 6. Implement host disk/ramdisk calls, then use a macOS 26 Intel disk to reach
    `launchd` and a shell.

@@ -10,6 +10,7 @@
 #include "fki_internal.h"
 
 #include "../include/linux64_abi_x86_64.h"
+#include "fki_log_word.h"
 
 #include <linux/kernel.h>
 #include <linux/minmax.h>
@@ -18,6 +19,8 @@
 #include <linux/hardirq.h>
 #include <linux/irqflags.h>
 #include <linux/preempt.h>
+#include <linux/percpu.h>
+#include <linux/cpumask.h>
 #include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/jiffies.h>
@@ -25,7 +28,7 @@
 MODULE_LICENSE("GPL");
 
 /*
- * With kprintf_probe enabled every _kprintf in XNU becomes an upcall.  A
+ * A source-level KPRINTF breadcrumb crosses as a translated constant string.  A
  * boot-time kprintf loop can otherwise do thousands of file writes per
  * second and bury insmod under writeback/reclaim pressure.  Cap the log
  * rate while still returning from every upcall normally.
@@ -56,8 +59,48 @@ static unsigned long hx(unsigned long va)
 	return hook_translate ? (unsigned long)hook_translate(va) : va;
 }
 
+/* Serial and formatted diagnostics use a bounded per-CPU accumulator. Keep
+ * each complete line in the existing nonblocking trace ring, never printk()
+ * or perform I/O in a foreign-world hook. */
+static DEFINE_PER_CPU(struct fki_log_word_line, early_log_line);
+
+static void emit_log_word_line(const char *text, unsigned int len)
+{
+	static const char prefix[] = "xnu log: ";
+	char line[sizeof(prefix) - 1 + FKI_LOG_WORD_LINE_MAX + 1];
+
+	memcpy(line, prefix, sizeof(prefix) - 1);
+	memcpy(line + sizeof(prefix) - 1, text, len);
+	line[sizeof(prefix) - 1 + len] = '\n';
+	fki_trace_push(line, sizeof(prefix) - 1 + len + 1);
+}
+
+static void log_word(unsigned long word, unsigned long framing)
+{
+	struct fki_log_word_line *line;
+	unsigned long flags;
+
+	line = get_cpu_ptr(&early_log_line);
+	local_irq_save(flags);
+	fki_log_word_feed(line, word, framing, emit_log_word_line);
+	local_irq_restore(flags);
+	put_cpu_ptr(&early_log_line);
+}
+
 int xnu_hook_set_translate(xnu_hook_translate_fn fn)
 {
+	int cpu;
+
+	/* Called before entry and after the hosted run is quiescent. Do not
+	 * carry fragments into the next kernel; preserve a trailing fragment
+	 * on normal teardown when it can still reach the ring. */
+	for_each_possible_cpu(cpu) {
+		struct fki_log_word_line *line = per_cpu_ptr(&early_log_line, cpu);
+
+		if (!fn && hook_translate)
+			fki_log_word_flush(line, emit_log_word_line);
+		line->len = 0;
+	}
 	hook_translate = fn;
 	return 0;
 }
@@ -102,6 +145,14 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	if (site_tag)
 		xnu_upcall_tag = a1;
 	fki_x86_hook_stage = 1;
+
+	/* A formatted message may span many scalar words. They must not
+	 * consume UPCALL_TRACE_MAX or enter the verbose printk path. */
+	if (call == LINUX64_CALL_LOG_WORD) {
+		log_word(a1, a2);
+		fki_x86_hook_stage = 6;
+		return 0;
+	}
 
 	/*
 	 * Compact file trace of every upcall. The rate limit below only

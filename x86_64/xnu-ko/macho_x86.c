@@ -226,6 +226,40 @@ u64_t macho_x86_sym(struct xnu_image_x86 *img, const char *name)
 	return 0;
 }
 
+/* Require the complete range inside a named segment AND a matching section.
+ * The parsed image is still unslid here. This disallows writing to executable
+ * pages, to holes, to the extra boot workspace, or across a section boundary. */
+static int in_named_section(const struct xnu_image_x86 *img, const char *name,
+    u32_t prot, u64_t va, u64_t size)
+{
+	FOR_EACH_LC(img, l) {
+		const struct seg64 *seg = (const void *)l;
+		const struct sect64 *sec;
+		u32_t i;
+
+		if (l->cmd != LC_SEGMENT_64 || seg->initprot != prot ||
+		    strncmp(seg->segname, name, sizeof(seg->segname)) ||
+		    va < seg->vmaddr || !fits(va - seg->vmaddr, size, seg->vmsize))
+			continue;
+		sec = (const void *)(seg + 1);
+		for (i = 0; i < seg->nsects; i++, sec++)
+			if (!strncmp(sec->segname, name, sizeof(sec->segname)) &&
+			    va >= sec->addr && fits(va - sec->addr, size, sec->size))
+				return 1;
+	}
+	return 0;
+}
+
+int macho_x86_hosted_layout(const struct xnu_image_x86 *img, u64_t entry,
+    u64_t hook, u64_t slide)
+{
+	return img && img->file && !img->slide && entry && hook && slide &&
+	    hook != slide && !((hook | slide) & 7) &&
+	    in_named_section(img, "__TEXT", 5 /* r-x */, entry, 1) &&
+	    in_named_section(img, "__DATA", 3 /* rw- */, hook, 8) &&
+	    in_named_section(img, "__DATA", 3 /* rw- */, slide, 8);
+}
+
 /* Slide the in-memory Mach-O load commands, as iBoot does for a static KC. */
 int macho_x86_slide_header(struct xnu_image_x86 *img, u64_t *mh_unslid)
 {

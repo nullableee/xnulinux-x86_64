@@ -58,4 +58,6 @@ int macho_x86_load(struct xnu_image_x86 *img, const void *file,
     unsigned long size, unsigned long extra);
 int macho_x86_copy(struct xnu_image_x86 *img, void *dst);
 u64_t macho_x86_sym(struct xnu_image_x86 *img, const char *name);
+int macho_x86_hosted_layout(const struct xnu_image_x86 *img, u64_t entry,
+    u64_t hook, u64_t slide);
 int macho_x86_slide_header(struct xnu_image_x86 *img, u64_t *mh_unslid);

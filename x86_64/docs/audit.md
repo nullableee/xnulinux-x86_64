@@ -91,7 +91,7 @@
 - [x] Host loader X86 (`xnu_main_x86.c`): KC, символы, миры, `linux64_hook`, `__HIB` по `vmlow`
 - [x] Патчи `0007`–`0012`: build env, SDK stubs, remap страниц и трассировка `vstart()`
 - [x] Первый вывод через пропатченный `_kprintf` upcall
-- [x] Трассировка раннего `vstart()` → `i386_init()` через `kprintf_probe=1` (см. `boot-debug.md`)
+- [x] Трассировка раннего `vstart()` → `i386_init()` в старом образе (исторический режим `kprintf_probe=1`, недоступен в текущем загрузчике; см. `boot-debug.md`)
 - [ ] Прохождение `cpu_desc_load()` (`lldt`/`ltr`/возврат) и достижение `kprintf initialized`
 - [ ] Реальная инъекция IRQ/timer и полный user-entry path
 - [ ] Хост-вызовы диска/ramdisk (`820/821`, `994/995`) и APFS

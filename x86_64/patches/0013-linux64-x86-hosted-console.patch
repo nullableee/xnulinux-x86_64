@@ -1,0 +1,175 @@
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+index bb90d38..eef0722 100644
+--- a/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_abi_x86_64.h
+@@ -50,9 +50,16 @@ enum linux64_call {
+ 	LINUX64_CALL_ASSERT         = 997,
+ 	LINUX64_CALL_KPRINTF        = 998,
+ 	LINUX64_CALL_PANIC          = 999,
++	LINUX64_CALL_LOG_WORD       = 1002, /* a1 = packed bytes, a2 = length and flags; no pointer */
+ 	LINUX64_CALL_USER_ENTER     = 9100,	/* a1 = first user RIP */
+ };
+ 
++/* x86-only scalar console message. Low byte is a count (0..8).
++ * FLUSH terminates the current line even without a newline. */
++#define LINUX64_LOG_WORD_MAX 8u
++#define LINUX64_LOG_WORD_COUNT_MASK 0xffu
++#define LINUX64_LOG_WORD_FLUSH 0x100u
++
+ struct linux64_buf_req {
+ 	void *buf;
+ 	__UINT64_TYPE__ len;
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+index c27d76f..ef51854 100644
+--- a/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_x86_64.h
+@@ -80,6 +80,30 @@ linux64_call(enum linux64_call call, const void *a1)
+ 	return linux64_call2(call, (unsigned long)a1, 0);
+ }
+ 
++/* Pass console bytes by value: Linux never follows a guest pointer while
++ * its own CR3 is active. The caller supplies its local, bounded buffer. */
++static inline void
++linux64_log_buffer(const char *text, unsigned long len, int flush)
++{
++	if (len == 0 && flush) {
++		linux64_call2(LINUX64_CALL_LOG_WORD, 0, LINUX64_LOG_WORD_FLUSH);
++		return;
++	}
++	while (len != 0) {
++		unsigned long word = 0;
++		unsigned long n = len < LINUX64_LOG_WORD_MAX ? len : LINUX64_LOG_WORD_MAX;
++		unsigned long i;
++
++		for (i = 0; i < n; i++) {
++			word |= (unsigned long)(unsigned char)text[i] << (8 * i);
++		}
++		linux64_call2(LINUX64_CALL_LOG_WORD, word,
++		    n | ((flush && n == len) ? LINUX64_LOG_WORD_FLUSH : 0));
++		text += n;
++		len -= n;
++	}
++}
++
+ static inline void
+ linux64_random(void *buf, unsigned long len)
+ {
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 36fdd35..f38702c 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -524,9 +524,9 @@ console_resume()
+ void
+ console_write(char *str, int size)
+ {
+-	/* LINUX64 (xnulinux): hosted console output goes to the host (stage 996). */
++	/* Hosted console output is passed by value, never a guest pointer. */
+ 	if (linux64_hook && str != NULL && size > 0) {
+-		linux64_call2(LINUX64_CALL_CONSOLE_WRITE, (unsigned long)str, (unsigned long)size);
++		linux64_log_buffer(str, (unsigned long)size, 0);
+ 		return;
+ 	}
+ 	if (disableConsoleOutput) {
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index d581670..a2ce726 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -884,9 +884,12 @@ vprintf_internal(const char *fmt, va_list ap_in, void *caller)
+ 			char buf[256];
+ 			va_list ap;
+ 			va_copy(ap, ap_in);
+-			vsnprintf(buf, sizeof(buf), fmt, ap);
++			int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+ 			va_end(ap);
+-			linux64_call(LINUX64_CALL_KPRINTF, buf);
++			if (len > 0) {
++				unsigned long n = (unsigned long)len;
++				linux64_log_buffer(buf, n < sizeof(buf) ? n : sizeof(buf) - 1, 1);
++			}
+ 			(void)caller;
+ 			return 0;
+ 		}
+diff --git a/pexpert/i386/pe_kprintf.c b/pexpert/i386/pe_kprintf.c
+index 199df04..544b015 100644
+--- a/pexpert/i386/pe_kprintf.c
++++ b/pexpert/i386/pe_kprintf.c
+@@ -30,6 +30,7 @@
+  *    i386 platform expert debugging output initialization.
+  */
+ #include <stdarg.h>
++#include <linux64/linux64.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/debug.h>
+@@ -131,6 +132,26 @@ kprintf(const char *fmt, ...)
+ 	unsigned int kprintf_lock_grabbed;
+ 	void      *caller = __builtin_return_address(0);
+ 
++	/* Before GS, locks, or the native serial driver are initialized, a
++	 * hosted kernel can format to a small local buffer and log by value. */
++	if (linux64_hook) {
++		extern int vsnprintf(char *, size_t, const char *, va_list);
++		char buf[256];
++		int len;
++
++		if (fmt == NULL) {
++			return;
++		}
++		va_start(listp, fmt);
++		len = vsnprintf(buf, sizeof(buf), fmt, listp);
++		va_end(listp);
++		if (len > 0) {
++			unsigned long n = (unsigned long)len;
++			linux64_log_buffer(buf, n < sizeof(buf) ? n : sizeof(buf) - 1, 1);
++		}
++		return;
++	}
++
+ 	if (!disable_serial_output) {
+ 		boolean_t early = FALSE;
+ 		uint64_t gsbase = rdmsr64(MSR_IA32_GS_BASE);
+diff --git a/pexpert/i386/pe_serial.c b/pexpert/i386/pe_serial.c
+index 5e62f29..bee227a 100644
+--- a/pexpert/i386/pe_serial.c
++++ b/pexpert/i386/pe_serial.c
+@@ -32,6 +32,7 @@
+  */
+ 
+ #include <machine/machine_routines.h>
++#include <linux64/linux64.h>
+ #include <pexpert/protos.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -592,6 +593,12 @@ static struct pe_serial_functions pcie_mmio_uart_serial_functions = {
+ int
+ serial_init( void )
+ {
++	/* The Linux host owns the UART. PE boot arguments may not yet be
++	 * initialized: never probe hardware while the hosted hook is active. */
++	if (linux64_hook) {
++		return 1;
++	}
++
+ 	unsigned new_uart_baud_rate = 0;
+ 
+ 	if (PE_parse_boot_argn("serialbaud", &new_uart_baud_rate, sizeof(new_uart_baud_rate))) {
+@@ -654,11 +661,19 @@ serial_putc_options( char c, __unused bool poll )
+ void
+ serial_putc( char c )
+ {
++	if (linux64_hook) {
++		linux64_call2(LINUX64_CALL_LOG_WORD, (unsigned char)c, 1);
++		return;
++	}
+ 	uart_putc(c);
+ }
+ 
+ int
+ serial_getc( void )
+ {
++	/* The hosted serial keyboard has a separate console-read path. */
++	if (linux64_hook) {
++		return -1;
++	}
+ 	return uart_getc();
+ }

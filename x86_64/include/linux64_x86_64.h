@@ -80,6 +80,30 @@ linux64_call(enum linux64_call call, const void *a1)
 	return linux64_call2(call, (unsigned long)a1, 0);
 }
 
+/* Pass console bytes by value: Linux never follows a guest pointer while
+ * its own CR3 is active. The caller supplies its local, bounded buffer. */
+static inline void
+linux64_log_buffer(const char *text, unsigned long len, int flush)
+{
+	if (len == 0 && flush) {
+		linux64_call2(LINUX64_CALL_LOG_WORD, 0, LINUX64_LOG_WORD_FLUSH);
+		return;
+	}
+	while (len != 0) {
+		unsigned long word = 0;
+		unsigned long n = len < LINUX64_LOG_WORD_MAX ? len : LINUX64_LOG_WORD_MAX;
+		unsigned long i;
+
+		for (i = 0; i < n; i++) {
+			word |= (unsigned long)(unsigned char)text[i] << (8 * i);
+		}
+		linux64_call2(LINUX64_CALL_LOG_WORD, word,
+		    n | ((flush && n == len) ? LINUX64_LOG_WORD_FLUSH : 0));
+		text += n;
+		len -= n;
+	}
+}
+
 static inline void
 linux64_random(void *buf, unsigned long len)
 {

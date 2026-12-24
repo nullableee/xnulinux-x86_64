@@ -137,10 +137,11 @@ xnu_world_abort_x86:
 	.size	xnu_world_call_x86, . - xnu_world_call_x86
 
 /*
- * void xnu_world_upcall_x86(unsigned long call, unsigned long a1,
- *                           unsigned long a2);
- * Called by XNU as linux64_hook. The world is found from the APIC ID, so XNU
- * may freely use %r15 for its own saved-state pointer.
+ * Internal continuation of xnu_world_hook_trampoline_x86, not a C entry.
+ * rdi/rsi/rdx carry the three XNU hook arguments; r8 carries the actual
+ * foreign CR3 sampled before the gate switched to the Linux page tables.
+ * The world is found from the APIC ID, so no guest callee-saved register is
+ * reserved across XNU execution.
  */
 	.globl xnu_world_upcall_x86
 	.type  xnu_world_upcall_x86, @function
@@ -159,6 +160,10 @@ xnu_world_upcall_x86:
 	movq	%rsi, %r11
 	movq	%rdx, %r12
 	W	%r15
+	/* fki_x86_leave saves the other foreign state under Linux CR3 and
+	 * preserves this field. Do not retain the booter's stale PML4 after
+	 * XNU installed IdlePML4 (or switched address spaces again). */
+	movq	%r8, XW_XNU_STATE(%r15)	/* fki_x86_state.cr3, offset 0 */
 	movq	%r15, fki_x86_phase_arg(%rip)
 	movq	$22, fki_x86_phase(%rip)
 
@@ -244,6 +249,7 @@ xnu_world_upcall_x86:
 	.type  xnu_world_hook_trampoline_x86, @function
 xnu_world_hook_trampoline_x86:
 	endbr64
+	movq	%cr3, %r8		/* capture before loading Linux CR3 */
 	movq	xnu_host_cr3_x86(%rip), %rax
 	movq	%rax, fki_x86_phase_arg(%rip)
 	movq	$20, fki_x86_phase(%rip)
@@ -1395,24 +1401,13 @@ xnu_world_cpc2_probe_x86:
 	jmp	*%r11
 	.size	xnu_world_cpc2_probe_x86, . - xnu_world_cpc2_probe_x86
 
-/* vstart+0xf45, immediately after set_cr3_raw(IdlePML4). Record the new CR3
- * in this CPU's saved world state, replay leaq/mov/test, then resume at the
- * je so the following KPRINTF/KERNEL_TABLES upcalls still see the real
- * _linux64_hook value in %r14. */
+/* Legacy site probe after set_cr3_raw(IdlePML4). CR3 is captured in
+ * the ordinary upcall gate; no site-specific state repair is needed. */
 	.globl xnu_world_site4_probe_x86
 	.type  xnu_world_site4_probe_x86, @function
 xnu_world_site4_probe_x86:
 	endbr64
-	/* %rax still holds the IdlePML4 physical address just loaded into CR3.
-	 * %r11 is deliberately not restored by SITE_PROBE, so it carries the
-	 * value across the upcall without clobbering a callee-saved register. */
-	movq	%rax, %r11
 	SITE_PROBE 4
-	/* The trampoline switched to Linux CR3 and fki_x86_leave() restored the
-	 * stale boot CR3 in this world's saved state. Replace it with IdlePML4
-	 * now so every later upcall returns to the switched address space. */
-	W	%rdi
-	movq	%r11, XW_XNU_STATE(%rdi)
 	movabsq	$0xffffff800106fa70, %r14
 	movq	(%r14), %rax
 	testq	%rax, %rax

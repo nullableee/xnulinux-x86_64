@@ -6,4 +6,4 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I"$root/xnu-ko" \
     "$root/tests/macho-loader.c" "$root/xnu-ko/macho_x86.c" -o "$tmp/test"
-"$tmp/test"
+"$tmp/test" "$@"

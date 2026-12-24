@@ -83,7 +83,59 @@ static struct fileset_entry_lc *collection(struct fixture *f)
 	return fe;
 }
 
-int main(void)
+static struct seg64 *test_section(struct mh64 *h, const char *name,
+    u32_t prot, u64_t va, u64_t sect_size)
+{
+	struct seg64 *s = command(h, LC_SEGMENT_64, sizeof(*s) + sizeof(struct sect64));
+	struct sect64 *sec = (void *)(s + 1);
+	strcpy(s->segname, name); s->vmaddr = va; s->vmsize = 0x1000;
+	s->maxprot = s->initprot = prot; s->nsects = 1;
+	strcpy(sec->segname, name); sec->addr = va; sec->size = sect_size;
+	return s;
+}
+
+static void test_hosted_layout(void)
+{
+	struct fixture f = {0};
+	struct xnu_image_x86 img = {0};
+	struct mh64 *h = header(&f, 0, MH_EXECUTE);
+	u64_t d = VM + 0x1000;
+	struct seg64 *data;
+
+	test_section(h, "__TEXT", 5, VM, 64);
+	data = test_section(h, "__DATA", 3, d, 23);
+	assert(!macho_x86_load(&img, f.b, sizeof(f.b), ~0UL));
+	assert(macho_x86_hosted_layout(&img, VM, d, d+8));
+	assert(!macho_x86_hosted_layout(&img, VM+64, d, d+8)); /* outside section */
+	assert(!macho_x86_hosted_layout(&img, d, d, d+8)); /* nonexec entry */
+	assert(!macho_x86_hosted_layout(&img, VM, VM, d+8)); /* text write */
+	assert(!macho_x86_hosted_layout(&img, VM, d, d)); /* overlapping slots */
+	assert(!macho_x86_hosted_layout(&img, VM, d, d+1)); /* misaligned */
+	assert(!macho_x86_hosted_layout(&img, VM, d, d+16)); /* 8th byte outside */
+	data->initprot = 7;
+	assert(!macho_x86_hosted_layout(&img, VM, d, d+8)); /* W+X data */
+}
+
+static void check_hosted_file(const char *path)
+{
+	struct xnu_image_x86 img = {0};
+	FILE *fp = fopen(path, "rb");
+	long size;
+	unsigned char *file;
+	assert(fp && !fseek(fp, 0, SEEK_END));
+	size = ftell(fp);
+	assert(size > 0 && size <= 128*1024*1024 && !fseek(fp, 0, SEEK_SET));
+	file = malloc((size_t)size);
+	assert(file && fread(file, 1, (size_t)size, fp) == (size_t)size);
+	assert(!fclose(fp));
+	assert(!macho_x86_load(&img, file, (size_t)size, ~0UL));
+	assert(macho_x86_hosted_layout(&img, macho_x86_sym(&img, "_vstart"),
+	    macho_x86_sym(&img, "_linux64_hook"), macho_x86_sym(&img, "_linux64_slide")));
+	free(file);
+	puts("PASS: provided Mach-O has conservative hosted ABI layout");
+}
+
+int main(int argc, char **argv)
 {
 	struct fixture f = {0};
 	struct xnu_image_x86 img = {0};
@@ -120,6 +172,10 @@ int main(void)
 	assert(macho_x86_load(&img, f.b, sizeof(f.b), ~0UL) == -ENOEXEC);
 	fe->fileoff = EMBED;
 	assert(macho_x86_load(&img, f.b, SYMOFF, ~0UL) == -ENOEXEC);
-	puts("PASS: x86_64 thin/fileset parsing, copied image, thread RIP, symbols, and bounds");
+	test_hosted_layout();
+	assert(argc <= 2);
+	if (argc == 2)
+		check_hosted_file(argv[1]);
+	puts("PASS: x86_64 thin/fileset parsing, copying, RIP, symbols, bounds, hosted RX/RW layout");
 	return 0;
 }

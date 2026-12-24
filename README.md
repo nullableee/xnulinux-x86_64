@@ -4,7 +4,7 @@
 
 This repository is a fork of [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux). The upstream project hosts Apple's XNU kernel as a loadable module inside arm64 Linux. This fork keeps that ARM64 codebase as its baseline and adds a separate, experimental **x86_64 port** under `x86_64/`.
 
-> **Current state: WIP / proof of concept.** The x86_64 work has buildable Linux modules, a CI-built XNU kernel artifact, the first `kprintf` upcall output and instrumented early `vstart()`/`i386_init()` execution. The boot currently stalls in CPU descriptor setup; a complete macOS-on-Linux boot on x86_64 has not been demonstrated. Do not treat this branch as a usable macOS replacement or a production hypervisor.
+> **Experimental.** The x86_64 Linux modules and hosted XNU kernel build. An isolated QEMU Linux guest executes the real XNU entry and returns through its first hosted upcall. The measured blocker is early serial MMIO before platform initialization; a complete macOS 26 userland on x86_64 Linux has not been demonstrated. [Current bring-up evidence](x86_64/docs/resume-2026-12-24.md).
 
 ## What this project is
 
@@ -20,7 +20,7 @@ The main fork-specific change is an independent x86_64 implementation in `x86_64
 
 | Component | Current target |
 |---|---|
-| Host | x86_64 Linux, native kernel modules |
+| Host | x86_64 Arch Linux without a desktop environment, native kernel modules |
 | XNU source | `xnu-12377.121.6` |
 | XNU version | macOS 26.5 / Darwin 25.5 (Tahoe) |
 | Guest userspace | macOS 26 Intel / x86_64 |
@@ -33,17 +33,16 @@ macOS 27 is Apple-silicon-only, so the x86_64 path targets macOS 26 rather than 
 - Separate x86_64 ABI headers and FKI-X86 v1 host interface.
 - Initial Linux/XNU world-switch implementation, including register/stack state and host upcalls.
 - x86_64 exception handoff scaffolding for `#PF`, `#GP`, `#UD` and `#SS`.
-- XNU x86_64 patch series (`0001`–`0012`) and scripts to fetch/build the matching XNU source.
+- XNU x86_64 patch series (`0001`–`0013`) and scripts to fetch/build the matching XNU source.
 - Mach-O/kernel-collection loader and synthesized x86 boot-arguments code.
-- Instrumented early boot path (`kprintf_probe=1`): numbered `SITE_TAG` upcalls through `vstart()`, `i386_init()` and `cpu_desc_load()`; see [boot debug notes](x86_64/docs/boot-debug.md).
-- First `kprintf` output through the patched upcall, reached before the current stall.
-- GitHub Actions workflow for building the patched XNU kernel on an Intel macOS runner.
+- Conservative loader: checks the hosted ABI entry and writable data slots without rewriting kernel instructions. Earlier binary probe traces are documented in the [historical boot notes](x86_64/docs/boot-debug.md).
+- [Verified Actions build](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51558739923) of the x86_64 DEVELOPMENT Mach-O on an Apple Silicon runner.
 
 These are implementation and build milestones, **not proof of a successful end-to-end boot**. A successful kernel build or module build does not establish that XNU can safely take over the CPU, reach user space, or run a complete macOS installation.
 
 ### Current blockers / not yet demonstrated
 
-- Getting past `cpu_desc_load()` (LDT/TSS load and return) in early `i386_init()`, then reaching `kprintf initialized`.
+- Passing the early hosted UART initialization failure, then progressing toward `i386_init()` and descriptor setup without using historical binary probes.
 - A complete x86_64 XNU boot through to a working macOS 26 userland.
 - Reliable interrupt and timer delivery, full ring-3 execution and the remaining host-device paths; host disk/ramdisk calls are declared in the ABI but not yet implemented.
 - A matching macOS 26 Intel system disk, its boot assets and APFS access.
@@ -64,7 +63,7 @@ The repository currently has two distinct build tracks:
 
 | Track | What is checked | What that does not prove |
 |---|---|---|
-| `build-hosted-xnu-x86_64` | Applies the x86_64 patch series and builds the hosted XNU kernel on an Intel macOS runner | Successful runtime boot or usable macOS userland |
+| `build-hosted-xnu-x86_64` | Applies the x86_64 patch series and builds the hosted x86_64 DEVELOPMENT kernel on macOS | Successful runtime boot or usable macOS userland |
 | `modules` | Builds/checks the Linux kernel modules in CI | Correctness of the full XNU world switch at runtime |
 
 See [GitHub Actions](https://github.com/nullableee/xnulinux-x86_64/actions) for the latest run status and artifacts. Artifacts are temporary CI outputs, not a ready-to-install release.

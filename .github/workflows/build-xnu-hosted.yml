@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: APSL-2.0
 # Build the patched x86_64 XNU kernel on a real macOS runner and publish it as
-# an artifact. Download the artifact on the Linux host and install it as
-# /lib/firmware/xnu26.kernel before loading fki_x86.ko / xnu_x86.ko.
+# an artifact. Verify the artifact and test in an isolated Linux guest;
+# do not load experimental modules into the workstation kernel.
 name: build-hosted-xnu-x86_64
 
 on:
   push:
     paths:
-      - 'x86_64/**'
+      # Linux loader/module-only changes belong to modules.yml, not this build.
+      - 'x86_64/patches/**'
+      - 'x86_64/scripts/build-xnu-on-macos.sh'
+      - 'x86_64/scripts/build-xnu-x86_64.sh'
+      - 'x86_64/scripts/fetch-xnu.sh'
       - '.github/workflows/build-xnu-hosted.yml'
   workflow_dispatch:
 
@@ -17,9 +21,8 @@ permissions:
 jobs:
   kernel:
     name: XNU x86_64 hosted kernel
-    # Intel runner keeps the target and host architectures identical.
-    # If the label is unavailable on the fork, switch to macos-15.
-    runs-on: macos-15-intel
+    # Cross-compile for X86_64 on an ARM64 runner; host tools run natively.
+    runs-on: macos-15
     timeout-minutes: 90
 
     steps:
@@ -30,10 +33,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d /Applications/Xcode.app/Contents/Developer ]; then
-            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-          fi
+          # macOS 15 defaults to Xcode 16.4; 26.3 is installed on this image.
+          test -d /Applications/Xcode_26.3.app/Contents/Developer
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
           xcode-select -p
+          test "$(uname -m)" = arm64
+          case "$(xcrun --sdk macosx --show-sdk-version)" in 26.*) ;; *) echo "Expected macOS 26 SDK" >&2; exit 1 ;; esac
           xcrun --sdk macosx --show-sdk-path
           xcrun --sdk macosx --show-sdk-version
           for tool in clang clang++ mig migcom unifdef; do
@@ -62,7 +67,9 @@ jobs:
         run: |
           set -euo pipefail
           LOG="$RUNNER_TEMP/xnu-build.log"
-          set +e
+          : > "$LOG"
+          started=$SECONDS
+          echo "Building XNU DEVELOPMENT for X86_64; full compiler output goes to xnu-build-log."
           env \
             TREE="$PATCHED_XNU" \
             OBJROOT="$RUNNER_TEMP/xnu-hosted-obj" \
@@ -70,24 +77,49 @@ jobs:
             DSTROOT="$RUNNER_TEMP/xnu-hosted-dst" \
             OUT="$RUNNER_TEMP/xnu-hosted.kernel" \
             bash "$GITHUB_WORKSPACE/x86_64/scripts/build-xnu-on-macos.sh" \
-              "$RUNNER_TEMP/source-already-prepared.tar.gz" 2>&1 | tee "$LOG"
-          rc=${PIPESTATUS[0]}
-          set -e
+              "$RUNNER_TEMP/source-already-prepared.tar.gz" > "$LOG" 2>&1 &
+          build_pid=$!
+          # Parallel compiler warnings can concatenate into very long lines.
+          # Report actual object counts and log growth instead of streaming
+          # the raw output until GitHub truncates the step.
+          while kill -0 "$build_pid" 2>/dev/null; do
+            objects=0
+            if [ -d "$RUNNER_TEMP/xnu-hosted-obj" ]; then
+              objects=$(find "$RUNNER_TEMP/xnu-hosted-obj" -type f -name '*.o' -print 2>/dev/null | wc -l | tr -d '[:space:]') || objects='?'
+            fi
+            printf 'Build progress: %ds elapsed, %s object files, %s bytes of compiler log\n' \
+              "$((SECONDS - started))" "$objects" "$(wc -c < "$LOG" | tr -d '[:space:]')"
+            sleep 15
+          done
+          rc=0
+          wait "$build_pid" || rc=$?
+          printf 'Build finished: exit=%d, elapsed=%ds\n' "$rc" "$((SECONDS - started))"
           if [ "$rc" -ne 0 ]; then
+            ERRORS="$RUNNER_TEMP/xnu-build-errors.log"
+            # Keep linker details and the most recent errors. Preserve the
+            # unabridged log in a separate artifact even on build failure.
+            {
+              grep -A20 -E 'duplicate symbol|Undefined symbols|ERROR: built kernel not found' "$LOG" | tail -80 || true
+              grep -E 'error:|ERROR:|fatal error:|undefined|not found|ld:|make.*Error' "$LOG" | tail -60 || true
+            } | awk '!seen[$0]++ {
+              start = 1
+              if (length($0) > 1000 && match($0, /error:|ERROR:|undefined|Undefined symbols|duplicate symbol|not found|ld:|make.*Error/) && RSTART > 300)
+                  start = RSTART - 300
+              print (start > 1 ? "... " : "") substr($0, start, 1000) (length($0) >= start + 1000 ? " ..." : "")
+            }' > "$ERRORS"
+            if [ ! -s "$ERRORS" ]; then
+              tail -80 "$LOG" | awk '{ print substr($0, 1, 1000) }' > "$ERRORS"
+            fi
             {
               echo "### XNU build failed (exit $rc)"
+              echo 'See the xnu-build-log artifact for the complete compiler and linker output.'
               echo '```'
-              grep -E 'error:|fatal error:|undefined|ld:|make.*Error' "$LOG" | tail -80 || tail -120 "$LOG"
+              tail -80 "$ERRORS"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            # Annotations are readable from the public checks API even when the
-            # job log itself needs repo admin rights.  Linker detail lines do
-            # not match the regex below, so emit them first; the checks API
-            # keeps only a limited number of annotations per run.
-            {
-              grep -A20 -E 'duplicate symbol|Undefined symbols|ERROR: built kernel not found' "$LOG" || true
-              grep -E 'error:|ERROR:|fatal error:|undefined|not found|ld:|make.*Error' "$LOG" | tail -60 || true
-            } | awk '!seen[$0]++' | while IFS= read -r line; do
+            # Annotate only the first ten unique diagnostic lines (linker
+            # details first). The full output is in the artifact/summary.
+            head -10 "$ERRORS" | while IFS= read -r line; do
               line=${line//$'%'/%25}
               line=${line//$'\r'/%0D}
               echo "::error::XNU_BUILD_ERROR $line"
@@ -100,7 +132,9 @@ jobs:
         run: |
           set -euo pipefail
           file "$RUNNER_TEMP/xnu-hosted.kernel"
+          test "$(xcrun lipo -archs "$RUNNER_TEMP/xnu-hosted.kernel")" = x86_64
           ls -lh "$RUNNER_TEMP/xnu-hosted.kernel"
+          shasum -a 256 "$RUNNER_TEMP/xnu-hosted.kernel"
 
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
@@ -108,4 +142,13 @@ jobs:
           name: xnu-hosted-kernel
           path: ${{ runner.temp }}/xnu-hosted.kernel
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload full build log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-build-log
+          path: ${{ runner.temp }}/xnu-build.log
+          if-no-files-found: ignore
           retention-days: 14

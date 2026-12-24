@@ -3,11 +3,15 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void end_guest(int success)
@@ -28,6 +32,87 @@ static int load(const char *file, const char *args)
     return err;
 }
 
+/* Keep the guest's FKI logger and userspace observer runnable on CPU1
+ * while CPU0 runs synchronous XNU code, potentially with IRQs masked. */
+static int pin_cpu(unsigned int cpu)
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    return sched_setaffinity(0, sizeof(set), &set);
+}
+
+static void relay_trace(int readyfd)
+{
+    if (pin_cpu(1) < 0) _exit(2);
+    int fd = open("/home/spotlight/xnu-boot.log", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) _exit(2);
+    puts("XNUSMOKE:REAL_OBSERVER_READY");
+    if (write(readyfd, "!", 1) != 1) _exit(2);
+    close(readyfd);
+    char prev[384] = "";
+    size_t total = 0;
+    for (unsigned int tick = 0; ; ++tick) {
+        char buf[4096];
+        /* Cap serial traffic even in an error loop; always observe live state. */
+        for (int batch = 0; batch < 4 && total < 2*1024*1024; ++batch) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n <= 0) break;
+            total += (size_t)n;
+            if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) _exit(2);
+            if (total >= 2*1024*1024) puts("\nXNUSMOKE:REAL_FILE_RELAY_CAPPED");
+        }
+        int live = open("/proc/fki_x86_live", O_RDONLY | O_CLOEXEC);
+        if (live >= 0) {
+            ssize_t n = read(live, buf, sizeof(prev)-1);
+            close(live);
+            if (n > 0) {
+                buf[n] = 0;
+                if (strcmp(prev, buf) || tick % 40 == 0) {
+                    printf("XNUSMOKE:REAL_LIVE %s", buf);
+                    memcpy(prev, buf, (size_t)n+1);
+                }
+            }
+        }
+        usleep(50000);
+    }
+}
+
+static void run_real(void)
+{
+    int syncfd[2];
+    if (pipe(syncfd) < 0) { perror("guest pipe"); end_guest(0); }
+    pid_t pid = fork();
+    if (pid < 0) { perror("guest fork"); end_guest(0); }
+    if (!pid) {
+        close(syncfd[0]);
+        relay_trace(syncfd[1]);
+        _exit(2);
+    }
+    close(syncfd[1]);
+    char ready;
+    if (read(syncfd[0], &ready, 1) != 1 || ready != '!') {
+        puts("XNUSMOKE:REAL_OBSERVER_FAILED"); end_guest(0);
+    }
+    close(syncfd[0]);
+    puts("XNUSMOKE:REAL_BEGIN");
+    /* The isolated QEMU guest has a legacy UART; do not make this boot
+     * line probe unmapped platform-specific MMIO UART registers. Linux
+     * next_arg() recognizes and removes double quotes around the value. */
+    int err = load("/xnu_x86.ko", "image=xnulinux-hosted-real.kernel ram_mb=512 "
+                   "nr_cpus=1 conservative_boot=1 kprintf_probe=0 allow_unhosted=0 boot_line=\"-v mmio_uart=0\"");
+    printf("XNUSMOKE:REAL_LOAD_RETURN errno=%d\n", err);
+    /* Let asynchronous logger/observer flush the last records before reset. */
+    usleep(600000);
+    kill(pid, SIGTERM);
+    waitpid(pid, NULL, 0);
+    puts("XNUSMOKE:REAL_OBSERVER_END");
+    /* Successful finit_module alone doesn't prove even one instruction in
+     * vstart executed. Never emit the synthetic-test PASS for a real kernel. */
+    reboot(RB_AUTOBOOT);
+    for (;;) pause();
+}
+
 int main(void)
 {
     if (getpid() != 1 || access("/xnulinux-smoke-initramfs", R_OK) != 0)
@@ -39,6 +124,8 @@ int main(void)
         perror("mount guest pseudofs");
         end_guest(0);
     }
+    int real = access("/xnulinux-smoke-real", R_OK) == 0;
+    if (real && pin_cpu(0) < 0) { perror("pin guest loader"); end_guest(0); }
     int err = load("/fki_x86.ko", "");
     if (err || access("/proc/fki_x86_live", R_OK) != 0) {
         printf("XNUSMOKE:FKI_INIT_FAILED errno=%d\n", err);
@@ -69,6 +156,7 @@ int main(void)
         end_guest(0);
     }
     puts("XNUSMOKE:LOADER_ENOENT");
+    if (real) run_real();
     if (access("/xnulinux-smoke-world-abort", R_OK) == 0 ||
         access("/xnulinux-smoke-world-return", R_OK) == 0) {
         puts("XNUSMOKE:WORLD_BEGIN");
@@ -78,8 +166,8 @@ int main(void)
             printf("XNUSMOKE:WORLD_LOAD_FAILED errno=%d\n", err);
             end_guest(0);
         }
-        /* Logger is asynchronous. Require both completed tags and relay
-         * evidence to serial; no guest disk or shared filesystem. */
+        /* Logger is asynchronous. Require both completed tags and the
+         * reconstructed scalar LOG_WORD line; relay evidence to serial. */
         static char trace[64*1024];
         int ready = 0;
         for (unsigned int attempt = 0; attempt < 50 && !ready; ++attempt) {
@@ -89,7 +177,8 @@ int main(void)
             if (n > 0) {
                 trace[n] = '\0';
                 ready = strstr(trace, "site tag done a1=0x585301\n") &&
-                        strstr(trace, "site tag done a1=0x585302\n");
+                        strstr(trace, "site tag done a1=0x585302\n") &&
+                        strstr(trace, "\nxnu log: XNUSMOKE LOG OK\n");
             }
             if (!ready) usleep(100000);
         }

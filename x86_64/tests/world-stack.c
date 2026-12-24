@@ -18,7 +18,9 @@ static _Alignas(16) char guest[65536];
 static uintptr_t host_lo, host_hi;
 static unsigned enter_count, leave_count, hook_count, returned, abort_run, errors;
 
-extern void test_upcall(unsigned long, unsigned long, unsigned long)
+/* Internal gate continuation uses r8 (fifth SysV argument) for CR3. */
+extern void test_upcall(unsigned long, unsigned long, unsigned long,
+    unsigned long, unsigned long)
     __asm__("xnu_world_upcall_x86");
 
 static void check(int ok, const char *why)
@@ -35,6 +37,9 @@ unsigned long fki_x86_enter(const struct fki_x86_state *f, struct fki_x86_state 
 {
 	check_host_stack("enter called on non-Linux stack");
 	check(f == &world.xnu_state && s == &world.linux_state, "enter state order");
+	if (enter_count)
+		check(f->cr3 == 0x1000UL * (enter_count + 1U),
+		    "re-enter with most recently parked guest CR3");
 	return ++enter_count;
 }
 void fki_x86_leave(unsigned long cookie, struct fki_x86_state *s,
@@ -58,7 +63,7 @@ static void foreign_body(unsigned long arg)
 	check(sp >= (uintptr_t)guest && sp < (uintptr_t)(guest + sizeof guest), "guest stack");
 	check(arg == 404, "downcall argument");
 	for (unsigned n = 0; n < 2; ++n) {
-		test_upcall(101, 202, 303);
+		test_upcall(101, 202, 303, 0, (n + 2U) * 0x1000UL);
 		check(guard == 0xabc123, "guest frame survives upcall");
 		++returned;
 	}
@@ -81,6 +86,7 @@ int main(void)
 		memset(&world, 0, sizeof world);
 		enter_count = leave_count = hook_count = returned = 0;
 		world.xnu_rsp = (uintptr_t)(guest + sizeof guest);
+		world.xnu_state.cr3 = 0x1000;
 		long status = xnu_world_call_x86(&world, (unsigned long)foreign_body, 404);
 		check(status == (long)abort_run, "downcall result");
 		check(hook_count == (abort_run ? 1U : 2U), "number of host hooks");
