@@ -717,6 +717,25 @@ CPL0, CS8. Таким образом, **исходное несоответст�
 и тела AST; этот тест не доказывает обработку AST, последующий host
 upcall под task CR3, `_bsdinit_task`, Mach-O exec, CPL3 или launchd.
 
+## Проверенный этап 24 декабря 2026, 19:58 UTC
+
+Тот же образ 0041 SHA256
+`12e2f5746a782f87b0db54d5844914d171d8072588a91d69dcc088b8f4214b3c`
+дошёл до штатной аппаратной точки входа `_bsdinit_task`
+(`0xffffff80009034e0`). GDB подтвердил актуальный root witness
+MOCKFS, native PID 1, kernel stack и фактическую цепочку native
+вызовов `return_from_trap → ast_taken_user → BSD AST → bsdinit_task`.
+Вызван обработчик AST_BSD (`reason=0x80`); CPU/thread AST очищены,
+`bsd_init_done=1`. QMP подтвердил CPL0, CS8, raw IF=0; hosted VIF=1
+на BSP slot 0, как требуется внутри native AST handler. Реальный
+hardware CR3 `0x17f23000` совпадает с зарегистрированным full root
+generation 6 (kernel `0x12e89000`, restricted `0x17f22000`).
+QMP all-stop/exit 0, PASS: 65.624s, пик 570.8 MiB, без swap в cgroup.
+**Подтверждена native обработка BSD AST до входа в `bsdinit_task`**
+(первая инструкция тела target ещё не выполнена). Не подтверждены
+завершение этого обработчика, `load_init_program`, native exec,
+проверка подписи исполняемого образа, CPL3 или настоящий launchd.
+
 ## Что ещё не работает
 
 - Обычный диск (`LINUX64_CALL_DISK_RW`/`_SIZE` = `820/821`) ещё не
