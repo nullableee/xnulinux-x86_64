@@ -49,7 +49,7 @@ generated the expected compiler defines and object list in the Mach-O,
 FAT16 text and MOCKFS configurations. The run above used the incremental
 artifact. A subsequent clean build through this switch with verified KDK
 headers passed compilation and linking, with a different kernel SHA-256;
-the new artifact has not been booted to reproduce this runtime test.
+that new artifact subsequently passed the separate regression below.
 [Separate clean-build evidence](tahoe-storage-and-kdk.md#clean-hosted-0044-build-with-genuine-kdk-headers).
 
 Recorded result, serial, and GDB log fingerprints, in that order:
@@ -57,3 +57,29 @@ Recorded result, serial, and GDB log fingerprints, in that order:
 - `852d3806bf2abef98cacbe4cc12d68b0e967f3f32cdec7ec264e78d9d25443bd`
 - `25334a9ef14593ab8c992c811d88be25e6f400f699dfd34729505220334f9a40`
 - `0fcdca640d4898276b8369a41451b8a6ec8cc29a94da2e456c5c8b813bdc7001`
+
+## Clean KDK-header kernel: independent native regression
+
+The new clean 0044 kernel SHA-256
+`25c875807d4e6022400b22d15a560977ba3092dfe05da97c3a5c7ba0f0a49d43`
+passed the same data-only diagnostic with independently pinned prior
+modules, profile runtime/build inputs and fixture. All 31 required
+terminal witness values matched, including 184 header bytes and 1,024
+payload bytes read with zero residual, EOF residual 1, ENOENT 2, close
+return 0 and NOEXEC execute-denial EACCES 13. The 1,208 bytes read from
+guest memory independently matched the original SHA-256
+`0cdb30f1162ee5f77cd05bd777f23b70b1c8fc1aed82ae916227bddde7201301`.
+
+The terminal hardware stop was RIP `0xffffff8000c5ee50`, CPL0, CS8,
+RFLAGS `0x46` (IF clear), `initproc=0`. QMP confirmed the empty block
+device list and QEMU exited 0. This verifies the actual clean-built
+kernel's native read-only Mach-O data path, not execution of an image.
+The serial log still records `Can't read booter memory map.` and
+`linux64: no image4/AMFI interface, trust cache runtime skipped`
+(lines 647 and 699). AMFI and Ring 3 were not initialized or tested.
+
+Result, serial and GDB log SHA-256, respectively:
+
+- `fb5648a5bdd5f9efd0b3ecbe0cb27bb36892d5e94de532a6b5203df055a43884`
+- `866531c49c4d79f4a3157fd1780d89aaa9a78dfbb282369b25172b23077ab8d4`
+- `3ed3e1b783328da81c7fbd20dc14f6aaa798ca50c244dae73d0b0eac9fdea4f4`

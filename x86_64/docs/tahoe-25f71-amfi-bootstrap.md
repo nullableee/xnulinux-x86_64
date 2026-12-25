@@ -155,8 +155,14 @@ MH_EXECUTE, 21 load command (5 568 байт), отсутствие fileset membe
   `25c875807d4e6022400b22d15a560977ba3092dfe05da97c3a5c7ba0f0a49d43`.
   Общий SDK всё ещё имеет метаданные 10.15; это не подтверждает
   полную совместимость Apple 26.5 private ABI. Новый образ
-  не проходил runtime-тест, а подлинный AMFI в нём ещё не
-  инициализировался.
+  впоследствии повторил native data-only диагностику 0044 (31/31
+  значений, CPL0 до PID 1, NOEXEC). В serial всё ещё наблюдаются
+  отсутствие booter memory map и AMFI/Image4; провайдер не
+  инициализирован. Отдельно проверен и извлечён официальный SDK
+  26.5 (25F70), но в нём нет необходимых `libcc_kext` и private
+  kernel inputs. Подлинный source-built libfirehose candidate
+  воспроизводим; имена 11 imports разрешены на уровне символов,
+  но full build с новыми SDK/firehose и native AMFI ещё не доказаны.
   [Свидетельства чистой сборки](tahoe-storage-and-kdk.md#clean-hosted-0044-build-with-genuine-kdk-headers).
 - Существующая в 0003 отсрочка trust-cache init предназначена для
   диагностики без провайдеров. Возврат из инициализации или отметка

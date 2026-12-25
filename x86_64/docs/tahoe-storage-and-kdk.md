@@ -165,9 +165,66 @@ Its official source tag was verified: tag object
 `701f4d1a24ae9c6863901bbbb22624b7d1b87321`, tree
 `75c9833f8d74ea68c3542a17efa0a8f35d53b111`. Repository integrity and
 specific source blob hashes passed. The pinned XNU README describes
-the libfirehose_kernel build dependency; locating its corresponding
-public source is not equivalent to compiling or integrating the
-library. No libfirehose runtime has been built or used here.
+the libfirehose_kernel build dependency. A candidate was subsequently
+built from that exact public source, using the pinned Clang24 target
+compiler and clean XNU export headers plus authenticated SDK 26.5
+`TargetConditionals.h`. The dependency audit found 217 headers
+(4 exact libdispatch, 211 exact public XNU including export aliases,
+one existing trap encoding patch and one signed SDK header), no targeted
+stub/old-SDK fallback. Repeated compilation and deterministic Darwin
+archive generation produced byte-identical results:
+
+| Candidate | Size (bytes) | SHA-256 |
+| --- | ---: | --- |
+| `libfirehose_kernel.a` | 6,048 | `84cec280e97c841864d9bc2dfe32c6321819403c322f460d9fbd9a361e70a355` |
+| Generated `os/firehose_buffer_private.h` | 2,582 | `14be8d31d66882894037431ec5df75a88e39e2100e8246a7df20ac2f708b6cb2` |
+
+Five required C exports and the three genuine additional exports
+were present; all 11 undefined imports matched definitions by name in
+the clean hosted kernel. This is a symbol-only match, not an ABI,
+lifecycle or runtime check. The opt-in pinned private staging script
+and its 12 new tests passed, alongside 10 previous stage tests and
+shell syntax checks. No full kernel build using these new firehose
+inputs, linking their runtime, or executing that runtime is asserted.
+
+## Authenticated official SDK 26.5
+
+Apple software catalog product `047-91568`, posted May 11, 2026,
+identifies the matching CLTools 26.5 x86_64/arm64 distribution.
+The minimal official SDK package, `CLTools_macOSNMOS_SDK.pkg`, was
+downloaded from Apple's software update CDN: 61,622,368 bytes,
+SHA-256 `5f044578cd78a3a9b9c965a42d56bad609ee5d252e1d4e6aa7c42fc3f35fee7b`,
+SHA-1 `3e195763b9ee5d16ee79730a257f5a19dd463184`.
+The signed compressed XAR TOC SHA-1
+`11da64b5de1ec8776a16af7aa65b47c410bc8960` matched the catalog;
+RSA verification confirmed the Apple Software Update signer and the
+same independently pinned Apple Root CA. All three signed members
+matched, including Payload and BOM:
+
+| Signed member | Size (bytes) | SHA-256 |
+| --- | ---: | --- |
+| Payload | 56,070,504 | `636067ec79b17c417cf07a22caf9b0e147766dc52e4ce3658365c52835a4778e` |
+| Bom | 5,547,474 | `fa839f7a5be67f1b64f2452c24f273610c712f5ba6f604846d9d48cb04b4db11` |
+| PackageInfo | 289 | `6c163052ed5622a7b0a2e72ce2387b32d14540387e6f0a60575e0dd1bf827815` |
+
+PackageInfo version `26.5.0.0.1777544065` and signed SDKSettings/
+SystemVersion establish SDK **26.5 build 25F70**, not OS 25F71.
+The 20 unreferenced trailing bytes and online revocation/macOS-native
+assessment are not claimed verified by the inner signature.
+See [Apple Command Line Tools documentation](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)
+and [Xcode 26.5 release](https://developer.apple.com/news/releases/release-20260511n/).
+
+The full SDK input was expanded privately and read-only without
+installation: 32,350 regular files (765,903,872 bytes total),
+7,451 contained symbolic links, and 9,934 directories plus its virtual
+root. All regular files matched independently checked signed BOM and
+payload metadata; links were confined to the SDK. Receipt manifest
+SHA-256 `53265128c7cbe81f0bfe47ddc3f1e307345ee154ddd5c0077c8b2fcd6cafc2b4`.
+The precise signed inventory still lacks `libcc_kext`,
+`AppleFeatures`, `availability.pl`, `libclang_rt*.a/.tbd`,
+`usr/local/include`, private platform/iBoot headers and other kernel
+inputs. This is an authentic public SDK, not a complete internal
+kernel SDK. No full kernel build with it is established yet.
 
 ## Clean hosted 0044 build with genuine KDK headers
 
@@ -192,9 +249,11 @@ and selected authenticated 25F71 KDK headers; it is not a full Apple
 26.5 SDK build or a proof of native provider runtime compatibility.
 The successful incremental 0044 diagnostic artifact from the earlier
 QEMU run has a different hash and is distinct from this new clean
-build. No VM, module loading, AMFI registration, native exec or CPL3
-test has been run using the new artifact.
-[Earlier 0044 runtime evidence](native-machodiag-evidence.md).
+build. A separate QEMU native data-only regression on the new artifact
+subsequently passed every required witness and readback hash; the
+terminal stop was CPL0 before PID 1 with NOEXEC still enforced.
+No AMFI registration, native exec or CPL3 test was established.
+[0044 runtime evidence](native-machodiag-evidence.md#clean-kdk-header-kernel-independent-native-regression).
 
 ## What the Kernel Debug Kit does not prove
 
