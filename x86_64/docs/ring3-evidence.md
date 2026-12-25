@@ -295,3 +295,73 @@ Recorded result, serial, GDB SHA-256 respectively:
 `6ad132dd66e3c642c40fef1c4483418402afbcc9655a49d31c337c7ec8518ce2`,
 `69d4fc0fac772d8375048b9845d9fbc2e84b746ac1189bf61875fa843231b64f`,
 `c6c9ace7104437251c9e54f9ceaca0478fdb17135f285f4667ff206d11c9933b`.
+
+### Stock turnstile-chain POST #15 retry: sleep barrier observed, diagnostic incomplete
+
+A subsequent isolated retry used the same exact 0042 kernel, modules,
+unchanged 12-file private controller profile and stock test selection.
+All eight synthetic parser tests and the pinned image/table/instruction
+preflight passed again. The original controller remained fail-closed.
+The separate host watchdog ran with a 1536 MiB memory cap, no swap,
+150% CPU quota and the same physical memory/PSI stop conditions.
+The minimum sampled available memory was 7,630,420 KiB, PSI full
+avg10 remained 0.00; peak scope memory was 589.5 MiB, swap 0.
+
+The preflight and first native sleep-chain priority observation passed
+the **unchanged** independent replay, including the actual owned arena,
+kernel task and host 210/844 kernel-root witness (`0x12e8a000`).
+The six live workers had initial base priorities 75/80/85/90/95/95;
+the first owner and earlier waiters were promoted to 95. The stock
+test itself reported six native 95/95 priority assertions, as well as
+wake-up assertions.
+
+This time the native execution proceeded to the actual sleep-chain
+barrier exit at `0xffffff80003fdbf8`, with CS8, RFLAGS 0x46, CPL0 and
+the bootstrap thread current. The same six worker pointers, shared
+test info and array were observed; `test_done=6`, `synch_value=6`,
+`synch=5`, `synch2=0`, and all six inherited promotion priorities were
+zero. However, the directly read base priorities were now
+75/81/81/81/81/81, not the original six values. The previous diagnostic
+assertion required every base priority to remain unchanged; it emitted
+`XNUSTAGE:EXPECTATION_FAILED`, paused the VM, and destroyed it with QEMU
+exit 0. The independent replay reproduced the original assertion failure.
+No resource watchdog interruption occurred. Total controller elapsed
+time was 6.010 s. **This is incomplete, not a passed full POST #15.**
+The gate, mixed-chain and terminal witnesses were not reached.
+
+There is a specific stock-source explanation for the changed values.
+Each worker signals completion before calling `thread_terminate_self()`.
+The unchanged XNU termination function calls `thread_policy_reset()`,
+which sets its policy-reset flag and restores the thread's task-default
+base priority. The kernel task default is `BASEPRI_KERNEL` (81).
+The exact pinned stock function fragment SHA-256 values are
+`30733e8d7a122e14b4cb9aeeb7ed05c3917fd37b77b73b8a446ea69aacce1f52`
+(termination) and
+`e966a9b6356b343df9178a3cd6838cd6600489c2168bfea321de49eca317f1b0`
+(policy reset). Independently checked linked 0042 instructions and
+recorded object DWARF corroborate the policy-reset bit and task-priority
+field. But the existing stop did **not** read those fields directly, so
+the observed priority normalization is consistent with stock termination
+timing, not runtime proof that each worker completed that code path.
+Nor does the barrier establish that all six thread objects were destroyed.
+
+The original assertion and all original evidence are preserved; no
+guest code, admission checks or observer condition were altered. A later
+independent diagnostic could separately record each actual worker's
+policy-reset flag and task-default priority at the earlier live stop
+and at barrier exit, discriminating the stock pre-reset and reset states
+while retaining the exact initial priority, same-object, kernel-task,
+zero-promotion and barrier observations. That would be a distinct
+source-justified lifecycle observation, not retroactive acceptance of
+the original stopped run. No further retry was performed.
+
+Result, serial, GDB log and watchdog receipt SHA-256, respectively:
+
+- `86fa3ff639be6f2e2452ab22acd4a08aa2975f9e486e07684b5ff0f141a3378e`
+- `30718ded3cd56c3b23f3852a3b0f5166132339609520e634b137cb45ae448c93`
+- `51514e0d916f2ccb17795a48ffc2d933d49defa417ab1232b8fb1cc50259ef42`
+- `7a6e1273a86f99849f49531b808b4eb019d543cf06f05d9fe5c72284858b3cba`
+
+This extends direct partial kernel-only evidence to the stock sleep-chain
+completion barrier and cleared promotions. It does not establish full
+turnstile-chain POST success, native CPL3, user system calls or AMFI.
