@@ -31,6 +31,14 @@ XNU_PROFILE_RUNTIME and XNU_PROFILE_RUNTIME_SHA256 select a verified, pinned
 single-architecture Mach-O compiler-rt profile archive for the target compiler.
 The 10.15 SDK's libcc_kext implements an incompatible older PGO ABI. Build
 the compatible archive with build-xnu-profile-runtime.sh first.
+Optional XNU_FIREHOSE_KERNEL_ARCHIVE, XNU_FIREHOSE_KERNEL_HEADER and
+XNU_FIREHOSE_SOURCE_SHA256 must be set together. The pinned source-built
+firehose candidate and generated header are verified, and only a new private
+copy of PATCHED_XNU gets the genuine header and absolute archive argument.
+Obtain the prepared source fingerprint with
+scripts/linux/stage-private-security-headers.py fingerprint PATCHED_XNU.
+Default builds keep the historical firehose stub. This opt-in prepares
+compile/link inputs; it makes no claim of runtime availability.
 
 IIG_BUNDLE selects the unpacked verified Xcode-generated source bundle. No
 implicit fallback to the old local placeholder iig-linux is allowed.
@@ -57,6 +65,14 @@ case "${1:-}" in
     --build) mode=build; shift ;;
 esac
 [[ $# == 4 ]] || { usage >&2; exit 2; }
+firehose=0
+if [[ -n ${XNU_FIREHOSE_KERNEL_ARCHIVE:-} || -n ${XNU_FIREHOSE_KERNEL_HEADER:-} ||
+      -n ${XNU_FIREHOSE_SOURCE_SHA256:-} ]]; then
+    [[ -n ${XNU_FIREHOSE_KERNEL_ARCHIVE:-} && -n ${XNU_FIREHOSE_KERNEL_HEADER:-} &&
+       ${XNU_FIREHOSE_SOURCE_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
+        fail 'Set all three pinned firehose opt-in inputs, including the source fingerprint.'
+    firehose=1
+fi
 mockfs=${XNU_LINUX_MOCKFS:-0}
 [[ $mockfs == 0 || $mockfs == 1 ]] || fail 'XNU_LINUX_MOCKFS must be 0 or 1.'
 fat_diag=${XNU_LINUX_FAT_DIAG:-0}
@@ -125,6 +141,17 @@ umask 077
 run=$(mktemp -d -- "$build/linux-xnu.XXXXXXXX")
 echo "Private output: $run"
 mkdir -p "$run/bin" "$run/probe" "$run/tmp"
+firehose_stage=
+if (( firehose )); then
+    firehose_stage="$run/probe/libfirehose_kernel.a"
+    original_source="$src"
+    python3 "$here/linux/stage-private-firehose.py" "$original_source" \
+        "$XNU_FIREHOSE_KERNEL_HEADER" "$XNU_FIREHOSE_KERNEL_ARCHIVE" \
+        "$run/source-firehose" "$firehose_stage" \
+        --source-sha256 "$XNU_FIREHOSE_SOURCE_SHA256" > "$run/firehose-stage.json" ||
+        fail 'Unable to stage pinned private firehose compile/link inputs.'
+    src="$run/source-firehose"
+fi
 mockfs_master=
 if [[ $mockfs == 1 ]]; then
     mockfs_master="$run/mockfs-config"
@@ -221,6 +248,10 @@ export MIGCC="$run/bin/darwin-clang" MIGCOM="$migcom" SDKROOT="$sdk"
     "$target_cxx" --version
     sha256sum "$src/config/MASTER.x86_64" "$src/osfmk/i386/i386_init.c" "$sdk/SDKSettings.json"
     printf 'development_mockfs=%s\ndevelopment_fat_diag=%s\ndevelopment_macho_diag=%s\n' "$mockfs" "$fat_diag" "$macho_diag"
+    if (( firehose )); then
+        printf 'firehose_private_inputs=1\n'
+        sha256sum "$run/firehose-stage.json" "$firehose_stage" "$src/EXTERNAL_HEADERS/os/firehose_buffer_private.h"
+    fi
     if [[ -n $mockfs_master ]]; then
         sha256sum "$run/mockfs-config.json" "$mockfs_master/MASTER" "$mockfs_master/MASTER.x86_64"
     fi
@@ -282,6 +313,19 @@ elif cp -- "$XNU_PROFILE_RUNTIME" "$profile_stage" &&
     echo 'PASS: pinned x86_64 Mach-O v10 profile runtime and driver-to-linker archive forwarding'
 else
     blocked "Profile runtime digest, Mach-O symbols or linker forwarding failed: $run/probe/profile-*.log"
+fi
+# In the opt-in source copy, prove the absolute pinned archive is forwarded
+# to the same Darwin linker. Do not execute anything during this driver check.
+if (( firehose )); then
+    if "$run/bin/darwin-clang++" -### -fapple-kext -nostdlib -mmacosx-version-min=26.0 "$run/probe/target.o" \
+            "-Wl,$firehose_stage" -o "$run/probe/unused-firehose" > "$run/probe/firehose-driver.log" 2>&1 &&
+        awk -v ld="\"$run/bin/darwin-ld\"" -v archive="\"$firehose_stage\"" \
+            '$1 == ld { for (i=2; i<=NF; i++) if ($i == archive) forwarded++ }
+             END { exit !(forwarded == 1) }' "$run/probe/firehose-driver.log"; then
+        echo 'PASS: pinned x86_64 firehose archive forwarded to Darwin linker exactly once'
+    else
+        blocked "Private firehose linker forwarding failed: $run/probe/firehose-driver.log"
+    fi
 fi
 cat > "$run/probe/probe.defs" <<'DEFS'
 subsystem Probe 43000;
