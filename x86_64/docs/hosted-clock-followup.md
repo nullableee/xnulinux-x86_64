@@ -101,3 +101,64 @@ or wait behavior was changed. No external code was imported.
 AMFI and authentic matching startup collections remain the primary
 boot prerequisites; this is a later platform correctness/latency
 qualification, not a security or user-entry shortcut.
+
+## Native calendar scalar verification (December 25)
+
+The proposed read-only observation was subsequently run on the **same**
+pinned SDK 26.5 kernel, original data-only initramfs and matched modules.
+The previous audited Mach-O controller was retained: its original
+terminal and three user-entry guard breakpoints were unchanged. The only
+additional guest observations were the two scalar reads at the existing
+terminal stop. Their stock source declarations, linked object's DWARF
+types and final Mach-O writable/non-executable BSS spans were independently
+checked before starting. The exact linked `clock.o` SHA-256 was
+`ee8e8ae5572360d8a5764133e9f5c86b8889575d9c581ee7f0247ba53f3ccca8`;
+its 64-bit `clock_boottime` and 32-bit `clock_boottime_usec` declarations
+match the pinned OSS source. The controller invoked no guest functions
+or writes and did not add or remove a boot wait.
+
+| Observation | Result |
+| --- | --- |
+| External host UTC immediately before VM start | 2026-12-25 17:40:27.943445739 UTC |
+| Actual stock `clock_boottime` / `clock_boottime_usec` | 1798220494 / 899484 |
+| Calendar value | 2026-12-25 17:41:34.899484 UTC |
+| External host UTC after terminal stop | 2026-12-25 17:41:35.730893676 UTC |
+| Host realtime elapsed | 67.787447937 s |
+| Host monotonic elapsed bound | 67.787447095–67.787448830 s |
+| Calendar sample age at stop | 0.831409676 s |
+
+Host wall time and monotonic elapsed measurements agree. The guest value
+is within the actual external host UTC bracket, even without the
+oracle's allowed 2 s emulated-RTC quantization tolerance, and within the
+10 s maximum profile-specific age. The 0.831 s difference is elapsed time
+until observation, **not** a precise clock-error measurement. The serial
+also recorded the actual bounded WALLCLOCK request (812, 16 bytes) at Linux
+guest elapsed time 65.985189 s.
+
+All 31 original native terminal witnesses matched, including NOEXEC
+authorization denial, original 1,208 read-only Mach-O bytes, metadata,
+EOF, ENOENT and close. The hardware terminal remained at
+`0xffffff8000c5cd70`, CPL0, CS8, RFLAGS 0x46, `initproc=0`.
+QMP confirmed no block devices and the stopped VM exited 0 without
+continuing beyond the terminal. The test took 68 s end-to-end, in a
+separate capped unprivileged scope (1536 MiB max, swap disabled, CPU
+150%). No kernel modules were loaded into the actual host.
+
+The source-only
+[`native_calendar_evidence.py`](../scripts/linux/native_calendar_evidence.py)
+oracle passed its separate
+[`test-native-calendar-evidence.py`](../tests/test-native-calendar-evidence.py)
+host test, including 29 negative cases for malformed or duplicate
+observations, invalid UTC fields, stale/out-of-bracket values, excessive
+or reversed brackets and host clock jumps.
+
+Result, serial and GDB log SHA-256, respectively:
+
+- `4cb2b56febd901db6582b2803fa6dd00bdfbbb9dfe02ee17e8228d15026e3e6b`
+- `1ba28b28c202fe79bd8e29144a308e3c2e87b6d65407e7c6fc3ad94a2be6396c`
+- `0e8f6906771fda9ec7fca374ad12bf0b7cd97fdc84e7a1974a72a7b39a57a910`
+
+This independently establishes native calendar scalar consistency with
+real external UTC in the exercised diagnostic. It does not establish a
+registered IORTC or NVRAM provider, alarms, guest time writes, sleep/wake,
+complete timer precision, native user execution, or AMFI registration.
