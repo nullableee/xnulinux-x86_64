@@ -89,4 +89,6 @@ talk to Linux only through `fki_*`.
 
 See [Linux-host cross-build](docs/linux-host-build.md) for verified host tools,
 modern MIG, kernel-shaped Mach-O link, source compatibility, and the separate
-LLVM/XNU type-trait compiler build. Full local kernel compilation is pending.
+LLVM/XNU type-trait compiler build. Clean local SDK 26.5 compilation/linking
+and read-only native diagnostics have passed; see the [verified build record](docs/tahoe-storage-and-kdk.md).
+AMFI, Ring 3 and a working macOS userland are not established.

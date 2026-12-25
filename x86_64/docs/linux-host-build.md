@@ -1,7 +1,15 @@
 # Experimental XNU build on Linux (x86_64)
 
-**Status, 2026-12-24:** native Linux compilation and final linking of the
-actual `xnu-12377.121.6` DEVELOPMENT_X86_64 kernel succeeded in a staged retry
+**Current status, 2026-12-25:** a clean Linux build of the hosted 0044
+DEVELOPMENT_X86_64 diagnostic kernel passed using the official macOS 26.5
+SDK (25F70), verified 25F71 KDK headers, pinned profile and arithmetic
+runtimes, and a source-built firehose archive. See the [verified build
+record](tahoe-storage-and-kdk.md#clean-hosted-0044-build-with-the-official-sdk-265)
+and [native regression](native-machodiag-evidence.md). This is not a
+working macOS userland, AMFI registration or Ring 3 proof.
+
+**Historical first link, 2026-12-24:** native Linux compilation and final
+linking of the actual `xnu-12377.121.6` DEVELOPMENT_X86_64 kernel succeeded in a staged retry
 using its existing Linux-built object tree and the fixes in `0ec8811`.
 The resulting Mach-O entered `vstart` in the isolated Linux/QEMU guest
 and completed early platform initialization. The first boot faulted in CPU
@@ -12,9 +20,12 @@ successful XNU boot or working macOS userland.
 
 The prior macOS 15 ARM/Xcode 26.3 job produced a verified same-tag kernel
 ([run 51558739923](https://github.com/nullableee/xnulinux-x86_64/actions/runs/51558739923)).
-Keep that workflow as the tested build fallback. The full fresh Linux recipe
-below incorporates the staged link fixes, but a fresh complete run has not
-yet been verified.
+Keep that workflow as the tested build fallback. The recipe below records
+the earlier SDK 10.15 toolchain/preflight; its historical workstation paths
+(including the old linker location) must not be used literally on a new
+machine. For the authenticated SDK 26.5 build, use the matching private
+inputs documented in the verified build record and the arithmetic runtime
+builder below.
 
 ## Inputs and provenance
 
@@ -283,6 +294,40 @@ records the source revision, compiler/SDK header hashes and archive digest.
 Both `XNU_PROFILE_RUNTIME` and `XNU_PROFILE_RUNTIME_SHA256` are mandatory for
 the Linux kernel wrapper, including its preflight. The runtime archive is
 copied privately and digest-checked before the linker may use it.
+
+## Prepare the pinned unsigned arithmetic runtime (official SDK 26.5)
+
+The authentic public SDK 26.5 does not contain `libcc_kext.a`. Rebuild the
+required unsigned 128-bit division routines from the exact public LLVM
+revision `58c46bae21181fb4240cf964461bea738d96d50e` and the verified XNU
+Clang prefix. The source builder is deliberately offline: provide a local
+source root containing the two pinned C files, four local headers and
+`compiler-rt/LICENSE.TXT` (listed with exact hashes in the script). A complete
+LLVM checkout is unnecessary. Use a new private destination outside the
+source, compiler and Git checkout:
+
+```bash
+# llvm_src is the local authenticated public LLVM source root.
+builtins="$root/builtins-runtime-new"
+nice -n 15 ionice -c3 python3 x86_64/scripts/build-xnu-builtins-runtime.py \
+    "$builtins" "$prefix" "$llvm_src"
+export XNU_BUILTINS_RUNTIME="$builtins/libxnu_builtins.a"
+read -r XNU_BUILTINS_RUNTIME_SHA256 _ < "$builtins/libxnu_builtins.a.sha256"
+export XNU_BUILTINS_RUNTIME_SHA256
+```
+
+This produces two independently compiled byte-identical Darwin archives
+(1,320 bytes, SHA-256
+`d94f95ff961b260f29f8bee55eaef43eeb2d413288f8d4edf5bafd314b739f16`),
+checks the exact six compiler resource headers and dependency closure,
+verifies both Mach-O objects and the self-contained archive, and runs an
+independent host-only ELF arithmetic known-answer fixture (156,306 cases,
+including optional remainder and memory canaries). The target Mach-O code
+is never executed. No kernel compilation, SDK extraction, package installation
+or security-provider activation is performed. This arithmetic-only archive
+complements, rather than replaces, the separately pinned profile runtime.
+The build wrapper's opt-in selects it instead of `-lcc_kext` for SDK 26.5.
+The SDK/KDK and source-built firehose provenance remain separate prerequisites.
 
 ## Full build, with verified compiler, IIG and profile inputs
 

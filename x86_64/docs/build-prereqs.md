@@ -39,7 +39,12 @@ Checked on: Arch Linux, `Linux nullable 7.3.4-arch1-2`, x86_64.
 > # KDIR=/tmp/opencode/kheaders/usr/lib/modules/7.3.4-arch1-2/build
 > ```
 
-## Status
+## Historical status (earlier developer-machine check)
+
+This table predates the [verified official SDK 26.5 and clean Linux build](tahoe-storage-and-kdk.md#clean-hosted-0044-build-with-the-official-sdk-265).
+The authenticated public SDK is now available as a private build input,
+with separate pinned KDK headers and source-built runtime archives. The
+following statuses describe the older environment, not current requirements.
 
 | Requirement | Status | Why it is needed |
 |---|---|---|
