@@ -351,6 +351,39 @@ supplied system image, or running proprietary components in the hosted
 kernel. Merely having those reference reports would not authorize
 execution or establish an equivalent boot policy here.
 
+### Metadata-only reference receipt
+
+If such a reference machine is already authorized and available, the next
+useful input is a small, read-only report (not a system image or file
+export). Compare only the following fields; record a missing field as
+unknown rather than substituting a value from a different build:
+
+| Reference field | Existing evidence to compare |
+| --- | --- |
+| Installed OS version/build, architecture and Darwin/XNU variant | Tahoe 26.5 / 25F71, Intel `x86_64`, Darwin 25.5.0, `xnu-12377.121.6~2/RELEASE_X86_64` in the installer BootKC. The separate KDK DEVELOPMENT reference is a different variant. |
+| Genuine kernel-version declaration (`System.kext` `CFBundleVersion`) and associated SDK/KDK identity | The hosted build's generated `xnuVersion` is 25.5.0; the public SDK is 26.5 build 25F70 and lacks the version-declaration plist, while the verified KDK is 25F71. The installed declaration is not measured. |
+| Xcode, SDK, KDK and native collection-tool version/build | The public SDK and KDK receipts are verified separately; matching native tooling on an installed reference is not measured. |
+| Actual installed BootKC/SystemKC identities, declared pairing and dependency report | The installer pair declares matching `_PrelinkKCID`/`_BootKCID` `9f33ce3e-6cb5-8e7c-9133-1e316dc29bc6`. This is not a measurement of an installed pair. See the [offline dependency inventory](tahoe-26.5-kc-dependency-inventory.md). |
+| Installed snapshot identity and existing native compatibility/verification report, if available | Neither is established by the installer manifest, standalone KDK or hosted diagnostic image. |
+
+Apple's [pinned XNU version documentation](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/doc/building/xnu_version.md)
+explains the normal derivation of the kernel build version from SDK/KDK
+`System.kext` metadata. A matching version string is a compatibility
+clue, not proof of ABI equivalence, provenance, authorization or provider
+registration. The separate offline build-input receipt likewise records
+`full_dependency_closure_verified: false`, `runtime_or_abi_verified: false`,
+`previous_build_usage_verified: false` and `native_iig_provisional: true`.
+
+Use only an existing, appropriately authorized reference and report
+format/version/identity/status metadata. Do not collect proprietary code,
+private symbols or security material, change boot or security settings,
+or generate or modify collections for this receipt. The separate 25G332
+system cannot supply installed 25F71 measurements. If no exact installed
+reference exists, this comparison remains blocked; the verified offline
+inputs still support public-source compile-only and isolated diagnostic
+work, not a claim of compatible executable authorization or macOS
+readiness.
+
 Apple's [exact XNU Intel development README](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/README.md#intel-mac-install-and-run)
 describes generating the boot and system collections together on the
 target device with its native tooling. Its custom-kernel install route
