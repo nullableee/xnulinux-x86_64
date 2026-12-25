@@ -78,6 +78,65 @@ Recorded result, serial, GDB SHA-256 respectively:
 `63c248dda1f9f78c340842f2c71ebf7f8c2e08943cc69cfb54e29aa6057927ca`.
 No raw evidence or private machine paths are included in this repository.
 
+### Native kernel-only stock turnstile primitive POST #12 (25 December)
+
+A separate exact source-pinned diagnostic selected only the stock
+`xnu.ts_kernel_primitive_test` POST (`12_12`) on the same 0042 kernel and
+paired module SHA-256 identities listed above; guest Linux bzimage
+SHA-256 `39a4c5b07638dd350a45afdf6745d7fda740d0f9b5ef0e264f116152de82698c`.
+The native test starts the owner at priority 80, two waiters at 85/90,
+uses the ordinary inline kernel turnstile mutex, and asserts owner
+scheduler priority 90 after its native timer wait. It then unlocks; all
+three worker completions must be observed by its native barrier before
+returning `KERN_SUCCESS`. No test or kernel code was modified.
+
+At `_kernel_do_post` (`0xffffff80003feb10`), all 20 exact native initial
+rows were inspected (action 0, retval -1, times 0); row #12 configuration
+`0x000c0000` was selected (`_ts_kernel_primitive_test` at
+`0xffffff80003fc850`), and the native test primitive owner, turnstile and
+waiter count were zero. A second hardware stop at the actual native
+priority-read instruction `0xffffff80003ff128` preceded the stock
+assertion. GDB read the physical native BSP's current thread, primitive
+owner and register R14, all `0xffffff94e7cd0988`, distinct from the
+bootstrap thread `0xffffff94e7cf1988`. This owner's native thread-RO
+task/map matched the actual kernel task/map; R12 identified its lock.
+The live thread priority and requested priority were 90; it held the
+non-null native turnstile `0xffffff901b040ad8` with **two waiters**.
+The live argument and distinct barrier pointers were within the observed
+bootstrap stack; `owner_locked=1`, `waiters_ready=2`, `end_barrier=0`,
+`before_num=0`, `after_num=2`. CS=8, RFLAGS=`0x46`, physical IF=0.
+The native serial assertion independently reported current/wanted 90/90.
+
+At `_PE_lockdown_iokit` entry (`0xffffff8000c2fb60`), the actual native
+row #12 was `action=2`, `retval=expected=1`, begin `0x163bfab3`, end
+`0x2a1eaaa6`. The other 19 were skipped (action 1, retval -1, equal
+begin/end timestamps). The native primitive owner, turnstile and waiter
+count were again zero. `rootvnode`, `initproc`, AMFI and task-root-fixture
+were zero before and after. The kernel CR3 `0x12e8a000` matched native
+and synchronous host 210/844 kernel-table evidence. QMP verified CPU#0,
+CPL0, CS=8, SS=`0x10`, physical IF=0, exact terminal RIP, zero block devices
+before/after, debug all-stop and clean exit 0. No BSD or native user-return
+guard was reached. PASS in 6.651 s, CPU 6.706 s, peak 574.2 MiB, swap 0.
+Exact replay of the captured native and host evidence matched the saved
+normalized result. This proves native kernel-only contention, priority
+inheritance, wakeups and primitive cleanup, **not CPL3 or a user syscall**.
+
+The immutable private source profile retained the pre-BSD and both native
+user-return hardware guards throughout, swapped only the single target
+breakpoint through preflight/priority/terminal stops, and required strict
+native owner-state and terminal proof. It pinned the precise linked
+priority-read and compare instructions, primitive layout, priorities,
+all native table rows, exact diskless initramfs contents and four artifact
+identities. Direct observed data were bounded to 2892 bytes across the
+three stops. Seven pure synthetic parser tests and exact `--check` passed.
+The source manifest SHA-256 is
+`6e1fe8cb3df7c711dda1f8dc632d4584f99c797c7163b891e2b8554e44454c45`.
+The recorded result, serial and GDB SHA-256 respectively are
+`738d7edcd14a5c66c1866b38a1b0c36c7fe6721def584ee0ac9458b79bed0c1a`,
+`a062149b928676b900b1dbf5e7112e98f4fafaeb83605f7828b0058cfaadf6e2`,
+`3105dfe2911823aee14620aa33abba8f705591be9cd24a119f6df425a01e273d`.
+No raw evidence or private machine paths are included in this repository.
+
 ## Independent offline and synthetic evidence
 
 Rechecked on `4bc828a`: 46 existing PID1/host-verdict/replay parser
@@ -128,8 +187,8 @@ no guest image, live kernel module, proprietary executable, or VM is run.
   generation, permissions, stack/code isolation and absence of host bridge
   aliases. No guest user execution is needed for these negative/structural
   checks. Validate syscall-MSR/descriptor context save/restore before
-  relying on it; the now-verified stock kernel-only scheduler POST #11
-  is complementary evidence, not an execution or syscall test.
+  relying on it; the now-verified stock kernel-only scheduler POSTs #11
+  and #12 are complementary evidence, not execution or syscall tests.
 - Obtain an authorized native exec verdict for an explicitly reviewed
   test image. At a pre-user hardware stop, verify native loaded image
   identity, successful native trust result, real saved PC/SP and selectors,
