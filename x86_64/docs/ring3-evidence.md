@@ -1,0 +1,145 @@
+# Ring 3 and syscall evidence boundary (x86_64)
+
+Review on `4bc828a`, 25 December 2026. **Native Ring 3, user-mode
+execution, native syscall entry/return, and launchd are not yet proven.**
+Storage, host callback, and saved-state observations are not substitutes.
+
+## Real native XNU in isolated QEMU
+
+The archived 24 December runs reached these exact boundaries, with the
+VM stopped before the indicated native body and clean QMP exit:
+
+| Stage | What was actually proven |
+| --- | --- |
+| PID 1 pre-wake | Native `proc`, task, thread, IPC, VM map and full/restricted pmap roots created; blocked thread, live hardware CR3 still the kernel root. |
+| Registered pre-wake (0040) | Native pmap lifecycle and synchronous host acceptance; seven registration/unregistration events, generation 6 for PID 1. |
+| First Ring 0 continuation (0040) | `_task_wait_to_return` entry, real full task CR3 and native active PID 1 stack, hardware CPL 0; before its body. |
+| AST entry (0040) | Native `_ast_taken_user` entry with physical IF=0 but logical VIF=1; diagnostic only, assertion would not pass. |
+| AST entry (0041) | Same native boundary with IF=VIF=0 after correction, before the AST body. |
+| BSD init entry (0041) | Native BSD AST consumed; `_bsdinit_task` entry, hardware CPL 0, CS=8, IF=0, VIF=1, full CR3 `0x17f23000` and registered generation 6; before its body. Saved user RIP/RSP remain zero. |
+
+0041 kernel SHA-256:
+`12e2f5746a782f87b0db54d5844914d171d8072588a91d69dcc088b8f4214b3c`.
+The subsequent `_load_init_program` diagnostic on that image was
+INCOMPLETE: native entitlement query encountered an absent AMFI
+provider before the target, with a kernel #PF at CR2 `0x1c0`. A later
+read-only caller observation located the real entitlement-query boundary,
+not a successful verdict, loaded executable, or completed BSD init.
+Genuine compatible trust/security dependencies remain required. Do not
+weaken checks, fake a provider, or infer authorization from a matching
+binary hash.
+
+The 25 December 0042 storage fixture proved native read-only md0
+geometry, exact GPT/ext2 transport and EOF, stopped before mount with
+`rootvnode`, `rootvp`, and `initproc` zero; the original 64 KiB fixture
+also passed its pre-mount regression. Neither is Ring 3 evidence. The
+stock native kernel-only POST #10 (bitmap), #18 (VM), and #19 (counter)
+previously passed independently before BSD, not a user syscall. See
+[boot-debug.md](boot-debug.md) and
+[storage-transport-build.md](storage-transport-build.md).
+
+### Native kernel-only stock thread-call POST #11 (25 December)
+
+0042 kernel SHA-256
+`3d26ff7e5fe37f4b8fe19c7d7619676c55be712a45ef3b0332f11a666b07c8a4`,
+paired FKI `3cc884bdf37cbef1a9f03124db9f40d43d026c640225cb0875cc3a27de597220`
+and XNU module `068f2ee276e2bdcfbb7543c90040099414889db8c1c11deb32fc9f8ab5256d94`.
+A separate exact source-pinned diagnostic selected only the stock
+`xnu.test_thread_call` POST with range `11_11`. At `_kernel_do_post` entry
+(`0xffffff80003feb10`), GDB verified all 20 exact native selection rows:
+action 0, retval -1, selected row #11 configuration `0x000b0000`, initial
+begin/end 0. Both actual callback counters were 0. At
+`_PE_lockdown_iokit` entry (`0xffffff8000c2fb60`), row #11 had native
+`action=2`, `retval=expected=1`, begin `343911588`, end `1447379305`;
+the other 19 were skipped (action 1, retval -1, begin=end). Native once
+and delayed signal callback counters were independently observed at 1/1.
+Native kernel CR3 `0x1b08a000` matched authoritative host table readiness
+and QMP hardware; `rootvnode`, `initproc`, AMFI and task-root-fixture were
+zero before and after. Hardware CPU#0, CPL0, CS8, SS16, raw IF=0, exact
+terminal RIP, QMP zero block devices/all-stop/exit0. No BSD or user-return
+guard was reached. PASS in 6.973 s, CPU 6.160 s, peak 566.3 MiB, swap 0.
+This proves kernel callback scheduling, cancellation and timer behavior,
+not execution of a user task or syscall.
+
+The audited private profile was derived without altering the native POST
+or old controller: exact 0042 symbol/table/caller instruction pins, fixed
+selection preflight, exact diskless initramfs contents, two hardware stops
+with BSD/user-return guards, bounded observations (2706 bytes), and strict
+cleanup/host-root proof. Six synthetic regressions and `--check` passed.
+Source manifest SHA-256
+`eb7f2e196954a75b2da3a7d36d4c2a2fceb76355fe03ffe28be26bcbc686a37a`;
+controller `cde54956a1f381cb4b8c7577a9a4b80ac01083d8e23f6adad0e7dfaf5d1f2187`,
+proof `e78d39e1241091e2c0eee9ca8bee52c712438ebf2727f4a648875c420ac3c5f9`,
+private diskless guest-init source
+`2b4d0922431a5fb619cd7ba219d99bc094d14bafd9130da7dfa4f46a1c67a6c5`.
+Recorded result, serial, GDB SHA-256 respectively:
+`f444d1e3700d8ea90a77a46d59a31828382456ae824e4ed61d08fcafe69b40f8`,
+`0c9aa13947aba2560de460f85d0421733b05f83239aeea19ccbdcc537c800a2d`,
+`63c248dda1f9f78c340842f2c71ebf7f8c2e08943cc69cfb54e29aa6057927ca`.
+No raw evidence or private machine paths are included in this repository.
+
+## Independent offline and synthetic evidence
+
+Rechecked on `4bc828a`: 46 existing PID1/host-verdict/replay parser
+unit tests passed; the six stored native stage records above replayed
+against their exact artifact profiles. These are consistency checks of the
+saved evidence, not fresh hardware runs. Additional tests passed:
+
+| Existing test | Verified scope (not Ring 3 execution) |
+| --- | --- |
+| `tests/test-task-root-dispatch.py` | 220 root registry checks and actual host dispatch bodies for kernel-table pin, descriptor readiness, register/unregister and mailbox acknowledgement; reject foreign/restricted/stale roots and deny user-entry notification in registered-root/storage fixtures. Guarded mock arena; not a native descendant user-page walk. |
+| `tests/test-world-run-cleanup.py` | Actual loader normal/abort result, XSAVE/CPU affinity and resource cleanup against mocks. |
+| `tests/world-stack.sh` | Actual world-stack assembly with mocked FKI/CR3 switch, stack exclusion, live guest CR3 preservation, rejection and normal/abort paths. Earlier separate synthetic QEMU private-stack runs also proved real kernel-world IDLE/PREEMPTED round trips, not CPL 3. |
+| `scripts/linux/test-hosted-ast-mask.py` | Actual 0041 AST assembly/hosted mask source with privileged CLI mocked; APIC slot, ABI alignment, immutable saved state, repeated dispatch. |
+| `scripts/linux/test-hosted-vm-protection-fault.py` | Actual hosted eligibility/routing logic against a modeled native VM fault; VIF independent of physical IF, denied/fatal paths. Hosted user fault handling remains terminal. |
+| `scripts/linux/test-commpage-alias.py` | Native VM/source fragments with mock mappings; same PFN, kernel RW-NX alias and user RO-NX/RX aliases, no native hardware user access. |
+| `tests/test-smoke-exec-image.py` | Original synthetic Mach-O exact structure/entry bytes, genuine ad-hoc SHA-256 CodeDirectory page slots and malformed-image rejection; metadata and integrity only, no execution or trust verdict. |
+
+The `USER_ENTER` scalar notification is not a hardware privilege
+transition certificate. The legacy direct user-run helper is unfinished;
+its notification cannot prove entry or return. A registered full/restricted
+root pair proves the current top-level shape and owned-arena constraints,
+not all descendant PTEs, user stack/code permissions, or a valid syscall
+frame. Keep the existing execution rejection intact.
+
+These six source-only host-mock regressions can be reproduced sequentially
+from the repository root with the audited XNU source checkout
+(`XNU_SOURCE` points to the exact source used by the patch tests):
+
+```sh
+export PYTHONDONTWRITEBYTECODE=1
+python3 -B x86_64/tests/test-task-root-dispatch.py
+python3 -B x86_64/tests/test-world-run-cleanup.py
+sh x86_64/tests/world-stack.sh
+python3 -B x86_64/scripts/linux/test-hosted-vm-protection-fault.py
+python3 -B x86_64/scripts/linux/test-hosted-ast-mask.py "$XNU_SOURCE"
+python3 -B x86_64/scripts/linux/test-commpage-alias.py "$XNU_SOURCE"
+```
+
+They compile only small temporary, unprivileged host-mock executables;
+no guest image, live kernel module, proprietary executable, or VM is run.
+
+## Next legitimate milestones
+
+- Before any native user transition: establish a genuinely compatible
+  security provider and successful native trust/entitlement validation;
+  exercise native VM/copyio on disposable authorized data. Independently
+  verify actual full/restricted descendant mappings, page ownership,
+  generation, permissions, stack/code isolation and absence of host bridge
+  aliases. No guest user execution is needed for these negative/structural
+  checks. Validate syscall-MSR/descriptor context save/restore before
+  relying on it; the now-verified stock kernel-only scheduler POST #11
+  is complementary evidence, not an execution or syscall test.
+- Obtain an authorized native exec verdict for an explicitly reviewed
+  test image. At a pre-user hardware stop, verify native loaded image
+  identity, successful native trust result, real saved PC/SP and selectors,
+  mapped code/stack protections, IRQ state and current CR3. Do not infer
+  success from a synthetic frame or modify its state to make it pass.
+- Only after that gate is established, separately verify genuine hardware
+  CPL 3 at the expected native entry using an isolated, authorized test;
+  prove actual syscall ingress/dispatch under the expected registered task
+  and hardware frame, then native return and expected result in the
+  authorized test. Each step needs its own stopped-state proof, including
+  clean teardown. A notification/log alone is never sufficient.
+- Genuine macOS userland and launchd are separate later milestones, not
+  implied by a synthetic or kernel-only test.
