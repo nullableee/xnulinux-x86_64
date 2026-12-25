@@ -83,3 +83,34 @@ Result, serial and GDB log SHA-256, respectively:
 - `fb5648a5bdd5f9efd0b3ecbe0cb27bb36892d5e94de532a6b5203df055a43884`
 - `866531c49c4d79f4a3157fd1780d89aaa9a78dfbb282369b25172b23077ab8d4`
 - `3ed3e1b783328da81c7fbd20dc14f6aaa798ca50c244dae73d0b0eac9fdea4f4`
+
+## Official SDK 26.5 and source-built firehose: native regression
+
+The second clean 0044 kernel SHA-256
+`5780bb664150be3ec2930072a87dbcd7ab0b039ec02e99303be3388e1f5b4cbc`
+(official SDK 26.5 plus verified KDK headers, compiler builtins and
+source-built firehose) again passed all 31 required terminal witnesses.
+The stop was RIP `0xffffff8000c5cd70`, CPL0, CS8, RFLAGS `0x46`
+(IF clear), `initproc=0`. NOEXEC authorization query returned
+EACCES 13; the 184-byte header and 1,024-byte payload read with zero
+residual matched the original 1,208-byte SHA-256
+`0cdb30f1162ee5f77cd05bd777f23b70b1c8fc1aed82ae916227bddde7201301`.
+EOF, missing-name and close witnesses matched as in the earlier runs.
+QMP block-device list was empty, QEMU exited 0; service duration
+1m 7.615s, peak memory 567.1 MiB, swap 0.
+
+The new serial initialization records
+`Firehose configured: 16 chunks, 8 io pages` (line 594),
+unlike the KDK-only run's `illegal firehose configuration 1/1,
+using defaults` and 1 chunk/1 io page. This is native
+initialization/configuration evidence, not proof of the complete
+logging service or a userland client. The new serial still records
+`Can't read booter memory map.` (line 639) and
+`linux64: no image4/AMFI interface, trust cache runtime skipped`
+(line 710). No AMFI registration, native exec or Ring 3 is established.
+
+Result, serial and GDB log SHA-256, respectively:
+
+- `8c8bc1a8b74693ce059b16484afdcb4f988a6835abb111f8f77f41f5b4ab72ce`
+- `c4c63be2b1e184f3bb6df173e3e9f3a9588ed7d3726c4ddffecd9ce9a3e7e17e`
+- `7b4ac371a534df45b31132afe10419024ca20b93960115b2f4b7ed255ed17b59`

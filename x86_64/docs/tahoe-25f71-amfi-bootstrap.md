@@ -161,9 +161,20 @@ MH_EXECUTE, 21 load command (5 568 байт), отсутствие fileset membe
   инициализирован. Отдельно проверен и извлечён официальный SDK
   26.5 (25F70), но в нём нет необходимых `libcc_kext` и private
   kernel inputs. Подлинный source-built libfirehose candidate
-  воспроизводим; имена 11 imports разрешены на уровне символов,
-  но full build с новыми SDK/firehose и native AMFI ещё не доказаны.
+  воспроизводим; имена 11 imports разрешены на уровне символов.
+  Затем отдельная чистая сборка **PASS** с официальным SDK 26.5,
+  проверенными KDK headers, firehose и подлинным compiler-rt
+  builtins вместо отсутствующего `libcc_kext`: 24 472 760 байт,
+  SHA-256 `5780bb664150be3ec2930072a87dbcd7ab0b039ec02e99303be3388e1f5b4cbc`,
+  неразрешённых символов нет. Повторный native тест 0044 прошёл
+  31/31 (CPL0 до PID 1, EACCES, исходные 1 208 байт); теперь
+  штатная инициализация Firehose сообщает 16 chunks / 8 io pages,
+  вместо прежней ошибочной 1/1. Это не тест полноценной службы
+  логирования. Serial по-прежнему сообщает отсутствие booter
+  memory-map и AMFI/Image4. Линковка и эта диагностика не подтверждают
+  private runtime ABI или регистрацию настоящего AMFI.
   [Свидетельства чистой сборки](tahoe-storage-and-kdk.md#clean-hosted-0044-build-with-genuine-kdk-headers).
+  [Сборка с официальным SDK](tahoe-storage-and-kdk.md#clean-hosted-0044-build-with-the-official-sdk-265).
 - Существующая в 0003 отсрочка trust-cache init предназначена для
   диагностики без провайдеров. Возврат из инициализации или отметка
   «вызвана» не доказывают установленный runtime и валидные
@@ -171,6 +182,16 @@ MH_EXECUTE, 21 load command (5 568 байт), отсутствие fileset membe
   [Intel README](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/README.md#intel-mac-install-and-run)
   требует изменения политики загрузки; она не устанавливает
   поддерживаемый путь сохранения штатного доверия для hosted XNU.
+
+Отдельный host-only `test-securedt-memory-map.py` прошёл
+на настоящем hosted DT builder и pinned stock SecureDT lookup/
+итераторах: исходный 392-байтный буфер не изменён; отдельная
+448-байтная инертная копия содержит только имя узла
+`/chosen/memory-map`. Проверены три калибровки и точные wire bytes.
+В production builder ничего не добавлялось, в fixture нет booter
+driver descriptors, адресов или данных доверия. Это проверка
+структуры DT без IOKit registry, kext и trust initialization;
+ошибка штатного booter map в реальном ядре всё ещё открыта.
 
 **Следующая контрольная точка:** получить доказанный совместимый
 комплект подлинных ABI-входов и штатно установленный точный 25F71 с

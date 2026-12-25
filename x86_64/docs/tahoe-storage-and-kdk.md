@@ -184,8 +184,9 @@ were present; all 11 undefined imports matched definitions by name in
 the clean hosted kernel. This is a symbol-only match, not an ABI,
 lifecycle or runtime check. The opt-in pinned private staging script
 and its 12 new tests passed, alongside 10 previous stage tests and
-shell syntax checks. No full kernel build using these new firehose
-inputs, linking their runtime, or executing that runtime is asserted.
+shell syntax checks. The subsequent clean kernel link using these
+inputs and its native initialization configuration are recorded below;
+the complete firehose logging service has not been tested.
 
 ## Authenticated official SDK 26.5
 
@@ -224,7 +225,8 @@ The precise signed inventory still lacks `libcc_kext`,
 `AppleFeatures`, `availability.pl`, `libclang_rt*.a/.tbd`,
 `usr/local/include`, private platform/iBoot headers and other kernel
 inputs. This is an authentic public SDK, not a complete internal
-kernel SDK. No full kernel build with it is established yet.
+kernel SDK. The next clean build combined the public SDK with the
+authenticated KDK headers and verified public-source runtime inputs.
 
 ## Clean hosted 0044 build with genuine KDK headers
 
@@ -254,6 +256,42 @@ subsequently passed every required witness and readback hash; the
 terminal stop was CPL0 before PID 1 with NOEXEC still enforced.
 No AMFI registration, native exec or CPL3 test was established.
 [0044 runtime evidence](native-machodiag-evidence.md#clean-kdk-header-kernel-independent-native-regression).
+
+## Clean hosted 0044 build with the official SDK 26.5
+
+The public SDK lacks the `libcc_kext` input used by the earlier SDK.
+The required unsigned 128-bit division builtins were compiled
+directly from the matching public
+[LLVM compiler-rt revision](https://github.com/llvm/llvm-project/tree/58c46bae21181fb4240cf964461bea738d96d50e)
+`58c46bae21181fb4240cf964461bea738d96d50e`: two C sources, four
+local headers and the license, with the pinned compiler's resource
+headers but no system includes or older SDK. The freestanding
+x86_64-Apple-Mach-O archive passed 156,306 quotient/remainder
+known-answer cases and an independent identical-byte rebuild.
+Its exact size is 1,320 bytes, SHA-256
+`d94f95ff961b260f29f8bee55eaef43eeb2d413288f8d4edf5bafd314b739f16`.
+This is genuine compiler runtime code, with zero net undefined
+imports inside the archive; no fallback `-lcc_kext` is used.
+
+The clean build selected the read-only Apple public SDK 26.5 (25F70),
+the private verified 25F71 KDK header subset, the source-built
+firehose archive/header, the verified builtins archive and the
+previous pinned profile runtime. Preflight reported zero blockers.
+Full compilation and linking **PASS**: 1,014 `.o` and 130 `.cpo`
+files in the complete object tree, kernel size 24,472,760 bytes,
+SHA-256 `5780bb664150be3ec2930072a87dbcd7ab0b039ec02e99303be3388e1f5b4cbc`.
+The build ran 7m 19.218s, peak service memory 1.3 GiB, swap 0.
+Independent checks matched the artifact hash/size, full object counts
+and empty undefined-symbol list, and verified the identical builtins
+archives. The final image is a new hosted DEVELOPMENT diagnostic
+artifact, not a loaded Apple kernel collection. The subsequent
+native 0044 read-only diagnostic passed all 31 witnesses under QEMU,
+with execution denied and a CPL0 stop before PID 1; the serial
+initialization shows Firehose configured with 16 chunks and 8 IO
+pages, rather than the old illegal 1/1 configuration. This does not
+establish full logging service, compatible private runtime ABI,
+native AMFI, trusted userland exec or CPL3 execution.
+[Separate native regression](native-machodiag-evidence.md#official-sdk-265-and-source-built-firehose-native-regression).
 
 ## What the Kernel Debug Kit does not prove
 
