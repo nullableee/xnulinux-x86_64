@@ -293,6 +293,76 @@ establish full logging service, compatible private runtime ABI,
 native AMFI, trusted userland exec or CPL3 execution.
 [Separate native regression](native-machodiag-evidence.md#official-sdk-265-and-source-built-firehose-native-regression).
 
+## Offline identity comparison of the linked kernel outputs
+
+No target OS installation is needed for this specific comparison. On
+2026-12-25 the three retained files were independently rehashed and inspected
+using only their bounded Mach-O header and load-command tables. The public
+[Mach-O loader declarations in XNU 12377.121.6](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/EXTERNAL_HEADERS/mach-o/loader.h)
+define the separate `minos` and `sdk` fields of `LC_BUILD_VERSION`.
+Each file is thin x86_64 (CPU subtype 3), `MH_EXECUTE` (file type 2),
+and declares platform 1 (macOS).
+
+| Exact artifact | UUID | Declared minimum OS | Declared SDK | Load commands / bytes |
+| --- | --- | --- | --- | --- |
+| Authenticated KDK 25F71 DEVELOPMENT reference (28,052,200 bytes) | `ab4067e1-8122-3a6a-9880-9d849d1b82ef` | 26.5.0 | 26.5.0 | 22 / 5,000 |
+| Clean hosted 0044 with KDK headers and earlier compatibility SDK (24,471,768 bytes) | `467bc4a7-6bf5-3fb2-9470-4f34b2addcdb` | 26.0.0 | 26.0.0 | 21 / 5,568 |
+| Clean hosted 0044 with genuine SDK 26.5 and Firehose (24,472,760 bytes) | `11788117-32fb-317f-b9dc-1578829433a0` | 26.0.0 | 26.5.0 | 21 / 5,568 |
+
+The respective SHA-256 digests are
+`6e0a507f4c25468edbee7b205dc6b3e92a9a0d245b8ebace76287185a1141bbc`,
+`25c875807d4e6022400b22d15a560977ba3092dfe05da97c3a5c7ba0f0a49d43` and
+`5780bb664150be3ec2930072a87dbcd7ab0b039ec02e99303be3388e1f5b4cbc`.
+All three report a zero-size `__PRELINK_INFO,__info` section and
+no `LC_FILESET_ENTRY`, `LC_DYLD_CHAINED_FIXUPS` or `LC_CODE_SIGNATURE`
+load command. These are structural observations of the standalone files,
+not a signature/trust verdict; the KDK enclosing package provenance is a
+separate verified input.
+
+The latest hosted output therefore declares SDK 26.5, not just in the
+build receipt but also in the linked image. Its minimum OS remains 26.0,
+as intentionally selected by the hosted build recipe. The earlier image
+declared SDK 26.0 even though its actual compatibility SDK was 10.15:
+linker version fields alone do not authenticate the input toolchain or SDK.
+The matching Apple DEVELOPMENT reference is also a standalone kernel, not
+an assembled kernel collection. Neither its UUID nor its debug symbols
+are identities of the separately linked hosted kernel. No executable
+payload, relocation chain, private symbol data or signature payload was
+needed or examined for this comparison.
+
+### What can continue without installing Tahoe
+
+The already authorized exact installer, KDK and SDK can support offline
+checks of package provenance, declared collection pairing, architecture,
+build-output identity and public source-level ABI declarations. Continue
+independent compile-only compatibility checks and the bounded native
+open-source diagnostics on those inputs; keep results for the tested
+artifact/configuration rather than treating them as proof of Apple
+provider compatibility. The successful inert native booter-map discovery
+also establishes a loading-interface prerequisite without any installed
+macOS root or kext registration.
+
+If an authorized, already installed exact 25F71 environment on a
+compatible Mac becomes available, it can provide a separate read-only
+reference for the actual installed snapshot, native collection metadata,
+and Apple tooling's compatibility reports. This does not require
+installing an OS on this development laptop, importing an externally
+supplied system image, or running proprietary components in the hosted
+kernel. Merely having those reference reports would not authorize
+execution or establish an equivalent boot policy here.
+
+Apple's [exact XNU Intel development README](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/README.md#intel-mac-install-and-run)
+describes generating the boot and system collections together on the
+target device with its native tooling. Its custom-kernel install route
+requires changing security policy, so it is not evidence of a supported
+unchanged-trust handoff to this Linux-hosted kernel. Without the matching
+native environment and an appropriate supported trust context, actual
+assembled-KC compatibility, the installed system snapshot, genuine
+AMFI/entitlement/Image4 provider registration and a normal executable
+authorization remain unresolved. Do not treat compilation, an exact
+standalone reference, the stock installer pair or synthetic data as a
+replacement for those requirements.
+
 ## What the Kernel Debug Kit does not prove
 
 A matching KDK may be useful for symbolication, UUID comparison, studying

@@ -329,6 +329,41 @@ complements, rather than replaces, the separately pinned profile runtime.
 The build wrapper's opt-in selects it instead of `-lcc_kext` for SDK 26.5.
 The SDK/KDK and source-built firehose provenance remain separate prerequisites.
 
+## Optional input inventory for the verified 0044 / SDK 26.5 route
+
+Keep a digest-only receipt alongside private preflight/build records. The
+standalone helper records the exact public XNU archive, ordered public patch
+hashes, the two pinned SDK version/build metadata files, four runtime inputs,
+and explicitly selected tool and native cctools archive identities. It runs
+no tool binary or kernel, and does not change the default build wrapper.
+Supply the actual resolved tool paths from the chosen preflight (including
+its provisional native IIG generator):
+
+```bash
+receipt_dir=$(mktemp -d "$root/build-input-inventory.XXXXXXXX")
+python3 x86_64/scripts/linux/build-input-receipt.py \
+    --source-archive "$root/xnu-12377.121.6.tar.gz" \
+    --sdk-root "$sdk" --cctools-root "$tc" --host-libs "$XNU_HOST_MACHO_LIBDIR" \
+    --profile-runtime "$XNU_PROFILE_RUNTIME" --builtins-runtime "$XNU_BUILTINS_RUNTIME" \
+    --firehose-archive "$XNU_FIREHOSE_KERNEL_ARCHIVE" \
+    --firehose-header "$XNU_FIREHOSE_KERNEL_HEADER" \
+    --tool "host_cc=$host_cc" --tool "target_c=$TARGET_CLANG" \
+    --tool "target_cxx=$TARGET_CLANGXX" --tool "linker=$TARGET_LD" \
+    --tool "mig=$MIG_TOOL" --tool "migcom=$MIGCOM_TOOL" --tool "iig=$IIG_TOOL" \
+    > "$receipt_dir/receipt.json"
+```
+
+Use `--help` for optional, allow-listed tool roles and `--prior ROLE=PATH`
+for the digest of already-verified local SDK/KDK/staging metadata. The
+helper is deliberately pinned to this build route and rejects a different
+source archive, patch count, SDK metadata or runtime archive. The receipt
+contains only stable role names, version/build metadata, sizes and hashes;
+no local paths or private file content. Keep it with the private build
+records. It is an input inventory, **not** signature re-verification of the
+whole SDK, proof that a patch was applied or a declared file used by a past
+build, a full dependency closure, byte-reproducible kernel result, or a
+runtime/security-provider attestation. Those checks remain separate.
+
 ## Full build, with verified compiler, IIG and profile inputs
 
 Verify the successful compiler CI run's identity and artifact checksum before
