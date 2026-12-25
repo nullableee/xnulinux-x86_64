@@ -59,6 +59,9 @@ MODULE_PARM_DESC(smoke_fat_diag, "Opt in to the dedicated read-only nonbootable 
 static bool smoke_macho_diag;
 module_param(smoke_macho_diag, bool, 0444);
 MODULE_PARM_DESC(smoke_macho_diag, "Opt in to the dedicated read-only Mach-O data diagnostic");
+static bool smoke_dt_memory_map;
+module_param(smoke_dt_memory_map, bool, 0444);
+MODULE_PARM_DESC(smoke_dt_memory_map, "Mach-O data diagnostic only: inert name-only device tree discovery fixture");
 static int nr_cpus = 1;
 module_param(nr_cpus, int, 0444);
 static int allow_unhosted;
@@ -826,6 +829,19 @@ _Static_assert(sizeof(struct linux64_dt_root) == 392,
 
 #define LINUX64_DT_SIZE sizeof(struct linux64_dt_root)
 
+/* A single name-only node, deliberately containing no booter descriptor,
+ * address, driver, trust property or storage metadata. */
+struct linux64_dt_memory_map_node {
+	u32_t n_properties;
+	u32_t n_children;
+	struct linux64_dt_platform_name_prop name;
+};
+_Static_assert(sizeof(struct linux64_dt_memory_map_node) == 56,
+    "inert memory-map node size");
+#define LINUX64_DT_MEMORY_MAP_SIZE (LINUX64_DT_SIZE + sizeof(struct linux64_dt_memory_map_node))
+_Static_assert(LINUX64_DT_MEMORY_MAP_SIZE == 448,
+    "diagnostic memory-map device tree size");
+
 static int build_device_tree(void)
 {
 	struct linux64_dt_root *dt;
@@ -894,6 +910,44 @@ static int build_device_tree(void)
 	    (unsigned long long)hz, khz);
 	pr_info("xnu86: hosted topology 1 enterable CPU (BSP only)\n");
 
+	return 0;
+}
+
+/* The caller opts in only with the non-executable Mach-O data diagnostic.
+ * Keep the fixed baseline and verified-exec builder unchanged. Use only a
+ * zeroed tail within the owned DT allocation and move the existing EFI
+ * subtree; all validation precedes the first write. This publishes no
+ * driver, address, kext data, attestation or trust metadata. */
+static int insert_inert_memory_map(void *buffer, size_t capacity)
+{
+	struct linux64_dt_root *dt = buffer;
+	struct linux64_dt_memory_map_node node = {0};
+	const size_t insert = offsetof(struct linux64_dt_root, efi);
+
+	if (!buffer || capacity < LINUX64_DT_MEMORY_MAP_SIZE)
+		return -EINVAL;
+	if (dt->n_properties != 1 || dt->n_children != 2 ||
+	    dt->name.length != sizeof("root") ||
+	    dt->chosen.n_properties != 2 || dt->chosen.n_children != 0 ||
+	    dt->chosen.name.length != sizeof("chosen") ||
+	    dt->chosen.seed.length != sizeof(dt->chosen.seed.value) ||
+	    dt->efi.n_properties != 1 || dt->efi.n_children != 1 ||
+	    dt->efi.name.length != sizeof("efi") ||
+	    dt->efi.platform.n_properties != 3 || dt->efi.platform.n_children != 0 ||
+	    dt->efi.platform.name.length != sizeof("platform") ||
+	    dt->efi.platform.frequency.length != sizeof(dt->efi.platform.frequency.value) ||
+	    dt->efi.platform.cpu_count.length != sizeof(dt->efi.platform.cpu_count.value) ||
+	    memchr_inv((char *)dt + LINUX64_DT_SIZE, 0, sizeof(node)))
+		return -EINVAL;
+
+	node.n_properties = 1;
+	memcpy(node.name.name, "name", sizeof("name"));
+	node.name.length = sizeof("memory-map");
+	memcpy(node.name.value, "memory-map", sizeof("memory-map"));
+	memmove((char *)dt + insert + sizeof(node), (char *)dt + insert,
+	    LINUX64_DT_SIZE - insert);
+	memcpy((char *)dt + insert, &node, sizeof(node));
+	dt->chosen.n_children = 1;
 	return 0;
 }
 
@@ -1295,6 +1349,10 @@ static int __init xnu_x86_init(void)
 	struct x86_boot_args *ba;
 	int err;
 
+	if (smoke_dt_memory_map && !smoke_macho_diag) {
+		pr_err("xnu86: inert memory map requires the separate Mach-O data diagnostic\n");
+		return -EINVAL;
+	}
 	if ((unsigned int)smoke_ramdisk + (unsigned int)smoke_exec_ramdisk +
 	    (unsigned int)smoke_storage_transport + (unsigned int)smoke_fat_diag +
 	    (unsigned int)smoke_macho_diag > 1) {
@@ -1469,6 +1527,14 @@ static int __init xnu_x86_init(void)
 		goto out_cmdline;
 	}
 
+	if (smoke_dt_memory_map) {
+		err = insert_inert_memory_map(mem.dt.va, mem.dt.size);
+		if (err) {
+			pr_err("xnu86: cannot publish inert diagnostic memory-map (%d)\n", err);
+			goto out_cmdline;
+		}
+	}
+
 	/* Report kaddr/ksize relative to __TEXT. HIB starts lower in the
 	 * canonical image at the congruently aligned physical KC base. The
 	 * hosted guest derives its exact aligned arena from BootMemStart,
@@ -1501,7 +1567,8 @@ static int __init xnu_x86_init(void)
 	ba->boot_mem_start = ram_layout.pa + ram_layout.scratch_offset;
 	ba->boot_mem_size = ram_layout.size - ram_layout.scratch_offset;
 	ba->device_tree_p = (u32_t)mem.dt.pa;
-	ba->device_tree_length = LINUX64_DT_SIZE;
+	ba->device_tree_length = smoke_dt_memory_map ?
+	    LINUX64_DT_MEMORY_MAP_SIZE : LINUX64_DT_SIZE;
 	memcpy(mem.ba.va, ba, sizeof(*ba));
 	ba_phys = mem.ba.pa;
 	debugf("loader: boot_args pa=0x%llx efi pa=0x%llx dt=0x%llx boot mem=0x%llx+0x%llx\n",

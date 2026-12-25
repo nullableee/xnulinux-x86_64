@@ -73,7 +73,11 @@ int main(int argc, char **argv)
         return -rc;
     }
     size_t size = LINUX64_DT_SIZE;
-    if (argc == 3) {
+    if (argc == 3 && !strcmp(argv[2], "memory-map")) {
+        size = LINUX64_DT_MEMORY_MAP_SIZE;
+        memset(storage.bytes + LINUX64_DT_SIZE, 0, size - LINUX64_DT_SIZE);
+        assert(insert_inert_memory_map(mem.dt.va, mem.dt.size) == 0);
+    } else if (argc == 3) {
         unsigned char before[sizeof(storage.bytes)];
         struct x86_boot_args before_ba;
         memset(&boot_args, 0, sizeof(boot_args));
@@ -168,6 +172,17 @@ with tempfile.TemporaryDirectory(prefix="xnu-hosted-dt-") as tmp:
     props = tree["/root/efi/platform"]
     assert set(props) == {"name", "Linux64TSCFrequency", "Linux64CPUCount", "Linux64SmokeExecRamdisk"}
     assert props["Linux64SmokeExecRamdisk"] == struct.pack("<I", 1)
+    expanded = subprocess.check_output([str(exe), "3187868", "memory-map"])
+    tree, end = walk(expanded)
+    assert end == len(expanded) == 448
+    assert tree["/root/chosen/memory-map"] == {"name": b"memory-map\0"}
+    baseline = subprocess.check_output([str(exe), "3187868"])
+    baseline_tree, end = walk(baseline)
+    assert end == len(baseline) == 392
+    del tree["/root/chosen/memory-map"]
+    assert tree == baseline_tree
+    assert expanded[:56] == baseline[:56] and expanded[60:204] == baseline[60:204]
+    assert expanded[260:] == baseline[204:]
     for failure in range(1, 8):
         assert not subprocess.check_output([str(exe), "3187868", str(failure)])
     for khz in (0, 999, 100000001, 4294967295):

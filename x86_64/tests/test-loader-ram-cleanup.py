@@ -49,6 +49,7 @@ prologue = r'''
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define GFP_KERNEL 0
 #define LINUX64_DT_SIZE 392
+#define LINUX64_DT_MEMORY_MAP_SIZE 448
 #define MiB (1ULL << 20)
 #define VLOW (XNU_RAM_KERNEL_VA + MiB)
 #define IMG (24 * MiB)
@@ -59,7 +60,7 @@ static char *image = "mock.kernel", *boot_line = "-v", *cmdline_copy;
 static int ram_mb = 128, nr_cpus = 1, allow_unhosted, kprintf_probe;
 static int conservative_boot = 1;
 static int smoke_ramdisk, smoke_exec_ramdisk, smoke_storage_transport, smoke_fat_diag;
-static int smoke_macho_diag;
+static int smoke_macho_diag, smoke_dt_memory_map;
 enum fat_declaration { FAT_ABSENT, FAT_VALID, FAT_BAD };
 static enum fat_declaration fat_decl, macho_decl;
 enum storage_fault {
@@ -84,14 +85,14 @@ static unsigned char firmware;
 static struct symtab_lc fake_symtab;
 static struct fki_region issued;
 static int owner_live, blob_live, ba_live, cmd_live;
-static unsigned allocs, releases, arena_zeroes, args_copies, runs;
+static unsigned allocs, releases, arena_zeroes, args_copies, runs, memory_maps;
 typedef void *(*xnu_hook_translate_fn)(unsigned long va);
 static xnu_hook_translate_fn translate;
 static void *unrelated_translate(unsigned long v) { (void)v; return NULL; }
 
 enum fail_stage {
     SUCCESS, FIRMWARE, PARSE, ABI, ALLOC, BAD_ALLOC, COPY,
-    BA_ALLOC, CMD_ALLOC, EFI_MAP, DT_BUILD, BOOT_ARGS, TRANSLATE, RUN, RUN_ABORT
+    BA_ALLOC, CMD_ALLOC, EFI_MAP, DT_BUILD, BOOT_ARGS, TRANSLATE, RUN, RUN_ABORT, DT_MEMORY_MAP
 };
 static enum fail_stage failing;
 static int reached;
@@ -175,7 +176,9 @@ static void *fake_memcpy(void *dst, const void *src, size_t size) {
         assert(src == &ba_storage);
         assert(ba_storage.boot_mem_start == ram_layout.pa + ram_layout.scratch_offset);
         assert(ba_storage.boot_mem_size == ram_layout.size - ram_layout.scratch_offset);
-        assert(ba_storage.device_tree_p == mem.dt.pa && ba_storage.device_tree_length == LINUX64_DT_SIZE);
+        assert(ba_storage.device_tree_p == mem.dt.pa && ba_storage.device_tree_length ==
+            (smoke_dt_memory_map ? LINUX64_DT_MEMORY_MAP_SIZE : LINUX64_DT_SIZE));
+        assert(memory_maps == (unsigned)smoke_dt_memory_map);
         ++args_copies;
         return dst;
     }
@@ -282,6 +285,13 @@ static int build_device_tree(void) {
     assert_views();
     return fault(DT_BUILD) ? -EIO : 0;
 }
+static int insert_inert_memory_map(void *buffer, size_t capacity) {
+    assert_views();
+    assert(smoke_dt_memory_map && smoke_macho_diag && !memory_maps);
+    assert(buffer == mem.dt.va && capacity == mem.dt.size);
+    ++memory_maps;
+    return fault(DT_MEMORY_MAP) ? -EINVAL : 0;
+}
 int linux64_boot_args_init(struct x86_boot_args *ba, uint64_t kernel_pa,
     uint32_t kernel_size, uint64_t kc_hdrs_vaddr, const char *command_line,
     uint32_t memory_map_pa, const struct x86_efi_memory_range *map,
@@ -336,7 +346,7 @@ static void check_empty(void) {
 }
 static void test_stage(enum fail_stage stage) {
     check_empty();
-    allocs = releases = arena_zeroes = args_copies = runs = 0;
+    allocs = releases = arena_zeroes = args_copies = runs = memory_maps = 0;
     reached = 0;
     failing = stage;
     int rc = xnu_x86_init();
@@ -349,6 +359,10 @@ static void test_stage(enum fail_stage stage) {
     if (stage == RUN || stage == RUN_ABORT) {
         assert(runs == 1 && args_copies == 1);
         assert(rc == (stage == RUN_ABORT ? -ECANCELED : -EIO));
+    }
+    if (stage == DT_MEMORY_MAP) {
+        assert(smoke_dt_memory_map && memory_maps == 1 && !runs && !args_copies);
+        assert(rc == -EINVAL);
     }
     if (stage == TRANSLATE) {
         assert(translate == unrelated_translate);
@@ -532,6 +546,47 @@ int main(void) {
     storage_missing = STORAGE_OK;
     for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
     test_stage(SUCCESS);
+    /* New read-only memory-map option never independently chooses a disk,
+     * a root, a boot line or executable path. The exact Mach-O mode and
+     * all its existing declaration/address gates remain mandatory. */
+    allocs = releases = arena_zeroes = args_copies = runs = memory_maps = 0;
+    smoke_dt_memory_map = 1;
+    for (unsigned i = 0; i < ARRAY_SIZE(other); ++i) {
+        *other[i] = 1;
+        assert(xnu_x86_init() == -EINVAL && !allocs && !runs && !memory_maps);
+        check_empty();
+        *other[i] = 0;
+    }
+    smoke_macho_diag = 0;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs && !memory_maps);
+    check_empty();
+    for (unsigned i = 0; i < ARRAY_SIZE(other); ++i) {
+        *other[i] = 1;
+        assert(xnu_x86_init() == -EINVAL && !allocs && !runs && !memory_maps);
+        check_empty();
+        *other[i] = 0;
+    }
+    smoke_macho_diag = 1;
+    image = old_image;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs && !memory_maps);
+    check_empty();
+    image = macho_image;
+    boot_line = old_line;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs && !memory_maps);
+    check_empty();
+    boot_line = macho_line;
+    macho_decl = FAT_ABSENT;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs && !memory_maps);
+    check_empty();
+    macho_decl = FAT_VALID;
+    storage_missing = STORAGE_ALTROOT;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs && !memory_maps);
+    check_empty();
+    storage_missing = STORAGE_OK;
+    test_stage(DT_MEMORY_MAP);
+    for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
+    test_stage(SUCCESS);
+    smoke_dt_memory_map = 0;
     smoke_macho_diag = 0; macho_decl = FAT_ABSENT;
     image = old_image; boot_line = old_line;
     test_stage(SUCCESS);

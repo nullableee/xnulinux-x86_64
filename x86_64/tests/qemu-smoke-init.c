@@ -123,13 +123,19 @@ static void run_real(void)
     int smoke_storage = access("/xnulinux-smoke-storage-transport", R_OK) == 0;
     int smoke_fat_diag = access("/xnulinux-smoke-fat-diag", R_OK) == 0;
     int smoke_macho_diag = access("/xnulinux-smoke-macho-diag", R_OK) == 0;
+    int smoke_dt_memory_map = access("/xnulinux-smoke-dt-memory-map", R_OK) == 0;
+    if (smoke_dt_memory_map && !smoke_macho_diag) end_guest(0);
     if (smoke_disk + smoke_exec + smoke_storage + smoke_fat_diag + smoke_macho_diag > 1) end_guest(0);
     if (smoke_disk) puts("XNUSMOKE:REAL_DISK_FIXTURE_BEGIN");
     if (smoke_exec) puts("XNUSMOKE:REAL_EXEC_FIXTURE_BEGIN");
     if (smoke_storage) puts("XNUSMOKE:REAL_STORAGE_FIXTURE_BEGIN");
     if (smoke_fat_diag) puts("XNUSMOKE:REAL_FAT_DIAG_BEGIN");
     if (smoke_macho_diag) puts("XNUSMOKE:REAL_MACHO_DIAG_BEGIN");
-    int err = load("/xnu_x86.ko", smoke_macho_diag ?
+    if (smoke_dt_memory_map) puts("XNUSMOKE:REAL_DT_MEMORY_MAP_BEGIN");
+    int err = load("/xnu_x86.ko", smoke_dt_memory_map ?
+                   "image=xnulinux-hosted-machodiag.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
+                   "kprintf_probe=0 allow_unhosted=0 smoke_macho_diag=1 smoke_dt_memory_map=1 "
+                   "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-macho-diag\"" : smoke_macho_diag ?
                    "image=xnulinux-hosted-machodiag.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
                    "kprintf_probe=0 allow_unhosted=0 smoke_macho_diag=1 "
                    "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-macho-diag\"" : smoke_fat_diag ?
@@ -188,7 +194,8 @@ int main(void)
     int real = access("/xnulinux-smoke-real", R_OK) == 0;
     if (!real && (access("/xnulinux-smoke-storage-transport", R_OK) == 0 ||
                   access("/xnulinux-smoke-fat-diag", R_OK) == 0 ||
-                  access("/xnulinux-smoke-macho-diag", R_OK) == 0)) end_guest(0);
+                  access("/xnulinux-smoke-macho-diag", R_OK) == 0 ||
+                  access("/xnulinux-smoke-dt-memory-map", R_OK) == 0)) end_guest(0);
     if (real && pin_cpu(0) < 0) { perror("pin guest loader"); end_guest(0); }
     int err = load("/fki_x86.ko", "");
     if (err || access("/proc/fki_x86_live", R_OK) != 0) {

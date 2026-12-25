@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-syscall-msr | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256 | --real-exec-ramdisk HOSTED_KERNEL SHA256 | --real-storage-transport HOSTED_KERNEL SHA256 | --real-fat-diag HOSTED_KERNEL SHA256 | --real-macho-diag HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-syscall-msr | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256 | --real-exec-ramdisk HOSTED_KERNEL SHA256 | --real-storage-transport HOSTED_KERNEL SHA256 | --real-fat-diag HOSTED_KERNEL SHA256 | --real-macho-diag HOSTED_KERNEL SHA256 | --real-macho-diag-memory-map HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
 By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
@@ -66,6 +66,11 @@ uses an opt-in source-built xnufatdiag metadata/read diagnostic, no Apple
 userland, executable sections, host media or filesystem mounting on the host.
 Requires --check or --prepare only; the independently reviewed staged
 controller must stop the dedicated kernel before PID1 or user execution.
+--real-macho-diag-memory-map prepares that same non-executable diagnostic
+with a name-only /chosen/memory-map discovery fixture. No driver addresses,
+driver data, manifest or trust metadata are provided. Requires --check or
+--prepare; a separate reviewed controller must stop at early registry lookup
+before native kext/provider activation, root mount or PID1.
 Serial output and test artifacts are in a fresh private directory under TMPDIR.
 HELP
 }
@@ -89,12 +94,13 @@ case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shi
     --world-disk) world=return; private_stack=1; disk_test=present; shift;;
     --world-disk-absent) world=return; private_stack=1; disk_test=absent; shift;;
     --world-disk-invalid) world=abort; private_stack=1; disk_test=present; invalid_bounce=disk; shift;;
-    --real|--real-ramdisk|--real-exec-ramdisk|--real-storage-transport|--real-fat-diag|--real-macho-diag) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+    --real|--real-ramdisk|--real-exec-ramdisk|--real-storage-transport|--real-fat-diag|--real-macho-diag|--real-macho-diag-memory-map) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
         [[ $1 != --real-ramdisk ]] || disk_test=present
         [[ $1 != --real-exec-ramdisk ]] || disk_test=exec
         [[ $1 != --real-storage-transport ]] || disk_test=transport
         [[ $1 != --real-fat-diag ]] || disk_test=fatdiag
         [[ $1 != --real-macho-diag ]] || disk_test=machodiag
+        [[ $1 != --real-macho-diag-memory-map ]] || disk_test=machodiag-dtmap
         world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
 esac
 [[ $# == 3 ]] || { usage >&2; exit 2; }
@@ -111,6 +117,9 @@ if [[ $mode == run ]]; then
             exit 2;;
         machodiag)
             echo 'Mach-O data diagnostic fixture requires --check or --prepare and a staged pre-PID1 hardware breakpoint; direct execution is not approved.' >&2
+            exit 2;;
+        machodiag-dtmap)
+            echo 'Inert memory-map diagnostic requires --check or --prepare and a staged early registry observation; direct execution is not approved.' >&2
             exit 2;;
     esac
 fi
@@ -182,9 +191,13 @@ if [[ $disk_test != none ]]; then
     [[ $disk_test != exec ]] || disk_parm=smoke_exec_ramdisk
     [[ $disk_test != transport ]] || disk_parm=smoke_storage_transport
     [[ $disk_test != fatdiag ]] || disk_parm=smoke_fat_diag
-    [[ $disk_test != machodiag ]] || disk_parm=smoke_macho_diag
+    [[ $disk_test != machodiag && $disk_test != machodiag-dtmap ]] || disk_parm=smoke_macho_diag
     grep -Eq "^${disk_parm}:(bool|int)$" <<<"$parms" ||
         { echo "Refusing older loader: $disk_parm parameter missing" >&2; exit 2; }
+    if [[ $disk_test == machodiag-dtmap ]]; then
+        grep -Eq '^smoke_dt_memory_map:bool$' <<<"$parms" ||
+            { echo 'Refusing older loader: smoke_dt_memory_map parameter missing' >&2; exit 2; }
+    fi
 fi
 if [[ $disk_test == transport ]]; then
     for tool in mke2fs debugfs; do
@@ -224,7 +237,7 @@ if sys.argv[9] == 'transport' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0
     sys.exit('Storage transport fixture requires a real development kernel without other modes')
 if sys.argv[9] == 'fatdiag' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0', 'none']):
     sys.exit('FAT16 diagnostic fixture requires a real development kernel without other modes')
-if sys.argv[9] == 'machodiag' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0', 'none']):
+if sys.argv[9] in ('machodiag', 'machodiag-dtmap') and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0', 'none']):
     sys.exit('Mach-O data diagnostic fixture requires a real development kernel without other modes')
 with (w/'initramfs.cpio').open('wb') as out:
     ino = 0
@@ -252,7 +265,8 @@ with (w/'initramfs.cpio').open('wb') as out:
             if len(data) > 128*1024*1024 or hashlib.sha256(data).hexdigest() != sys.argv[6]:
                 sys.exit('Hosted kernel changed before archiving')
             hosted = {'fatdiag': 'xnulinux-hosted-fatdiag.kernel',
-                      'machodiag': 'xnulinux-hosted-machodiag.kernel'}.get(
+                      'machodiag': 'xnulinux-hosted-machodiag.kernel',
+                      'machodiag-dtmap': 'xnulinux-hosted-machodiag.kernel'}.get(
                           sys.argv[9], 'xnulinux-hosted-real.kernel')
             entry('lib/firmware/'+hosted, stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-real', stat.S_IFREG | 0o444)
@@ -311,7 +325,7 @@ with (w/'initramfs.cpio').open('wb') as out:
                 sys.exit('Original FAT16 diagnostic fixture SHA256 mismatch')
             entry('lib/firmware/xnulinux-smoke-fat-diag.bin', stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-fat-diag', stat.S_IFREG | 0o444)
-        elif sys.argv[9] == 'machodiag':
+        elif sys.argv[9] in ('machodiag', 'machodiag-dtmap'):
             # Separate original inert FAT16 volume with non-executable
             # MH_OBJECT data only; generated in memory, never from a path
             # to an external filesystem, device, or executable object.
@@ -324,6 +338,8 @@ with (w/'initramfs.cpio').open('wb') as out:
                 sys.exit('Original Mach-O data diagnostic fixture SHA256 mismatch')
             entry('lib/firmware/xnulinux-smoke-macho-diag.bin', stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-macho-diag', stat.S_IFREG | 0o444)
+            if sys.argv[9] == 'machodiag-dtmap':
+                entry('xnulinux-smoke-dt-memory-map', stat.S_IFREG | 0o444)
         if sys.argv[4] != 'real' and sys.argv[9] != 'none':
             entry('xnulinux-smoke-world-disk-test', stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)
