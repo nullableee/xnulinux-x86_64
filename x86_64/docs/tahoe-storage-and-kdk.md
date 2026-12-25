@@ -88,8 +88,21 @@ header inputs are named in these verified inventories:
 | KDK SDK | `System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform/CoreEntitlements/V2/API.h` |
 | KDK SDK | `System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform/CodeSignature/Entitlements.h` |
 
-The main BOM also names `System/Library/Kernels/kernel.development`;
-its architecture and UUID have not been verified.
+## Exact DEVELOPMENT reference metadata
+
+The matching signed package's `kernel.development` was subsequently
+extracted privately for **metadata only**: 28,052,200 bytes, SHA-256
+`6e0a507f4c25468edbee7b205dc6b3e92a9a0d245b8ebace76287185a1141bbc`,
+x86_64 MH_EXECUTE, UUID `AB4067E1-8122-3A6A-9880-9D849D1B82EF`,
+Darwin 25.5.0 / `xnu_development-12377.121.6~2/DEVELOPMENT_X86_64`,
+minimum macOS/SDK 26.5.0. The separately inspected RELEASE and RELEASE
+dSYM headers share UUID `AB956DA9-C0C4-3C62-B5AD-5D3FCCB651A3`;
+this is not the DEVELOPMENT UUID. The signed BOM does not list a
+matching DEVELOPMENT dSYM. Its reference contains a compressed
+827,229-byte Apple CTF version 4 section (`__CTF,__ctf`), but no available decoder for
+that format or successful type-layout comparison has been established.
+Only the DEVELOPMENT reference was retained privately, without executing
+it, dumping symbols or extracting the full dSYM.
 
 ## Selective header extraction and compile-only evidence
 
@@ -97,9 +110,9 @@ The verified package/Payload hashes were rechecked during targeted
 extraction. Only the four requested regular headers and their 11 KDK
 header dependencies were written to a private build directory outside the
 repository: 15 files total (106,878 bytes). An independent recheck matched
-the recorded size and SHA-256 of every extracted file. No kernel or other
-binary was extracted, no full payload was expanded on disk, and no
-installation or mount was performed.
+the recorded size and SHA-256 of every extracted file. This selective
+header extraction wrote no binaries; no full payload was expanded on
+disk and no installation or mount was performed.
 
 | Target header | Size (bytes) | SHA-256 |
 | --- | ---: | --- |
@@ -109,7 +122,8 @@ installation or mount was performed.
 | `CodeSignature/Entitlements.h` | 6,870 | `550aa5b2def745e6b376108e1646945efb1968a92d87d6e8ea5c1de5173e48e3` |
 
 Six source-only clang-24 checks across `amfi.c`,
-`kern_trustcache.c` and `kern_exec.c` passed. The three translation
+`kern_trustcache.c` and `kern_exec.c` passed (preprocessing/dependency
+trace and syntax-only on each). The three translation
 units subsequently emitted actual x86_64 MH_OBJECT candidates using
 their captured native compiler flags, with the authenticated header
 include root prepended, an isolated output location and diagnostic
@@ -132,6 +146,55 @@ against the selected genuine declarations. It does not prove a complete
 kernel build, linking all dependent units, private runtime ABI
 compatibility, provider registration, native exec or Ring 3. No header
 contents, proprietary binaries or candidate objects are included in Git.
+
+A further **43/43** affected consumer units, including C++,
+compiled as isolated x86_64 MH_OBJECT candidates from the recorded
+native baseline, using genuine header inputs. Their combined size is
+13,448,632 bytes; all 43 candidate sizes, hashes and MH_OBJECT headers
+were independently rechecked. Of these 43, 41 exactly matched their
+original object digests, while `kern_codesigning.o` and `necp_client.o`
+changed. This is 46 successful isolated objects including the initial
+three. The observed consumer closure has 49 units: three units modified
+by later bring-up patches were not rebuilt in this isolated experiment.
+It is not a full build, link or runtime ABI conclusion.
+
+The matching open-source [macOS 26.5 release manifest](https://github.com/apple-oss-distributions/distribution-macOS/blob/macos-265/release.json)
+also identifies [libdispatch-1542.100.32](https://github.com/apple-oss-distributions/libdispatch/tree/libdispatch-1542.100.32).
+Its official source tag was verified: tag object
+`864af86588ec6acda18662e36c09e812ff679ad4`, commit
+`701f4d1a24ae9c6863901bbbb22624b7d1b87321`, tree
+`75c9833f8d74ea68c3542a17efa0a8f35d53b111`. Repository integrity and
+specific source blob hashes passed. The pinned XNU README describes
+the libfirehose_kernel build dependency; locating its corresponding
+public source is not equivalent to compiling or integrating the
+library. No libfirehose runtime has been built or used here.
+
+## Clean hosted 0044 build with genuine KDK headers
+
+A separate clean private source stage applied the verified hosted
+patch sequence through 0044 and selected the authentic KDK header set.
+The first build attempt found a missing native host cctools `libc.h`.
+Restoring the 88 pinned public host headers from the existing ravynOS
+toolchain release, commit `04d903b97e3d6a13792a2701c284d99441803ec8`,
+resolved this build input without replacing the recovered linker.
+The preflight reported zero blockers.
+
+The retry **passed full compilation and linking** of the
+DEVELOPMENT_X86_64 Mach-O diagnostic kernel (0044 configuration), with
+1,000 `.o` and 130 `.cpo` files. Its new artifact is 24,471,768 bytes,
+SHA-256 `25c875807d4e6022400b22d15a560977ba3092dfe05da97c3a5c7ba0f0a49d43`.
+The recorded service runtime was 6m 58.442s, peak memory 1.1 GiB,
+swap 0. Artifact size, SHA-256 and object counts were independently
+checked.
+
+This still uses the previous general-purpose SDK with metadata 10.15
+and selected authenticated 25F71 KDK headers; it is not a full Apple
+26.5 SDK build or a proof of native provider runtime compatibility.
+The successful incremental 0044 diagnostic artifact from the earlier
+QEMU run has a different hash and is distinct from this new clean
+build. No VM, module loading, AMFI registration, native exec or CPL3
+test has been run using the new artifact.
+[Earlier 0044 runtime evidence](native-machodiag-evidence.md).
 
 ## What the Kernel Debug Kit does not prove
 

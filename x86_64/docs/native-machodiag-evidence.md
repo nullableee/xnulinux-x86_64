@@ -46,8 +46,11 @@ The normal Linux build entry point can stage this configuration from a
 prepared source tree with patch 0044 applied. Set `XNU_LINUX_MACHO_DIAG=1`
 when invoking `scripts/build-xnu-on-linux.sh`. Native `doconf` and `config`
 generated the expected compiler defines and object list in the Mach-O,
-FAT16 text and MOCKFS configurations. The full-build path through this
-switch remains unverified. The run above used the incremental artifact.
+FAT16 text and MOCKFS configurations. The run above used the incremental
+artifact. A subsequent clean build through this switch with verified KDK
+headers passed compilation and linking, with a different kernel SHA-256;
+the new artifact has not been booted to reproduce this runtime test.
+[Separate clean-build evidence](tahoe-storage-and-kdk.md#clean-hosted-0044-build-with-genuine-kdk-headers).
 
 Recorded result, serial, and GDB log fingerprints, in that order:
 
