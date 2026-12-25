@@ -73,3 +73,73 @@ AMFI 1.0.5, AppleImage4, CoreTrust, corecrypto и CoreAnalyticsFamily.
 Сейчас путь доказан по исходникам XNU и метаданным точной BootKC. Реальная
 регистрация AMFI в hosted-ядре и положительный штатный вердикт exec
 остаются открыты.
+
+## Установленные блокеры hosted 0041/0044 (аудит 25 декабря)
+
+Сохранённые результаты 24 декабря подтверждают причину остановки.
+Ядро 0041 SHA-256
+`12e2f5746a782f87b0db54d5844914d171d8072588a91d69dcc088b8f4214b3c`
+достигло настоящего `bsdinit_task` PID 1 (ещё CPL0). Следующий прогон
+зарегистрировал `Can't read booter memory map.` и
+`linux64: no image4/AMFI interface, trust cache runtime skipped`.
+Первое сообщение соответствует штатному `readBooterExtensions`,
+когда отсутствует запись `/chosen/memory-map` в IODeviceTree.
+Затем произошёл kernel #PF, vector 14, error 0, CR2=`0x1c0`,
+RIP=`0xffffff8000c033df` (`IOCurrentTaskHasEntitlement+0x3f`,
+по символам и инструкциям самостоятельно собранного открытого ядра).
+Причина — нулевой указатель AMFI. Точный вызывающий код не
+установлен: отладчик потерял соединение до `load_init_program`.
+Это отсутствие необходимого провайдера, а не неуспех его штатной
+регистрации в настоящей BootKC. [Свидетельства тестов](boot-debug.md).
+
+В точном образе 0044 (SHA-256
+`a4f714d115c06c7ec919682c7381d55d480cee615569a9d8316bc4bd55ad7dda`)
+повторный read-only разбор Mach-O подтвердил x86_64 standalone
+MH_EXECUTE, 21 load command (5 568 байт), отсутствие fileset members
+и нулевой размер `__PRELINK_INFO,__info`. Проверенный serial
+(SHA-256 `25334a9ef14593ab8c992c811d88be25e6f400f699dfd34729505220334f9a40`)
+содержит те же сообщения `Can't read booter memory map.` (строка 649)
+и `linux64: no image4/AMFI interface, trust cache runtime skipped`
+(строка 707). Следовательно, успешный read-only тест данных Mach-O
+на 0044 не загрузил настоящий primary KC с security extensions.
+Он остановлен до PID 1; предыдущий #PF относится только к 0041.
+[Свидетельства 0044](native-machodiag-evidence.md).
+
+**Граница совместимости:**
+
+- Парность Intel 25F71 BootKC/SystemKC подтверждена метаданными, но
+  в [xnu_main_x86.c](../xnu-ko/xnu_main_x86.c) загрузчик требует
+  специальный hosted ABI: `_linux64_hook`, `_linux64_slide` и
+  исполняемый entry point. Разбор MH_FILESET не делает оригинальную
+  RELEASE BootKC готовым входом hosted DEVELOPMENT XNU. Не доказаны
+  корректные collection fixups, private ABI и происхождение
+  переданных загрузчиком штатных trust assets.
+- Повторная read-only сверка официального архива XNU
+  (SHA-256 `3898466e5f4ba16c6e2ea291987e097792349a0b34dda89191c4b5e8da29118c`)
+  подтвердила наличие legacy CoreEntitlements headers, но отсутствие
+  `CoreEntitlements/V2/API.h`, `CoreEntitlements/V2/Kernel.h` и
+  `TrustCache/API.h` в EXTERNAL_HEADERS. Локальные декларации
+  [0009](../patches/0009-trustcache-api-stub.patch) и
+  [0010](../patches/0010-sdk-header-stubs.patch) нужны только для
+  компиляции; точный ABI настоящих runtime-провайдеров не установлен.
+  Наличие exact-release KDK 25F71 и этих заголовков в нём не
+  подтверждено; KDK даёт средства отладки/символы, не доказанную
+  загрузочную цепочку или реализацию отсутствующих компонентов.
+- Существующая в 0003 отсрочка trust-cache init предназначена для
+  диагностики без провайдеров. Возврат из инициализации или отметка
+  «вызвана» не доказывают установленный runtime и валидные
+  trust assets. Публичная процедура custom XNU в
+  [Intel README](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/README.md#intel-mac-install-and-run)
+  требует изменения политики загрузки; она не устанавливает
+  поддерживаемый путь сохранения штатного доверия для hosted XNU.
+
+**Следующая контрольная точка:** получить доказанный совместимый
+комплект подлинных ABI-входов и штатно установленный точный 25F71 с
+парными KC и соответствующими root/snapshot/trust assets из
+разрешённого источника. Затем наблюдать штатное чтение коллекции,
+OSKext и подлинные однократные регистрации AMFI, CoreEntitlements
+и Image4 до завершения bootstrap; отдельно подтверждать успешный
+trust-cache init и настоящий entitlement/exec-вердикт. До этой
+точки нативный CPL3 не разрешён и системный userland не проверен.
+Этот аудит не меняет политику, не загружает закрытые компоненты и
+не предлагает подмену отсутствующего провайдера.

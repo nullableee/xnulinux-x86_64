@@ -20,13 +20,16 @@ audit, and no security-policy code was changed.
   evidence about AMFI or code-signing policy. See
   [storage-transport-build.md](storage-transport-build.md).
 - Tahoe 26.5 (25F71) installer provenance was verified offline at the
-  XAR layer, and Intel BootKC metadata was inventoried. Stock BootKC has
+  XAR layer, and both Intel BootKC and SystemKC were inventoried. The
+  SystemKC `_BootKCID` matches the BootKC `_PrelinkKCID`. Stock BootKC has
   an embedded RELEASE XNU from the same base source version and contains
   AppleMobileFileIntegrity, AppleImage4 and APFS. Package integrity and
   bundle presence are not a native authorization decision, proof of
   component compatibility, or proof of the complete boot trust chain.
-  SystemKC and userland are not yet established as available, individually
-  verified runtime artifacts. See
+  The matching collection metadata is established; neither collection
+  has been independently verified as a signed, compatible runtime
+  artifact for this hosted kernel. An actual installed system root and
+  userland have not been established. See
   [tahoe-26.5-offline-inventory.md](tahoe-26.5-offline-inventory.md).
 
 ## Native requirements still unproven

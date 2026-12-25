@@ -29,7 +29,7 @@ static int check_commands(const unsigned char *file, unsigned long size,
     u64_t header)
 {
 	const struct mh64 *mh;
-	u32_t i, left;
+	u32_t i, left, chained_fixups = 0;
 	const unsigned char *p;
 
 	if ((header & 7) || !fits(header, sizeof(*mh), size))
@@ -64,6 +64,15 @@ static int check_commands(const unsigned char *file, unsigned long size,
 			if (lc->cmdsize < sizeof(*st) ||
 			    !fits(st->symoff, (u64_t)st->nsyms * sizeof(struct nlist64), size) ||
 			    !fits(st->stroff, st->strsize, size))
+				return -ENOEXEC;
+			break;
+		}
+		case LC_DYLD_CHAINED_FIXUPS: {
+			const struct linkedit_data_lc *d = (const void *)p;
+
+			/* Descriptor bounds only. No payload interpretation or rebasing. */
+			if (lc->cmdsize != sizeof(*d) || ++chained_fixups != 1 ||
+			    !fits(d->dataoff, d->datasize, size))
 				return -ENOEXEC;
 			break;
 		}

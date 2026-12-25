@@ -11,6 +11,7 @@ typedef unsigned long long u64_t;
 #define LC_SEGMENT_64    0x19
 #define LC_SYMTAB        0x2
 #define LC_UNIXTHREAD    0x5
+#define LC_DYLD_CHAINED_FIXUPS 0x80000034
 #define LC_FILESET_ENTRY 0x80000035
 #define MH_FILESET       12
 #define MH_EXECUTE       2
@@ -33,6 +34,8 @@ struct sect64 {
 	u32_t offset, align, reloff, nreloc, flags, r1, r2, r3;
 };
 struct symtab_lc { u32_t cmd, cmdsize, symoff, nsyms, stroff, strsize; };
+struct linkedit_data_lc { u32_t cmd, cmdsize, dataoff, datasize; };
+_Static_assert(sizeof(struct linkedit_data_lc) == 16, "Mach-O linkedit data layout");
 struct nlist64 { u32_t n_strx; unsigned char n_type, n_sect; unsigned short n_desc; u64_t n_value; };
 struct fileset_entry_lc {
 	u32_t cmd, cmdsize;
