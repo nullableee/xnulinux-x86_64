@@ -89,11 +89,49 @@ header inputs are named in these verified inventories:
 | KDK SDK | `System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform/CodeSignature/Entitlements.h` |
 
 The main BOM also names `System/Library/Kernels/kernel.development`;
-its architecture and UUID have not been verified. The inventory establishes
-the presence of these file declarations in the matching signed package.
-It does not establish that the specific headers have been read,
-their transitive dependencies are available, or their ABI matches the
-hosted build. No header contents or proprietary binaries are reproduced.
+its architecture and UUID have not been verified.
+
+## Selective header extraction and compile-only evidence
+
+The verified package/Payload hashes were rechecked during targeted
+extraction. Only the four requested regular headers and their 11 KDK
+header dependencies were written to a private build directory outside the
+repository: 15 files total (106,878 bytes). An independent recheck matched
+the recorded size and SHA-256 of every extracted file. No kernel or other
+binary was extracted, no full payload was expanded on disk, and no
+installation or mount was performed.
+
+| Target header | Size (bytes) | SHA-256 |
+| --- | ---: | --- |
+| `CoreEntitlements/V2/Kernel.h` | 5,244 | `e786a99b0221e67e501ad0229596b80ff6bb6fc95a7c9c23f092750bbcd28658` |
+| `CoreEntitlements/V2/API.h` | 18,827 | `59944799a945890bb2da3cc8aaf22357e14de3ea86e4d1ec48f96a7e8a5e94bb` |
+| `TrustCache/API.h` | 11,815 | `34d0f866ff814d868f3c78c4618135423ab47d90da60277ff2807319a9a32ea5` |
+| `CodeSignature/Entitlements.h` | 6,870 | `550aa5b2def745e6b376108e1646945efb1968a92d87d6e8ea5c1de5173e48e3` |
+
+Six source-only clang-24 checks across `amfi.c`,
+`kern_trustcache.c` and `kern_exec.c` passed. The three translation
+units subsequently emitted actual x86_64 MH_OBJECT candidates using
+their captured native compiler flags, with the authenticated header
+include root prepended, an isolated output location and diagnostic
+include tracing. The following candidate size, header and SHA-256
+identities were independently checked:
+
+| Candidate | Size (bytes) | SHA-256 | KDK / public CE headers |
+| --- | ---: | --- | --- |
+| `amfi.o` | 31,768 | `a6beb2808197edde104bc82180fce17876cc6482cf4007312fe7cb4192e30a8e` | 13 / 11 |
+| `kern_trustcache.o` | 86,008 | `20b019af61180cfef9f89586d86194506c9b34e27d9d2250ebc51b483e488137` | 13 / 11 |
+| `kern_exec.o` | 355,360 | `157cbc8f60bd33f36824c16974a6b6a7aaea776e76f0ad5584cad037a41a2960` | 15 / 11 |
+
+The same 11 legacy CoreEntitlements companions in all three include
+traces were byte-identical to public XNU sources. None of the targeted
+old header stubs or unverified vendor substitutes appeared in these
+traces. Existing compiler warning policy was retained (not a warning-free
+build); original stage objects retained their hashes and timestamps.
+This proves successful isolated compilation of these open-source units
+against the selected genuine declarations. It does not prove a complete
+kernel build, linking all dependent units, private runtime ABI
+compatibility, provider registration, native exec or Ring 3. No header
+contents, proprietary binaries or candidate objects are included in Git.
 
 ## What the Kernel Debug Kit does not prove
 
@@ -107,7 +145,7 @@ its symbols are not automatically those of the hosted kernel. The open-source
 XNU build and bounded synthetic VFS diagnostics can continue without an
 unnecessary speculative KDK download.
 
-The next targeted assessment can use the already verified package identity
+Further targeted assessment can use the already verified package identity
 and exact digests above. On Linux, prefer bounded read-only archive listing
 with existing tools; select only the actually required authorized metadata
 or header entries, not an entire KDK installation.
