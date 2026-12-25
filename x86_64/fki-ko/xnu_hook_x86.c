@@ -168,9 +168,12 @@ static bool fki_smoke_backing_matches(const struct xnu_kernel_tables_snapshot *l
 	if (!fki_disk_policy_valid(ledger) || !disk || !bytes ||
 	    bytes != fki_disk_fixture_bytes(ledger))
 		return false;
-	if (ledger->smoke_fat_diag) {
+	if (fki_fat_diagnostic(ledger)) {
+		const unsigned char *expected = ledger->smoke_macho_diag ?
+		    fki_smoke_macho_diag_sha256 : fki_smoke_fat_diag_sha256;
+
 		sha256(disk, bytes, digest);
-		return !memcmp(digest, fki_smoke_fat_diag_sha256, sizeof(digest));
+		return !memcmp(digest, expected, sizeof(digest));
 	}
 	if (ledger->smoke_storage_transport) {
 		sha256(disk, bytes, digest);
@@ -207,7 +210,9 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 	}
 	_Static_assert(PAGE_SIZE == 4096 && FKI_SMOKE_FAT_DIAG_BYTES / PAGE_SIZE == 4096 &&
 	    FKI_SMOKE_FAT_DIAG_BYTES % PAGE_SIZE == 0, "FAT private page count");
-	if (ledger->smoke_fat_diag)
+	if (ledger->smoke_macho_diag)
+		name = FKI_SMOKE_MACHO_DIAG_NAME;
+	else if (ledger->smoke_fat_diag)
 		name = FKI_SMOKE_FAT_DIAG_NAME;
 	else if (ledger->smoke_storage_transport)
 		name = FKI_SMOKE_STORAGE_TRANSPORT_NAME;
@@ -347,7 +352,10 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		vfree(copy);
 		return err;
 	}
-	if (disk && copy->smoke_fat_diag)
+	if (disk && copy->smoke_macho_diag)
+		pr_info("xnu: synthetic read-only Mach-O data diagnostic registered (%u bytes, SHA256 verified)\n",
+		    FKI_SMOKE_FAT_DIAG_BYTES);
+	else if (disk && copy->smoke_fat_diag)
 		pr_info("xnu: synthetic read-only FAT diagnostic registered (%u bytes, SHA256 verified)\n",
 		    FKI_SMOKE_FAT_DIAG_BYTES);
 	else if (disk && copy->smoke_storage_transport)
@@ -392,7 +400,7 @@ static int fki_root_proof_pa(const struct fki_x86_state *state,
         !state->cr3 || (state->cr3 & ~XNU_TR_PFN))
         return -EINVAL;
     if ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1) ||
-        (roots && (ledger->smoke_storage_transport || ledger->smoke_fat_diag)))
+        (roots && (ledger->smoke_storage_transport || fki_fat_diagnostic(ledger))))
         return -EINVAL;
     if (stage == XNU_DESC_STAGE_BOOT) {
         if (kernel_root || (roots && roots->phase) ||
@@ -656,7 +664,7 @@ static long fki_task_pair(unsigned long call, unsigned long a1, unsigned long a2
     int err = -EINVAL, n;
 
     if (!fki_disk_policy_valid(ledger) || !roots || !actual || !capture ||
-        ledger->smoke_storage_transport || ledger->smoke_fat_diag ||
+        ledger->smoke_storage_transport || fki_fat_diagnostic(ledger) ||
         stage != XNU_DESC_STAGE_READY ||
         (call != LINUX64_CALL_PMAP_REGISTER &&
         call != LINUX64_CALL_PMAP_UNREGISTER))
@@ -970,7 +978,7 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	case LINUX64_CALL_USER_ENTER: {
 		const struct xnu_kernel_tables_snapshot *ledger =
 		    READ_ONCE(kernel_tables_registration.state.ledger);
-		if (ledger && ledger->smoke_fat_diag) {
+		if (ledger && fki_fat_diagnostic(ledger)) {
 			pr_err("xnu: native user entry is prohibited for FAT diagnostic fixture\n");
 			return 1;
 		}
@@ -1002,7 +1010,7 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		if (!verify || !fki_disk_policy_valid(ledger) || a2 || !capture || capture->cs != 0x08U ||
             capture->cr3 != a1 ||
             ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1)) ||
-            (roots && (ledger->smoke_storage_transport || ledger->smoke_fat_diag)) ||
+            (roots && (ledger->smoke_storage_transport || fki_fat_diagnostic(ledger))) ||
             kernel_tables_registration.state.desc_stage != XNU_DESC_STAGE_BOOT ||
             verify(ledger, a1)) {
 			pr_err("xnu: invalid KERNEL_TABLES request\n");

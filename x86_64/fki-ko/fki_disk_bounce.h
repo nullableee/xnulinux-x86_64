@@ -24,12 +24,20 @@ static inline unsigned char fki_smoke_disk_byte(unsigned int offset)
  * Separate flags distinguish the two 64KiB fixtures, 4MiB non-executable
  * transport, and 16MiB nonbootable FAT diagnostic. No FAT alternate root. */
 static inline int
+fki_fat_diagnostic(const struct xnu_kernel_tables_snapshot *l)
+{
+	return l->smoke_fat_diag || l->smoke_macho_diag;
+}
+
+static inline int
 fki_disk_policy_valid(const struct xnu_kernel_tables_snapshot *l)
 {
 	return l && l->smoke_ramdisk <= 1 && l->smoke_exec_ramdisk <= 1 &&
 	    l->smoke_storage_transport <= 1 && l->smoke_fat_diag <= 1 &&
+	    l->smoke_macho_diag <= 1 &&
 	    l->smoke_ramdisk + l->smoke_exec_ramdisk + l->smoke_storage_transport +
-	    l->smoke_fat_diag <= 1 && (!l->smoke_fat_diag || !l->desc.smoke_root);
+	    l->smoke_fat_diag + l->smoke_macho_diag <= 1 &&
+	    (!fki_fat_diagnostic(l) || !l->desc.smoke_root);
 }
 
 /* Derived solely from validated, immutable host policy, never guest bytes. */
@@ -38,7 +46,7 @@ fki_disk_fixture_bytes(const struct xnu_kernel_tables_snapshot *l)
 {
 	if (!fki_disk_policy_valid(l))
 		return 0;
-	if (l->smoke_fat_diag)
+	if (fki_fat_diagnostic(l))
 		return FKI_SMOKE_FAT_DIAG_BYTES;
 	if (l->smoke_storage_transport)
 		return FKI_SMOKE_STORAGE_TRANSPORT_BYTES;
@@ -94,7 +102,7 @@ fki_disk_bounce(const struct xnu_kernel_tables_snapshot *l,
 	if (!fki_disk_policy_valid(l) || !capture ||
 	    !!bytes != !!disk ||
 	    (stage != XNU_DESC_STAGE_READY &&
-	    (l->smoke_storage_transport || l->smoke_fat_diag ||
+	    (l->smoke_storage_transport || fki_fat_diagnostic(l) ||
 	    stage != XNU_DESC_STAGE_BOOT || !l->desc.smoke_root ||
 	    l->desc.smoke_root >= l->desc.image_size ||
 	    l->desc.smoke_root > ~(uint64_t)0 - l->kc_pa ||

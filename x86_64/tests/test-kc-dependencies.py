@@ -7,6 +7,7 @@ import plistlib
 import struct
 import tempfile
 import unittest
+from uuid import UUID
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 SPEC = importlib.util.spec_from_file_location("deps", SCRIPTS / "inventory-kc-dependencies.py")
@@ -43,11 +44,12 @@ def metadata():
     ]
 
 
-def xml(rows):
-    return plistlib.dumps({"_PrelinkInfoDictionary": rows}, fmt=plistlib.FMT_XML)
+def xml(rows, **ids):
+    return plistlib.dumps({"_PrelinkInfoDictionary": rows, **ids}, fmt=plistlib.FMT_XML)
 
 
-def image(raw, *, fileids=("com.apple.kernel", AMFI, IMAGE4, CORE), offset=PLIST_OFF, declared=None):
+def image(raw, *, fileids=("com.apple.kernel", AMFI, IMAGE4, CORE), offset=PLIST_OFF,
+          declared=None, collection_uuid=None):
     n = len(raw) if declared is None else declared
     # A thin synthetic fileset with a single bounded metadata section and
     # header-only members; no instructions or signatures are present.
@@ -56,6 +58,8 @@ def image(raw, *, fileids=("com.apple.kernel", AMFI, IMAGE4, CORE), offset=PLIST
     segment = lc(0x19, struct.pack("<16sQQQQIIII", b"__PRELINK_INFO", BASE + offset,
                                    n, offset, n, 1, 1, 1, 0) + section)
     commands = [segment]
+    if collection_uuid is not None:
+        commands.append(lc(0x1b, collection_uuid.bytes))
     for i, ident in enumerate(fileids, 1):
         off = i * 0x1000
         commands.append(lc(0x80000035, struct.pack("<QQII", BASE + off, off, 32, 0) +
@@ -129,6 +133,51 @@ class MetadataTests(unittest.TestCase):
             D.parse_plist(bytes(D.MAX_PLIST + 1))
         with self.assertRaisesRegex(D.Error, "invalid padded XML"):
             D.parse_plist(b"<dict>\0</dict>")
+
+    def test_system_link_uses_prelink_ids(self):
+        boot_id = UUID("8a702d39-9489-4919-8c30-a6ab5a84be2c")
+        header_id = UUID("177f659b-ae19-43eb-ad13-eae17eadd434")
+        system_id = UUID("a36ef362-01cf-4bbd-9030-24b5ca3cddc8")
+        system = self.file.with_name("system.kc")
+        self.read(xml(metadata(), _PrelinkKCID=boot_id.bytes), collection_uuid=header_id)
+
+        def write_system(**fields):
+            system.write_bytes(image(xml([], **fields), fileids=(CORE,)))
+
+        write_system(_BootKCID=boot_id.bytes, _PrelinkKCID=system_id.bytes)
+        result = D.inventory(self.file, system)
+        self.assertEqual(result["collection_uuid"], str(header_id))
+        self.assertEqual(result["prelink_kc_id"], str(boot_id))
+        self.assertEqual(result["system_kc"]["prelink_kc_id"], str(system_id))
+        self.assertEqual(result["system_kc"]["boot_kc_id"], str(boot_id))
+        self.assertTrue(result["system_kc"]["declared_boot_link_matches"])
+
+        write_system(_BootKCID=header_id.bytes)
+        with self.assertRaisesRegex(D.Error, "does not match"):
+            D.inventory(self.file, system)
+        write_system(_BootKCID=boot_id.bytes, _PageableKCID=system_id.bytes)
+        with self.assertRaisesRegex(D.Error, "auxiliary KC"):
+            D.inventory(self.file, system)
+        write_system()
+        with self.assertRaisesRegex(D.Error, "SystemKC is missing _BootKCID"):
+            D.inventory(self.file, system)
+        with self.assertRaisesRegex(D.Error, "contains the boot kernel"):
+            D.inventory(self.file, self.file)
+
+        self.read(xml(metadata()))
+        write_system(_BootKCID=boot_id.bytes)
+        self.assertIsNone(D.inventory(self.file)["prelink_kc_id"])
+        with self.assertRaisesRegex(D.Error, "BootKC is missing _PrelinkKCID"):
+            D.inventory(self.file, system)
+
+    def test_bad_prelink_ids(self):
+        for value in (b"", bytes(15), bytes(17), "8a702d39-9489-4919-8c30-a6ab5a84be2c"):
+            with self.subTest(value=value), self.assertRaisesRegex(D.Error, "_PrelinkKCID"):
+                self.read(xml(metadata(), _PrelinkKCID=value))
+        raw = xml(metadata(), _PrelinkKCID=bytes(16)).replace(
+            b"AAAAAAAAAAAAAAAAAAAAAA==", b"AAAAAAAAAAAAAAAAAAAAA?==")
+        with self.assertRaisesRegex(D.Error, "invalid base64 UUID"):
+            self.read(raw)
 
     def test_refuse_symlink(self):
         self.read(xml(metadata()))

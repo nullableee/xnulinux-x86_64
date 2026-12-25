@@ -283,7 +283,7 @@ int main(void) {
 serial_start = shell.rfind("if (( rc != 0 )); then", 0, shell.index("# ENOENT alone"))
 if serial_start < 0:
     raise SystemExit("Cannot find synthetic shell validator")
-serial_validator = 'set -euo pipefail\nlog=$1\nworld=$2\nprivate_stack=$3\nrc=$4\ninvalid_bounce=${5:-none}\ndisk_test=${6:-none}\nwork=${log%/*}\n' + shell[serial_start:]
+serial_validator = 'set -euo pipefail\nlog=$1\nworld=$2\nprivate_stack=$3\nrc=$4\ninvalid_bounce=${5:-none}\ndisk_test=${6:-none}\nsyscall_msr=${7:-0}\nwork=${log%/*}\n' + shell[serial_start:]
 
 common_lines = [
     "XNUSMOKE:FKI_READY",
@@ -346,11 +346,11 @@ with tempfile.TemporaryDirectory(prefix="xnu-smoke-world-verdict.") as td:
     )
     subprocess.run([str(exe)], check=True)
 
-    def verify(lines, mode, private, success, rc=0, invalid="none", disk="none"):
+    def verify(lines, mode, private, success, rc=0, invalid="none", disk="none", msr=False):
         log = work / "serial.log"
         log.write_bytes(("\r\n".join(lines) + "\r\n").encode())
         verdict = subprocess.run(
-            ["bash", "-c", serial_validator, "--", str(log), mode, str(int(private)), str(rc), invalid, disk],
+            ["bash", "-c", serial_validator, "--", str(log), mode, str(int(private)), str(rc), invalid, disk, str(int(msr))],
             text=True, capture_output=True,
         )
         if (verdict.returncode == 0) != success:
@@ -369,6 +369,12 @@ with tempfile.TemporaryDirectory(prefix="xnu-smoke-world-verdict.") as td:
             verify([line + "0" if line == errno_line else line for line in lines],
                    mode, private, False)
             verify(lines + ["XNUSMOKE synthetic register check FAILED"], mode, private, False)
+
+    msr_markers = ["site tag done a1=0x58530c", "XNUSMOKE:LINUX_MSR_RESTORED"]
+    lines = common_lines + return_lines + private_lines + msr_markers
+    verify(lines, "return", True, True, msr=True)
+    for missing in msr_markers:
+        verify([line for line in lines if line != missing], "return", True, False, msr=True)
 
     for kind, call, length, arg2, reason in (("rng",822,"ff9","0","RANDOM"),("clock",812,"f","0","WALLCLOCK"),("aes",845,"10","21","AES")):
         lines = common_lines + private_lines + [line for line in abort_lines if "panic:" not in line] + [

@@ -74,6 +74,12 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
     fat_kernel = 'lib/firmware/xnulinux-hosted-fatdiag.kernel'
     fat_real = (real - {'lib/firmware/xnulinux-hosted-real.kernel'}) | {fat_kernel}
     fat_pin = '469bf2cdffcb80ab0bd9e5153776e082b10b55a362c32186f1eda3085dc6e2c1'
+    macho_generator = root/'tests/make-macho-data-transport.py'
+    macho_validator = runpy.run_path(str(root/'tests/test-macho-data-transport.py'))
+    macho_names = {'lib/firmware/xnulinux-smoke-macho-diag.bin', 'xnulinux-smoke-macho-diag'}
+    macho_kernel = 'lib/firmware/xnulinux-hosted-machodiag.kernel'
+    macho_real = (real - {'lib/firmware/xnulinux-hosted-real.kernel'}) | {macho_kernel}
+    macho_pin = '8b1bc001c8b6414ee839b98aafc5548b66e472f017a236c22fd11669b85d7ea0'
     cases = (
         ('none', '0', 'none', 'none', set()),
         ('real', '0', 'none', 'none', real),
@@ -85,6 +91,7 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
          {'xnulinux-smoke-world-abort', 'xnulinux-smoke-world-disk-invalid'} | disk_test | disk_names),
         ('real', '0', 'none', 'exec', real | exec_names),
         ('real', '0', 'none', 'fatdiag', fat_real | fat_names),
+        ('real', '0', 'none', 'machodiag', macho_real | macho_names),
     )
     if all(shutil.which(x) for x in ('mke2fs', 'debugfs')):
         cases += (('real', '0', 'none', 'transport', real | storage_names),)
@@ -93,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
     for world, private, invalid, disk, extra in cases:
         subprocess.run([sys.executable, '-c', packer, str(w), str(w/'fki.ko'),
                         str(w/'xnu.ko'), world, str(w/'real.kernel'), digest,
-                        private, invalid, disk, str(generator), str(storage_generator), str(fat_generator)], check=True)
+                        private, invalid, disk, str(generator), str(storage_generator), str(fat_generator), str(macho_generator)], check=True)
         contents = unpack(w/'initramfs.cpio')
         assert set(contents) == base | extra, (world, disk, set(contents) ^ (base|extra))
         for entry, (mode, major, minor, data) in contents.items():
@@ -106,8 +113,10 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
             assert mode == stat.S_IFREG | 0o400 and data == pattern
             assert contents['xnulinux-smoke-ramdisk'] == (stat.S_IFREG | 0o444, 0, 0, b'')
         if world == 'real':
-            assert contents[fat_kernel if disk == 'fatdiag' else
-                            'lib/firmware/xnulinux-hosted-real.kernel'][3] == files['real.kernel']
+            kernel_name = {'fatdiag': fat_kernel, 'machodiag': macho_kernel}.get(
+                disk, 'lib/firmware/xnulinux-hosted-real.kernel')
+            assert contents[kernel_name][0] == stat.S_IFREG | 0o400
+            assert contents[kernel_name][3] == files['real.kernel']
         if disk == 'exec':
             mode, _, _, data = contents['lib/firmware/xnulinux-smoke-exec-ramdisk.bin']
             assert mode == stat.S_IFREG | 0o400 and data == fixture['generate']()
@@ -128,6 +137,14 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
             assert contents['xnulinux-smoke-fat-diag'] == (stat.S_IFREG | 0o444, 0, 0, b'')
             assert data[510:512] == b'\x55\xaa' and data[62:510] == bytes(448)
             assert contents[fat_kernel][0] == stat.S_IFREG | 0o400
+        if disk == 'machodiag':
+            mode, _, _, data = contents['lib/firmware/xnulinux-smoke-macho-diag.bin']
+            assert mode == stat.S_IFREG | 0o400 and len(data) == 16777216
+            assert hashlib.sha256(data).hexdigest() == macho_pin
+            assert contents['xnulinux-smoke-macho-diag'] == (stat.S_IFREG | 0o444, 0, 0, b'')
+            obj = macho_validator['validate_image'](data)
+            assert len(obj) == 1208 and hashlib.sha256(obj).hexdigest() == (
+                '0cdb30f1162ee5f77cd05bd777f23b70b1c8fc1aed82ae916227bddde7201301')
         # Never create a disk path beside the archive; the payload was generated in memory.
         assert set(p.name for p in w.iterdir()) == set(files) | {'initramfs.cpio'}
     # Direct run must refuse before checking/loading modules, compiling or QEMU.
@@ -143,11 +160,21 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
         str(w/'real.kernel'), digest, str(w/'real.kernel'), str(w/'fki.ko'), str(w/'xnu.ko')],
         capture_output=True, text=True)
     assert result.returncode == 2 and 'direct execution is not approved' in result.stderr
-    # The embedded packer cannot select either dedicated fixture for a synthetic world.
+    result = subprocess.run(['bash', str(root/'scripts/qemu-smoke.sh'), '--real-macho-diag',
+        str(w/'real.kernel'), digest, str(w/'real.kernel'), str(w/'fki.ko'), str(w/'xnu.ko')],
+        capture_output=True, text=True)
+    assert result.returncode == 2 and 'direct execution is not approved' in result.stderr
+    # No mixed mode on the public argument path either, including --prepare.
+    result = subprocess.run(['bash', str(root/'scripts/qemu-smoke.sh'), '--prepare',
+        '--real-macho-diag', str(w/'real.kernel'), digest, '--real-fat-diag',
+        str(w/'real.kernel'), digest, str(w/'real.kernel'), str(w/'fki.ko'), str(w/'xnu.ko')],
+        capture_output=True, text=True)
+    assert result.returncode == 2 and 'Usage:' in result.stderr
+    # The embedded packer cannot select dedicated fixtures for a synthetic world.
     def transport_pack(world, gen):
         return subprocess.run([sys.executable, '-c', packer, str(w), str(w/'fki.ko'),
             str(w/'xnu.ko'), world, str(w/'real.kernel'), digest,
-            '0', 'none', 'transport', str(generator),str(gen), str(fat_generator)], capture_output=True, text=True)
+            '0', 'none', 'transport', str(generator),str(gen), str(fat_generator), str(macho_generator)], capture_output=True, text=True)
     for world in ('return', 'none', 'abort'):
         refused = transport_pack(world, storage_generator)
         assert refused.returncode != 0 and 'requires a real development kernel' in refused.stderr
@@ -159,7 +186,7 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
     def fat_pack(world, gen, private='0', invalid='none'):
         return subprocess.run([sys.executable, '-c', packer, str(w), str(w/'fki.ko'),
             str(w/'xnu.ko'), world, str(w/'real.kernel'), digest,
-            private, invalid, 'fatdiag', str(generator), str(storage_generator), str(gen)],
+            private, invalid, 'fatdiag', str(generator), str(storage_generator), str(gen), str(macho_generator)],
             capture_output=True, text=True)
     for world, private, invalid in (('return','0','none'),('none','0','none'),
                                     ('abort','0','none'),('real','1','none'),('real','0','disk')):
@@ -169,5 +196,20 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
     bad_fat.write_text('def generate(): return b"X" * 16777216\n')
     refused = fat_pack('real', bad_fat)
     assert refused.returncode != 0 and 'SHA256 mismatch' in refused.stderr
+
+    def macho_pack(world, gen, private='0', invalid='none'):
+        return subprocess.run([sys.executable, '-c', packer, str(w), str(w/'fki.ko'),
+            str(w/'xnu.ko'), world, str(w/'real.kernel'), digest,
+            private, invalid, 'machodiag', str(generator), str(storage_generator),
+            str(fat_generator), str(gen)], capture_output=True, text=True)
+    for world, private, invalid in (('return','0','none'),('none','0','none'),
+                                    ('abort','0','none'),('real','1','none'),
+                                    ('real','0','disk')):
+        refused = macho_pack(world, macho_generator, private, invalid)
+        assert refused.returncode != 0 and 'requires a real development kernel' in refused.stderr
+    # Old genuine FAT diagnostic image and same-size junk are both invalid.
+    for gen in (fat_generator, bad_fat):
+        refused = macho_pack('real', gen)
+        assert refused.returncode != 0 and 'SHA256 mismatch' in refused.stderr
 
 print('PASS: actual CPIO packer, unchanged diskless entry set, opt-in exact generated read-only fixtures and no host disk file')

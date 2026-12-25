@@ -9,6 +9,12 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/mount.h>
+#ifdef SMOKE_SYSCALL_MSRS
+#include <stdint.h>
+#include <linux/major.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#endif
 #include <sys/reboot.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -116,12 +122,17 @@ static void run_real(void)
     int smoke_exec = access("/xnulinux-smoke-exec-ramdisk", R_OK) == 0;
     int smoke_storage = access("/xnulinux-smoke-storage-transport", R_OK) == 0;
     int smoke_fat_diag = access("/xnulinux-smoke-fat-diag", R_OK) == 0;
-    if (smoke_disk + smoke_exec + smoke_storage + smoke_fat_diag > 1) end_guest(0);
+    int smoke_macho_diag = access("/xnulinux-smoke-macho-diag", R_OK) == 0;
+    if (smoke_disk + smoke_exec + smoke_storage + smoke_fat_diag + smoke_macho_diag > 1) end_guest(0);
     if (smoke_disk) puts("XNUSMOKE:REAL_DISK_FIXTURE_BEGIN");
     if (smoke_exec) puts("XNUSMOKE:REAL_EXEC_FIXTURE_BEGIN");
     if (smoke_storage) puts("XNUSMOKE:REAL_STORAGE_FIXTURE_BEGIN");
     if (smoke_fat_diag) puts("XNUSMOKE:REAL_FAT_DIAG_BEGIN");
-    int err = load("/xnu_x86.ko", smoke_fat_diag ?
+    if (smoke_macho_diag) puts("XNUSMOKE:REAL_MACHO_DIAG_BEGIN");
+    int err = load("/xnu_x86.ko", smoke_macho_diag ?
+                   "image=xnulinux-hosted-machodiag.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
+                   "kprintf_probe=0 allow_unhosted=0 smoke_macho_diag=1 "
+                   "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-macho-diag\"" : smoke_fat_diag ?
                    "image=xnulinux-hosted-fatdiag.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
                    "kprintf_probe=0 allow_unhosted=0 smoke_fat_diag=1 "
                    "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-fat-diag\"" : smoke_storage ?
@@ -148,6 +159,21 @@ static void run_real(void)
     for (;;) pause();
 }
 
+#ifdef SMOKE_SYSCALL_MSRS
+/* Linux's MSR device is opened read-only inside the disposable VM. */
+static int snapshot_syscall_msrs(int fd, uint64_t values[7])
+{
+    static const off_t msrs[] = {
+        0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084, 0x174, 0x175, 0x176,
+    };
+    for (size_t i = 0; i < sizeof(msrs) / sizeof(*msrs); ++i) {
+        if (pread(fd, &values[i], sizeof(values[i]), msrs[i]) != sizeof(values[i]))
+            return -1;
+    }
+    return 0;
+}
+#endif
+
 int main(void)
 {
     if (getpid() != 1 || access("/xnulinux-smoke-initramfs", R_OK) != 0)
@@ -161,7 +187,8 @@ int main(void)
     }
     int real = access("/xnulinux-smoke-real", R_OK) == 0;
     if (!real && (access("/xnulinux-smoke-storage-transport", R_OK) == 0 ||
-                  access("/xnulinux-smoke-fat-diag", R_OK) == 0)) end_guest(0);
+                  access("/xnulinux-smoke-fat-diag", R_OK) == 0 ||
+                  access("/xnulinux-smoke-macho-diag", R_OK) == 0)) end_guest(0);
     if (real && pin_cpu(0) < 0) { perror("pin guest loader"); end_guest(0); }
     int err = load("/fki_x86.ko", "");
     if (err || access("/proc/fki_x86_live", R_OK) != 0) {
@@ -213,6 +240,20 @@ int main(void)
         puts("XNUSMOKE:WORLD_BEGIN");
         if (private_stack) puts("XNUSMOKE:PRIVATE_STACK_BEGIN");
         if (disk_test) puts("XNUSMOKE:DISK_TEST_BEGIN");
+#ifdef SMOKE_SYSCALL_MSRS
+        const char *msr_path = "/dev/xnulinux-smoke-msr0";
+        if (!return_expected || !private_stack || pin_cpu(0) ||
+            mknod(msr_path, S_IFCHR | 0600, makedev(MSR_MAJOR, 0))) {
+            perror("prepare guest Linux MSR device");
+            end_guest(0);
+        }
+        int msr_fd = open(msr_path, O_RDONLY | O_CLOEXEC);
+        uint64_t msr_before[7], msr_after[7];
+        if (msr_fd < 0 || snapshot_syscall_msrs(msr_fd, msr_before)) {
+            perror("read guest Linux MSRs before switching");
+            end_guest(0);
+        }
+#endif
         err = load("/xnu_x86.ko", disk_present ?
                    "image=xnulinux-smoke-world.kernel ram_mb=128 kprintf_probe=0 smoke_ramdisk=1" :
                    "image=xnulinux-smoke-world.kernel ram_mb=128 kprintf_probe=0");
@@ -222,6 +263,14 @@ int main(void)
             printf("XNUSMOKE:WORLD_LOAD_FAILED errno=%d present=%d\n", err, present);
             end_guest(0);
         }
+#ifdef SMOKE_SYSCALL_MSRS
+        if (snapshot_syscall_msrs(msr_fd, msr_after) ||
+            memcmp(msr_before, msr_after, sizeof(msr_before)) || close(msr_fd)) {
+            puts("XNUSMOKE:LINUX_MSR_RESTORE_FAILED");
+            end_guest(0);
+        }
+        puts("XNUSMOKE:LINUX_MSR_RESTORED");
+#endif
         puts(abort_expected ? "XNUSMOKE:WORLD_ABORT_ECANCELED" :
                              "XNUSMOKE:WORLD_RETURN_OK");
         /* Logger is asynchronous. Require completed world/cooperative
@@ -244,6 +293,9 @@ int main(void)
                 if (private_stack)
                     ready = ready && strstr(trace, "site tag done a1=0x585300\n") &&
                             strstr(trace, "site tag done a1=0x585303\n");
+#ifdef SMOKE_SYSCALL_MSRS
+                ready = ready && strstr(trace, "site tag done a1=0x58530c\n");
+#endif
                 if (disk_test)
                     ready = ready && strstr(trace, "site tag done a1=0x58530b\n");
                 if (invalid_count)

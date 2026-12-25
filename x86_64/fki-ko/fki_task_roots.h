@@ -125,7 +125,7 @@ xnu_tr_layout_check(const struct xnu_kernel_tables_snapshot *l,
     unsigned int i, j;
     if (!xnu_kernel_tables_layout_valid(l) ||
         l->smoke_exec_ramdisk != 1 || l->smoke_ramdisk || l->smoke_storage_transport ||
-        l->smoke_fat_diag ||
+        l->smoke_fat_diag || l->smoke_macho_diag ||
         !arena_va || l->arena_va != arena_va ||
         ((uintptr_t)arena_va & (XNU_TR_PAGE - 1)) ||
         ((l->arena_pa | l->arena_size) & (XNU_TR_ALIGN - 1)) ||

@@ -118,6 +118,26 @@ smoke_entry:
 	xorl %edx, %edx
 	call *hook(%rip)
 	CHECK_COOPERATIVE_RETURN
+#ifdef SMOKE_SYSCALL_MSRS
+	call .Lwrite_syscall_msrs
+	call .Lcheck_syscall_msrs
+	movl $810, %edi
+	movl $1000000, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	call .Lcheck_syscall_msrs
+	movl $811, %edi
+	movl $1, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+	CHECK_COOPERATIVE_RETURN
+	call .Lcheck_syscall_msrs
+	movl $1001, %edi
+	movl $0x58530c, %esi
+	xorl %edx, %edx
+	call *hook(%rip)
+#endif
 	/* Exercise both actual CR0.TS states across world entry/leave,
 	 * while restoring the exact original guest CR0. No FPU instruction
 	 * executes while TS=1; the host must manage TS around its own XSAVE. */
@@ -520,6 +540,47 @@ smoke_entry:
 	xorl %edx, %edx
 	call *hook(%rip)
 	ud2
+#endif
+#ifdef SMOKE_SYSCALL_MSRS
+/* Exercise only the register file. The entry targets point to the
+ * fixture's fail-stop trap, and SYSCALL/SYSENTER are never executed. */
+.Lwrite_syscall_msrs:
+	leaq .Lsyscall_msrs(%rip), %r8
+	leaq .Lsyscall_msrs_end(%rip), %r9
+1:
+	movl 0(%r8), %ecx
+	movl 4(%r8), %eax
+	movl 8(%r8), %edx
+	wrmsr
+	addq $12, %r8
+	cmpq %r9, %r8
+	jne 1b
+	ret
+
+.Lcheck_syscall_msrs:
+	leaq .Lsyscall_msrs(%rip), %r8
+	leaq .Lsyscall_msrs_end(%rip), %r9
+1:
+	movl 0(%r8), %ecx
+	rdmsr
+	cmpl 4(%r8), %eax
+	jne failed
+	cmpl 8(%r8), %edx
+	jne failed
+	addq $12, %r8
+	cmpq %r9, %r8
+	jne 1b
+	ret
+
+.Lsyscall_msrs:
+	.long 0xc0000081, 0, 0x001b0008
+	.long 0xc0000082, 0x00200fe0, 0xffffff80
+	.long 0xc0000083, 0x00200fe0, 0xffffff80
+	.long 0xc0000084, 0x00044700, 0
+	.long 0x174, 8, 0
+	.long 0x175, 0x001fefe0, 0xffffff80
+	.long 0x176, 0x00200fe0, 0xffffff80
+.Lsyscall_msrs_end:
 #endif
 failed:
 	movl $999, %edi

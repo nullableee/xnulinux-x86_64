@@ -1,0 +1,482 @@
+diff --git a/config/MASTER b/config/MASTER
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -113,6 +113,7 @@
+ #
+ options		MOCKFS		# Boot from an executable	# <mockfs>
+ options		XNUFATDIAG	# Bounded diagnostic FAT16 root	# <xnufatdiag>
++options		XNUMACHODIAG	# Original inert object metadata diagnostic	# <xnumachodiag>
+ options		FIFO		# fifo support			# <fifo>
+ options		FDESC		# fdesc_fs support		# <fdesc>
+ options		DEVFS		# devfs support			# <devfs>
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -963,9 +963,15 @@
+ 			break;
+ 		}
+ #if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++#if XNUMACHODIAG
++		if (linux64_hook) {
++			panic("xnumachodiag: native root mount failed %d", err);
++		}
++#else
+ 		if (linux64_hook && PE_parse_boot_argn("linux64-smoke-fat-diag", NULL, 0)) {
+ 			panic("xnufatdiag: native root mount failed %d", err);
+ 		}
++#endif
+ #endif
+ 		rootdevice[0] = '\0';
+ #if CONFIG_NETBOOT
+@@ -1037,12 +1043,21 @@
+ 	}
+ 
+ #if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++#if XNUMACHODIAG
++	/* Same native root checks above. The dedicated metadata image can
++	 * never proceed to imageboot, devfs, exec or PID1 on this host. */
++	if (linux64_hook) {
++		extern void xnumachodiag_probe_root(void) __attribute__((noreturn));
++		xnumachodiag_probe_root();
++	}
++#else
+ 	/* Native root lifecycle and its policy checks above are unchanged.
+ 	 * The diagnostic must terminate here, before imageboot, devfs or PID1. */
+ 	if (linux64_hook && PE_parse_boot_argn("linux64-smoke-fat-diag", NULL, 0)) {
+ 		extern void xnufatdiag_probe_root(void) __attribute__((noreturn));
+ 		xnufatdiag_probe_root();
+ 	}
++#endif
+ #endif
+ 
+ #if CONFIG_NETBOOT
+diff --git a/bsd/miscfs/xnufatdiag/xnufatdiag.c b/bsd/miscfs/xnufatdiag/xnufatdiag.c
+--- a/bsd/miscfs/xnufatdiag/xnufatdiag.c
++++ b/bsd/miscfs/xnufatdiag/xnufatdiag.c
+@@ -2,6 +2,9 @@
+ /* Original, isolated FAT16 diagnostic root for an immutable test fixture.
+  * Not Apple msdosfs, a general filesystem driver, or an executable root.
+  */
++#if XNUMACHODIAG && (!XNUFATDIAG || !DEVELOPMENT || !defined(__x86_64__))
++#error XNUMACHODIAG requires the dedicated x86_64 DEVELOPMENT FAT diagnostic configuration
++#endif
+ #if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
+ #include <kern/debug.h>
+ #include <kern/locks.h>
+@@ -31,7 +34,15 @@
+ #include "fat16-readonly-parser.c"
+ 
+ #define FATDIAG_SIZE (16ULL * 1024 * 1024)
++#if XNUMACHODIAG
++#include <libkern/kernel_mach_header.h>
++#include "macho-data-validate.h"
++#define FATDIAG_SENTINEL_SIZE XNU_MACHO_DATA_OBJECT_BYTES
++#define FATDIAG_SENTINEL_NAME "MACHODAT.OBJ"
++#else
+ #define FATDIAG_SENTINEL_SIZE 49u
++#define FATDIAG_SENTINEL_NAME "SENTINEL.TXT"
++#endif
+ #define FATDIAG_FLAGS (MNT_RDONLY | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV | MNT_LOCAL | MNT_ROOTFS)
+ #define FATDIAG_FSTYPE 24u
+ 
+@@ -57,6 +68,44 @@
+ };
+ 
+ /* Witness observations only. Never used to authorize anything. */
++#if XNUMACHODIAG
++volatile uint32_t linux64_smoke_macho_diag_verified = 0;
++volatile uint64_t linux64_smoke_macho_diag_mount = 0;
++volatile uint64_t linux64_smoke_macho_diag_rootvnode = 0;
++volatile uint64_t linux64_smoke_macho_diag_devvp = 0;
++volatile uint64_t linux64_smoke_macho_diag_filevnode = 0;
++volatile uint32_t linux64_smoke_macho_diag_mount_flags = 0;
++volatile uint32_t linux64_smoke_macho_diag_rootdev = 0;
++volatile uint32_t linux64_smoke_macho_diag_fstype = 0;
++volatile uint32_t linux64_smoke_macho_diag_file_vtype = 0;
++volatile uint32_t linux64_smoke_macho_diag_root_vtype = 0;
++volatile uint32_t linux64_smoke_macho_diag_file_mode = 0;
++volatile uint64_t linux64_smoke_macho_diag_filesize = 0;
++volatile uint32_t linux64_smoke_macho_diag_header_bytes = 0;
++volatile uint32_t linux64_smoke_macho_diag_payload_bytes = 0;
++volatile uint32_t linux64_smoke_macho_diag_header_resid = 0;
++volatile uint32_t linux64_smoke_macho_diag_payload_resid = 0;
++volatile uint32_t linux64_smoke_macho_diag_eof_resid = 0;
++volatile uint32_t linux64_smoke_macho_diag_missing_errno = 0;
++volatile uint32_t linux64_smoke_macho_diag_close_errno = 0;
++volatile uint32_t linux64_smoke_macho_diag_noexec_errno = 0;
++volatile uint32_t linux64_smoke_macho_diag_block_size = 0;
++volatile uint64_t linux64_smoke_macho_diag_block_count = 0;
++volatile uint32_t linux64_smoke_macho_diag_writable = 0;
++volatile uint32_t linux64_smoke_macho_diag_filetype = 0;
++volatile uint32_t linux64_smoke_macho_diag_cputype = 0;
++volatile uint32_t linux64_smoke_macho_diag_cpusubtype = 0;
++volatile uint32_t linux64_smoke_macho_diag_ncmds = 0;
++volatile uint32_t linux64_smoke_macho_diag_sizeofcmds = 0;
++volatile uint32_t linux64_smoke_macho_diag_command_offset = 0;
++volatile uint32_t linux64_smoke_macho_diag_section_header_offset = 0;
++volatile uint32_t linux64_smoke_macho_diag_section_offset = 0;
++volatile uint64_t linux64_smoke_macho_diag_section_size = 0;
++volatile uint32_t linux64_smoke_macho_diag_section_flags = 0;
++volatile uint32_t linux64_smoke_macho_diag_segment_prot = 0;
++volatile uint8_t linux64_smoke_macho_diag_header[XNU_MACHO_DATA_HEADER_BYTES] __attribute__((aligned(8))) = {0};
++volatile uint8_t linux64_smoke_macho_diag_payload[XNU_MACHO_DATA_PAYLOAD_BYTES] __attribute__((aligned(8))) = {0};
++#else
+ volatile uint32_t linux64_smoke_fat_diag_verified = 0;
+ volatile uint64_t linux64_smoke_fat_diag_mount = 0;
+ volatile uint64_t linux64_smoke_fat_diag_rootvnode = 0;
+@@ -78,11 +127,25 @@
+ volatile uint64_t linux64_smoke_fat_diag_block_count = 0;
+ volatile uint32_t linux64_smoke_fat_diag_writable = 0;
+ volatile uint8_t linux64_smoke_fat_diag_content[56] __attribute__((aligned(8))) = {0};
++#endif
+ 
+ static bool
+ fatdiag_mode(void)
+ {
++#if XNUMACHODIAG
++	/* A dedicated diagnostic build cannot be used with an ordinary
++	 * hosted boot, a previous fixture mode, or a different boot line. */
++	if (linux64_hook && (!PE_parse_boot_argn("linux64-smoke-macho-diag", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-fat-diag", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-exec", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-storage-transport", NULL, 0))) {
++		panic("xnumachodiag: wrong dedicated mode");
++	}
++	return linux64_hook && PE_parse_boot_argn("linux64-smoke-macho-diag", NULL, 0);
++#else
+ 	return linux64_hook && PE_parse_boot_argn("linux64-smoke-fat-diag", NULL, 0);
++#endif
+ }
+ 
+ /* Ordinary native buffer-cache path; invalidate each buffer so the
+@@ -212,7 +275,7 @@
+ 	dm->mp = mp;
+ 	dm->meta = meta;
+ 	fatdiag_short_name(meta.name, dm->name);
+-	if (strcmp(dm->name, "SENTINEL.TXT") != 0) {
++	if (strcmp(dm->name, FATDIAG_SENTINEL_NAME) != 0) {
+ 		kfree_type(struct fatdiag_mount, dm);
+ 		panic("xnufatdiag: unexpected fixture name");
+ 	}
+@@ -222,9 +285,15 @@
+ 	dm->file.dm = dm;
+ 	vfs_setfsprivate(mp, dm);
+ 	vfs_getnewfsid(mp);
++#if XNUMACHODIAG
++	linux64_smoke_macho_diag_block_size = block_size;
++	linux64_smoke_macho_diag_block_count = block_count;
++	linux64_smoke_macho_diag_writable = writable;
++#else
+ 	linux64_smoke_fat_diag_block_size = block_size;
+ 	linux64_smoke_fat_diag_block_count = block_count;
+ 	linux64_smoke_fat_diag_writable = writable;
++#endif
+ 	return 0;
+ }
+ 
+@@ -330,7 +399,12 @@
+ 		return EINVAL;
+ 	}
+ 	uint64_t size = node->is_root ? 0 : node->dm->meta.size;
++#if XNUMACHODIAG
++	uint64_t cluster = node->dm->meta.sectors_per_cluster * DEV_BSIZE;
++	uint64_t alloc = node->is_root ? 0 : ((size + cluster - 1) / cluster) * cluster;
++#else
+ 	uint64_t alloc = node->is_root ? 0 : node->dm->meta.sectors_per_cluster * DEV_BSIZE;
++#endif
+ 	VATTR_RETURN(va, va_type, node->is_root ? VDIR : VREG);
+ 	VATTR_RETURN(va, va_mode, node->is_root ? 0555 : 0444);
+ 	VATTR_RETURN(va, va_uid, 0);
+@@ -434,6 +508,184 @@
+ 	.opv_desc_ops = fatdiag_vnode_entries,
+ };
+ 
++#if XNUMACHODIAG
++/* Debugger stop site. Even without a debugger the fixture never reaches
++ * user execution; normal root-auth policy is not overridden. */
++void xnumachodiag_probe_complete(void) __attribute__((noinline, noreturn));
++void
++xnumachodiag_probe_complete(void)
++{
++	panic("xnumachodiag: diagnostic complete; stop before PID1");
++}
++
++void xnumachodiag_probe_root(void) __attribute__((noreturn));
++void
++xnumachodiag_probe_root(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	struct nameidata nd = {};
++	struct vnode_attr va;
++	/* Native helpers only inspect this bounded metadata buffer. The
++	 * payload is a separate ordinary vnode read using the file offset. */
++	struct {
++		struct mach_header_64 mh;
++		struct segment_command_64 seg;
++		struct section_64 sect;
++	} header;
++	_Static_assert(sizeof(header) == XNU_MACHO_DATA_HEADER_BYTES, "native Mach-O header layout");
++	uint8_t payload[XNU_MACHO_DATA_PAYLOAD_BYTES], eof = 0xa5;
++	int error, header_resid = -1, payload_resid = -1, eof_resid = -1, close_error;
++	int mode = FREAD | O_NOFOLLOW_ANY;
++	mount_t mp = mountlist.tqh_first;
++	vnode_t rv = rootvnode, vp;
++	if (!fatdiag_mode() || mp == NULL || rv == NULLVP || rootvp == NULLVP ||
++	    vnode_mount(rv) != mp || !vnode_isdir(rv) || !vnode_isvroot(rv) ||
++	    kernproc == NULL || kernproc->p_fd.fd_cdir != rv ||
++	    mp->mnt_vtable == NULL || mp->mnt_vtable->vfc_typenum != FATDIAG_FSTYPE ||
++	    strcmp(mp->mnt_vtable->vfc_name, "xnufatdiag") != 0 ||
++	    strcmp(mp->mnt_vfsstat.f_fstypename, "xnufatdiag") != 0 ||
++	    (vfs_flags(mp) & FATDIAG_FLAGS) != FATDIAG_FLAGS ||
++	    mp->mnt_devvp != rootvp || vnode_specrdev(rootvp) != rootdev ||
++	    !mdev_smoke_exec_device(rootdev, FATDIAG_SIZE) || vfs_fsprivate(mp) == NULL) {
++		panic("xnumachodiag: installed native root mismatch");
++	}
++	/* Ordinary lookup/open authorization, then the native vnode read
++	 * wrapper including MAC hooks. No IO_NOAUTH or direct vnode shortcut. */
++	NDINIT(&nd, LOOKUP, OP_OPEN, USEDVP | NOCROSSMOUNT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T(FATDIAG_SENTINEL_NAME), ctx);
++	nd.ni_dvp = rv;
++	nd.ni_rootdir = rv;
++	nd.ni_flag = NAMEI_ROOTDIR;
++	VATTR_INIT(&va);
++	error = vn_open_auth(&nd, &mode, &va, NULLVP);
++	if (error) {
++		panic("xnumachodiag: native open failed %d", error);
++	}
++	vp = nd.ni_vp;
++	if (vp == NULLVP || vnode_mount(vp) != mp || !vnode_isreg(vp)) {
++		panic("xnumachodiag: native file vnode mismatch");
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_data_size);
++	VATTR_WANTED(&va, va_type);
++#if CONFIG_MACF
++	error = mac_vnode_check_stat(ctx, NOCRED, vp);
++	if (error) {
++		panic("xnumachodiag: native stat MAC denied %d", error);
++	}
++#endif
++	error = vnode_authorize(vp, NULLVP, KAUTH_VNODE_READ_ATTRIBUTES | KAUTH_VNODE_READ_SECURITY, ctx);
++	if (error || vnode_getattr(vp, &va, ctx) ||
++	    !VATTR_IS_SUPPORTED(&va, va_mode) || !VATTR_IS_SUPPORTED(&va, va_type) ||
++	    !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_mode != 0444 ||
++	    va.va_type != VREG || va.va_data_size != FATDIAG_SENTINEL_SIZE) {
++		panic("xnumachodiag: native attributes rejected");
++	}
++	/* Negative permission query only. No exec activation, loader or
++	 * signing verdict is attempted. Stock KAUTH denies regular-file
++	 * execution on the actual native NOEXEC mount. */
++	error = vnode_authorize(vp, NULLVP, KAUTH_VNODE_EXECUTE, ctx);
++	if (error != EACCES) {
++		panic("xnumachodiag: native noexec authorization not denied (%d)", error);
++	}
++	linux64_smoke_macho_diag_noexec_errno = error;
++
++	memset(&header, 0xa5, sizeof(header));
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)&header, sizeof(header), 0,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &header_resid, kernproc);
++	if (error || header_resid != 0 || !xnu_macho_data_validate_header(
++	    (const uint8_t *)&header, sizeof(header), va.va_data_size)) {
++		panic("xnumachodiag: malformed original Mach-O metadata");
++	}
++	/* The unmodified libkern helper routines have no buffer lengths.
++	 * Call them only after the exhaustive fixed-shape bounds check above.
++	 * Never interpret the object's vmaddr/addr as in-memory pointers. */
++	kernel_segment_command_t *seg = getcommandfromheader(&header.mh, LC_SEGMENT_64);
++	if (seg != &header.seg) {
++		panic("xnumachodiag: unexpected native load-command identity");
++	}
++	kernel_section_t *sect = getsectbynamefromheader(&header.mh, "__DATA", "__const");
++	if (sect != &header.sect) {
++		panic("xnumachodiag: unexpected native section identity");
++	}
++	uint32_t off = getsectoffsetfromheader(&header.mh, "__DATA", "__const");
++	if (off != sect->offset || off != sizeof(header) ||
++	    sect->size != sizeof(payload) || off > va.va_data_size ||
++	    sect->size > va.va_data_size - off) {
++		panic("xnumachodiag: native offset/size outside file");
++	}
++	if (getcommandfromheader(&header.mh, LC_MAIN) != NULL ||
++	    getsectbynamefromheader(&header.mh, "__DATA", "__missing") != NULL) {
++		panic("xnumachodiag: unexpected absent metadata lookup result");
++	}
++	memset(payload, 0xa5, sizeof(payload));
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)payload, (int)sect->size, (off_t)off,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &payload_resid, kernproc);
++	if (error || payload_resid != 0 || !xnu_macho_data_validate_payload(payload, sizeof(payload))) {
++		panic("xnumachodiag: native section data read failed");
++	}
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)&eof, 1, (off_t)va.va_data_size,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &eof_resid, kernproc);
++	if (error || eof_resid != 1 || eof != 0xa5) {
++		panic("xnumachodiag: native EOF failed");
++	}
++	struct nameidata missing = {};
++	NDINIT(&missing, LOOKUP, OP_LOOKUP, USEDVP | NOCROSSMOUNT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T("MISSING.TXT"), ctx);
++	missing.ni_dvp = rv;
++	missing.ni_rootdir = rv;
++	missing.ni_flag = NAMEI_ROOTDIR;
++	error = namei(&missing);
++	nameidone(&missing);
++	if (error != ENOENT || missing.ni_vp != NULLVP) {
++		panic("xnumachodiag: missing path did not fail natively");
++	}
++	linux64_smoke_macho_diag_missing_errno = error;
++	/* Drop the ordinary open usecount, hold only the existing iocount
++	 * until terminal observation. This path cannot return to production. */
++	close_error = vn_close(vp, mode, ctx);
++	if (close_error) {
++		panic("xnumachodiag: native close failed %d", close_error);
++	}
++	linux64_smoke_macho_diag_close_errno = close_error;
++	linux64_smoke_macho_diag_mount = (uintptr_t)mp;
++	linux64_smoke_macho_diag_rootvnode = (uintptr_t)rv;
++	linux64_smoke_macho_diag_devvp = (uintptr_t)rootvp;
++	linux64_smoke_macho_diag_filevnode = (uintptr_t)vp;
++	linux64_smoke_macho_diag_mount_flags = (uint32_t)vfs_flags(mp);
++	linux64_smoke_macho_diag_rootdev = (uint32_t)rootdev;
++	linux64_smoke_macho_diag_fstype = (uint32_t)mp->mnt_vtable->vfc_typenum;
++	linux64_smoke_macho_diag_file_vtype = (uint32_t)vnode_vtype(vp);
++	linux64_smoke_macho_diag_root_vtype = (uint32_t)vnode_vtype(rv);
++	linux64_smoke_macho_diag_file_mode = va.va_mode;
++	linux64_smoke_macho_diag_filesize = va.va_data_size;
++	linux64_smoke_macho_diag_header_bytes = sizeof(header) - (uint32_t)header_resid;
++	linux64_smoke_macho_diag_payload_bytes = sizeof(payload) - (uint32_t)payload_resid;
++	linux64_smoke_macho_diag_header_resid = header_resid;
++	linux64_smoke_macho_diag_payload_resid = payload_resid;
++	linux64_smoke_macho_diag_eof_resid = eof_resid;
++	linux64_smoke_macho_diag_filetype = header.mh.filetype;
++	linux64_smoke_macho_diag_cputype = (uint32_t)header.mh.cputype;
++	linux64_smoke_macho_diag_cpusubtype = (uint32_t)header.mh.cpusubtype;
++	linux64_smoke_macho_diag_ncmds = header.mh.ncmds;
++	linux64_smoke_macho_diag_sizeofcmds = header.mh.sizeofcmds;
++	linux64_smoke_macho_diag_command_offset = (uint32_t)((const uint8_t *)seg - (const uint8_t *)&header);
++	linux64_smoke_macho_diag_section_header_offset = (uint32_t)((const uint8_t *)sect - (const uint8_t *)&header);
++	linux64_smoke_macho_diag_section_offset = off;
++	linux64_smoke_macho_diag_section_size = sect->size;
++	linux64_smoke_macho_diag_section_flags = sect->flags;
++	linux64_smoke_macho_diag_segment_prot = (uint32_t)seg->initprot;
++	for (unsigned i = 0; i < sizeof(header); ++i) {
++		linux64_smoke_macho_diag_header[i] = ((const uint8_t *)&header)[i];
++	}
++	for (unsigned i = 0; i < sizeof(payload); ++i) {
++		linux64_smoke_macho_diag_payload[i] = payload[i];
++	}
++	linux64_smoke_macho_diag_verified = 1;
++	xnumachodiag_probe_complete();
++}
++#else
+ /* Debugger stop site. Even without a debugger the fixture never reaches
+  * user execution; normal root-auth policy is not overridden. */
+ void xnufatdiag_probe_complete(void) __attribute__((noinline, noreturn));
+@@ -549,5 +801,7 @@
+ 	}
+ 	linux64_smoke_fat_diag_verified = 1;
+ 	xnufatdiag_probe_complete();
+ }
++#endif
++
+ #endif /* XNUFATDIAG && DEVELOPMENT && __x86_64__ */
+diff --git a/bsd/miscfs/xnufatdiag/macho-data-validate.h b/bsd/miscfs/xnufatdiag/macho-data-validate.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/miscfs/xnufatdiag/macho-data-validate.h
+@@ -0,0 +1,94 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#ifndef XNU_MACHO_DATA_VALIDATE_H
++#define XNU_MACHO_DATA_VALIDATE_H
++#include <stddef.h>
++#include <stdint.h>
++
++/* Strict independent validation of exactly one original data-only test
++ * object's bounded command table and payload. NOT a Mach-O loader, code
++ * signature check, general parser, or execution authorization. */
++#define XNU_MACHO_DATA_OBJECT_BYTES 1208u
++#define XNU_MACHO_DATA_HEADER_BYTES 184u
++#define XNU_MACHO_DATA_PAYLOAD_BYTES 1024u
++
++static inline uint32_t
++xnu_mdo_le32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline uint64_t
++xnu_mdo_le64(const uint8_t *p)
++{
++    return xnu_mdo_le32(p) | ((uint64_t)xnu_mdo_le32(p + 4) << 32);
++}
++
++static inline int
++xnu_mdo_padded_name(const uint8_t *p, const char *name, size_t length)
++{
++    if (length > 16) return 0;
++    for (size_t i = 0; i < 16; ++i) {
++        if (p[i] != (i < length ? (uint8_t)name[i] : 0)) return 0;
++    }
++    return 1;
++}
++
++static inline int
++xnu_macho_data_validate_header(const uint8_t *p, size_t available, uint64_t file_size)
++{
++    if (!p || available != XNU_MACHO_DATA_HEADER_BYTES || file_size != XNU_MACHO_DATA_OBJECT_BYTES)
++        return 0;
++    /* mach_header_64: native LE x86_64 MH_OBJECT, exactly one command,
++     * exact table size, no flags or reserved bits. The entire fixed
++     * command region is present before any following field is read. */
++    if (xnu_mdo_le32(p) != 0xfeedfacfu || xnu_mdo_le32(p+4) != 0x01000007u ||
++        xnu_mdo_le32(p+8) != 3 || xnu_mdo_le32(p+12) != 1 ||
++        xnu_mdo_le32(p+16) != 1 || xnu_mdo_le32(p+20) != 152 ||
++        xnu_mdo_le32(p+24) != 0 || xnu_mdo_le32(p+28) != 0)
++        return 0;
++    /* LC_SEGMENT_64: 72-byte command + precisely one 80-byte section,
++     * unnamed object segment, read-only (no exec/write), no flags. */
++    const uint8_t *sg = p + 32;
++    if (xnu_mdo_le32(sg) != 0x19 || xnu_mdo_le32(sg+4) != 152 ||
++        !xnu_mdo_padded_name(sg+8, "", 0) || xnu_mdo_le64(sg+24) != 0 ||
++        xnu_mdo_le64(sg+32) != XNU_MACHO_DATA_PAYLOAD_BYTES ||
++        xnu_mdo_le64(sg+40) != XNU_MACHO_DATA_HEADER_BYTES ||
++        xnu_mdo_le64(sg+48) != XNU_MACHO_DATA_PAYLOAD_BYTES ||
++        xnu_mdo_le32(sg+56) != 1 || xnu_mdo_le32(sg+60) != 1 ||
++        xnu_mdo_le32(sg+64) != 1 || xnu_mdo_le32(sg+68) != 0)
++        return 0;
++    /* The only section is S_REGULAR data, with no instruction, reloc,
++     * initializer or other flags, no relocation table, no reserved bits.
++     * Require the exact end-of-file range without overflow. */
++    const uint8_t *sc = sg + 72;
++    uint32_t off = xnu_mdo_le32(sc+48);
++    uint64_t size = xnu_mdo_le64(sc+40);
++    if (!xnu_mdo_padded_name(sc, "__const", 7) || !xnu_mdo_padded_name(sc+16, "__DATA", 6) ||
++        xnu_mdo_le64(sc+32) != 0 || size != XNU_MACHO_DATA_PAYLOAD_BYTES ||
++        off != XNU_MACHO_DATA_HEADER_BYTES || off > file_size || size != file_size - off ||
++        xnu_mdo_le32(sc+52) != 3 || xnu_mdo_le32(sc+56) != 0 || xnu_mdo_le32(sc+60) != 0 ||
++        xnu_mdo_le32(sc+64) != 0 || xnu_mdo_le32(sc+68) != 0 ||
++        xnu_mdo_le32(sc+72) != 0 || xnu_mdo_le32(sc+76) != 0)
++        return 0;
++    return 1;
++}
++
++static inline int
++xnu_macho_data_validate_payload(const uint8_t *p, size_t size)
++{
++    static const char a[] = "XNULinux original Mach-O data fixture.\n";
++    static const char b[] = "DATA-BOUNDARY-1\n";
++    static const char c[] = "DATA-BOUNDARY-2\n";
++    static const char d[] = "END-OF-DATA.\n";
++    if (!p || size != XNU_MACHO_DATA_PAYLOAD_BYTES) return 0;
++    for (size_t i = 0; i < size; ++i) {
++        uint8_t expected = 0;
++        if (i < sizeof(a)-1) expected = (uint8_t)a[i];
++        else if (i >= 328 && i-328 < sizeof(b)-1) expected = (uint8_t)b[i-328];
++        else if (i >= 840 && i-840 < sizeof(c)-1) expected = (uint8_t)c[i-840];
++        else if (i >= 1011 && i-1011 < sizeof(d)-1) expected = (uint8_t)d[i-1011];
++        if (p[i] != expected) return 0;
++    }
++    return 1;
++}
++#endif

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: APSL-2.0
-"""Bounded offline declared AMFI/Image4 dependencies of a local BootKC.
+"""Inventory local Intel BootKC dependencies and optionally check a SystemKC link.
 
 Read load-command metadata and one explicitly named prelink plist section.
 Do not read executable sections, resolve symbols, verify signatures or load
 anything. The report describes declarations, not ABI or runtime compatibility.
 """
 import argparse
+import base64
+import binascii
 import importlib.util
 import io
 import json
@@ -16,6 +18,7 @@ import re
 import stat
 import sys
 import xml.etree.ElementTree as ET
+from uuid import UUID
 
 SPEC = importlib.util.spec_from_file_location(
     "kc_inventory", Path(__file__).with_name("inventory-kc.py"))
@@ -80,7 +83,10 @@ def parse_plist(raw):
     if root.tag == "plist":
         check(len(root) == 1, "invalid plist root")
         root = root[0]
-    top = as_dict(root, "prelink plist")
+    return as_dict(root, "prelink plist")
+
+
+def bundle_entries(top):
     rows = top.get("_PrelinkInfoDictionary")
     check(rows is not None and rows.tag == "array" and 0 < len(rows) <= MAX_BUNDLES,
           "invalid or missing prelink info array")
@@ -144,7 +150,23 @@ def describe(entries, fileset_ids):
     return [report[k] for k in sorted(report)]
 
 
-def inventory(path):
+def prelink_uuid(top, key):
+    node = top.get(key)
+    if node is None:
+        return None
+    check(node.tag == "data" and not len(node) and not node.attrib and node.text,
+          f"{key}: expected base64 UUID data")
+    encoded = "".join(node.text.split())
+    check(len(encoded) == 24, f"{key}: expected 16 UUID bytes")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as err:
+        raise Error(f"{key}: invalid base64 UUID") from err
+    check(len(raw) == 16, f"{key}: expected 16 UUID bytes")
+    return str(UUID(bytes=raw))
+
+
+def read_metadata(path, kind):
     # Identical no-follow/regular-inode approach as inventory-kc.py. Use
     # one open descriptor for both metadata types and final stability check.
     checked = os.open(path, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -157,7 +179,8 @@ def inventory(path):
         r = KC.FileReader(fd)
         outer = KC.parse_header(r, 0, "collection")
         check(outer["file_type"] == KC.MH_FILESET and
-              outer["architecture"] == "x86_64", "expected x86_64 BootKC fileset")
+              outer["architecture"] == "x86_64" and outer["fileset_entries"],
+              f"expected nonempty x86_64 {kind} KC fileset")
         ids = set()
         intervals = [(0, KC.HEADER.size + outer["load_command_bytes"])]
         for row in sorted(outer["fileset_entries"], key=lambda e: e["header_file_offset"]):
@@ -168,7 +191,10 @@ def inventory(path):
             check(member["file_type"] != KC.MH_FILESET, "nested fileset unsupported")
             intervals.append((off, off + KC.HEADER.size + member["load_command_bytes"]))
             ids.add(ident)
-        check("com.apple.kernel" in ids, "missing boot kernel fileset member")
+        if kind == "boot":
+            check("com.apple.kernel" in ids, "missing boot kernel fileset member")
+        else:
+            check("com.apple.kernel" not in ids, "SystemKC unexpectedly contains the boot kernel")
         segs = [x for x in outer["segments"] if x["name"] == "__PRELINK_INFO"]
         check(len(segs) == 1, "missing or ambiguous prelink info segment")
         sects = [x for x in segs[0]["sections"] if x["name"] == "__info"]
@@ -182,38 +208,59 @@ def inventory(path):
                       for start, end in intervals), "prelink info overlaps Mach-O headers")
         raw = os.pread(fd, size, offset)
         check(len(raw) == size, "short prelink metadata read")
-        entries = parse_plist(raw)
-        closure = describe(entries, ids)
+        top = parse_plist(raw)
         r.verify_unchanged()
-        return {
-            "scope": "declared metadata only; no signature, ABI, symbol resolution or runtime validation",
+        return top, ids, {
             "architecture": outer["architecture"],
             "collection_uuid": outer["uuid"],
+            "prelink_kc_id": prelink_uuid(top, "_PrelinkKCID"),
             "fileset_entries": len(ids),
-            "prelink_bundle_entries": len(entries),
             "prelink_metadata_bytes": size,
             "load_command_bytes_read": r.command_bytes,
-            "roots": list(ROOTS),
-            "declared_closure_size": len(closure),
-            "declared_closure": closure,
-            "separately_named_coreentitlements_or_trustcache": sorted(
-                k for k in entries if any(s in k.lower() for s in ("coreentitlements", "trustcache"))),
-            "limitations": [
-                "Metadata-only IDs are not necessarily executable members.",
-                "Absence of separately named libraries does not prove absence of implementation.",
-                "Dependency version declarations and metadata presence do not prove compatibility.",
-            ],
         }
     finally:
         os.close(fd)
 
 
+def inventory(path, system_path=None):
+    top, ids, metadata = read_metadata(path, "boot")
+    entries = bundle_entries(top)
+    closure = describe(entries, ids)
+    report = {
+        "scope": "declared metadata only; no signature, ABI, symbol resolution or runtime validation",
+        **metadata,
+        "prelink_bundle_entries": len(entries),
+        "roots": list(ROOTS),
+        "declared_closure_size": len(closure),
+        "declared_closure": closure,
+        "separately_named_coreentitlements_or_trustcache": sorted(
+            k for k in entries if any(s in k.lower() for s in ("coreentitlements", "trustcache"))),
+        "limitations": [
+            "Metadata-only IDs are not necessarily executable members.",
+            "Absence of separately named libraries does not prove absence of implementation.",
+            "Dependency version declarations and metadata presence do not prove compatibility.",
+        ],
+    }
+    if system_path is not None:
+        system_top, _, system = read_metadata(system_path, "system")
+        check("_PageableKCID" not in system_top, "expected SystemKC, found an auxiliary KC link")
+        primary_id = metadata["prelink_kc_id"]
+        linked_id = prelink_uuid(system_top, "_BootKCID")
+        check(primary_id is not None, "BootKC is missing _PrelinkKCID")
+        check(linked_id is not None, "SystemKC is missing _BootKCID")
+        check(primary_id == linked_id,
+              f"SystemKC _BootKCID {linked_id} does not match BootKC _PrelinkKCID {primary_id}")
+        report["system_kc"] = {**system, "boot_kc_id": linked_id, "declared_boot_link_matches": True}
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", help="explicit local x86_64 BootKC regular file")
+    parser.add_argument("--system-kc", help="compare this local Intel SystemKC's _BootKCID")
     args = parser.parse_args()
     try:
-        print(json.dumps(inventory(args.file), ensure_ascii=True, indent=2))
+        print(json.dumps(inventory(args.file, args.system_kc), ensure_ascii=True, indent=2))
     except (Error, OSError, OverflowError, ET.ParseError) as err:
         parser.exit(2, f"KC dependency inventory: {err}\n")
 

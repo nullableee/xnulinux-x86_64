@@ -59,8 +59,9 @@ static char *image = "mock.kernel", *boot_line = "-v", *cmdline_copy;
 static int ram_mb = 128, nr_cpus = 1, allow_unhosted, kprintf_probe;
 static int conservative_boot = 1;
 static int smoke_ramdisk, smoke_exec_ramdisk, smoke_storage_transport, smoke_fat_diag;
+static int smoke_macho_diag;
 enum fat_declaration { FAT_ABSENT, FAT_VALID, FAT_BAD };
-static enum fat_declaration fat_decl;
+static enum fat_declaration fat_decl, macho_decl;
 enum storage_fault {
     STORAGE_OK, STORAGE_NO_WITNESS, STORAGE_UNALIGNED_WITNESS,
     STORAGE_OUT_OF_RANGE_WITNESS, STORAGE_NO_STOP, STORAGE_OUT_OF_RANGE_STOP,
@@ -225,6 +226,10 @@ u64_t macho_x86_sym(struct xnu_image_x86 *p, const char *name) {
     if (!strcmp(name, "_linux64_smoke_alt_root"))
         return storage_missing == STORAGE_ALTROOT ? VLOW + PAGE_SIZE : 0;
     return VLOW + PAGE_SIZE;
+}
+int macho_x86_macho_diag_layout(const struct xnu_image_x86 *p, int selected) {
+    assert(p == &img && blob_live && selected == smoke_macho_diag);
+    return selected ? (macho_decl == FAT_VALID && p->filetype == MH_EXECUTE) : macho_decl == FAT_ABSENT;
 }
 int macho_x86_fat_diag_layout(const struct xnu_image_x86 *p, int selected) {
     assert(p == &img && blob_live && selected == smoke_fat_diag);
@@ -487,6 +492,47 @@ int main(void) {
     for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
     test_stage(SUCCESS);
     smoke_fat_diag = 0; fat_decl = FAT_ABSENT;
+    image = old_image; boot_line = old_line;
+
+    /* Mach-O data has its own declaration, firmware alias and exact cmdline.
+     * Each negative case runs the real module-init path, but no real module. */
+    allocs = releases = arena_zeroes = args_copies = runs = 0;
+    char *macho_image = "xnulinux-hosted-machodiag.kernel";
+    char *macho_line = "-v mmio_uart=0 rd=md0 linux64-smoke-macho-diag";
+    image = macho_image;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs); check_empty();
+    image = old_image; boot_line = macho_line;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs); check_empty();
+    boot_line = old_line; macho_decl = FAT_VALID;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs); check_empty();
+    smoke_macho_diag = 1; image = macho_image;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs); check_empty();
+    image = old_image; boot_line = macho_line;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs); check_empty();
+    image = macho_image;
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-macho-diag extra";
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs); check_empty();
+    boot_line = macho_line;
+    int *other[] = { &smoke_ramdisk, &smoke_exec_ramdisk, &smoke_storage_transport, &smoke_fat_diag };
+    for (unsigned i = 0; i < ARRAY_SIZE(other); ++i) {
+        *other[i] = 1;
+        assert(xnu_x86_init() == -EINVAL && !allocs && !runs); check_empty();
+        *other[i] = 0;
+    }
+    macho_decl = FAT_ABSENT;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs); check_empty();
+    macho_decl = FAT_BAD;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs); check_empty();
+    macho_decl = FAT_VALID; fat_decl = FAT_VALID;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs); check_empty();
+    fat_decl = FAT_ABSENT; storage_missing = STORAGE_FILESET;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs); check_empty();
+    storage_missing = STORAGE_ALTROOT;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs); check_empty();
+    storage_missing = STORAGE_OK;
+    for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
+    test_stage(SUCCESS);
+    smoke_macho_diag = 0; macho_decl = FAT_ABSENT;
     image = old_image; boot_line = old_line;
     test_stage(SUCCESS);
     puts("PASS: actual loader init tears down original arena and all views/callbacks on staged faults and success");

@@ -44,7 +44,9 @@ smoke build only, using a private MASTER config copy. Default 0 keeps normal
 configuration. Runtime mounting requires the separate explicit smoke gate.
 XNU_LINUX_FAT_DIAG=1 selects a dedicated DEVELOPMENT-only xnufatdiag
 fixture kernel using the same private MOCKFS baseline plus XNUFATDIAG.
-Default 0 excludes all diagnostic registration and witness code.
+XNU_LINUX_MACHO_DIAG=1 selects the source-patched Mach-O data diagnostic
+using the same filesystem baseline plus XNUMACHODIAG. The FAT and Mach-O
+modes are mutually exclusive. Both default to 0.
 HELP
 }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
@@ -59,8 +61,12 @@ mockfs=${XNU_LINUX_MOCKFS:-0}
 [[ $mockfs == 0 || $mockfs == 1 ]] || fail 'XNU_LINUX_MOCKFS must be 0 or 1.'
 fat_diag=${XNU_LINUX_FAT_DIAG:-0}
 [[ $fat_diag == 0 || $fat_diag == 1 ]] || fail 'XNU_LINUX_FAT_DIAG must be 0 or 1.'
-# Keep the same known native baseline for the dedicated diagnostic build.
-[[ $fat_diag == 0 ]] || mockfs=1
+macho_diag=${XNU_LINUX_MACHO_DIAG:-0}
+[[ $macho_diag == 0 || $macho_diag == 1 ]] || fail 'XNU_LINUX_MACHO_DIAG must be 0 or 1.'
+[[ $fat_diag == 0 || $macho_diag == 0 ]] || fail 'Select only one dedicated diagnostic.'
+if [[ $fat_diag == 1 || $macho_diag == 1 ]]; then
+    mockfs=1
+fi
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 && $EUID != 0 ]] || fail 'Use an ordinary user on x86_64 Linux.'
 src=$(realpath -e -- "$1")
 build=$(realpath -m -- "$2")
@@ -124,6 +130,7 @@ if [[ $mockfs == 1 ]]; then
     mockfs_master="$run/mockfs-config"
     config_args=()
     [[ $fat_diag == 0 ]] || config_args+=(--fat-diag)
+    [[ $macho_diag == 0 ]] || config_args+=(--macho-diag)
     python3 "$here/linux/stage-mockfs-config.py" "$src/config" "$mockfs_master" "${config_args[@]}" > "$run/mockfs-config.json" \
         || fail 'Unable to stage private development filesystem configuration.'
 fi
@@ -213,7 +220,7 @@ export MIGCC="$run/bin/darwin-clang" MIGCOM="$migcom" SDKROOT="$sdk"
     "$target_cc" --version
     "$target_cxx" --version
     sha256sum "$src/config/MASTER.x86_64" "$src/osfmk/i386/i386_init.c" "$sdk/SDKSettings.json"
-    printf 'development_mockfs=%s\ndevelopment_fat_diag=%s\n' "$mockfs" "$fat_diag"
+    printf 'development_mockfs=%s\ndevelopment_fat_diag=%s\ndevelopment_macho_diag=%s\n' "$mockfs" "$fat_diag" "$macho_diag"
     if [[ -n $mockfs_master ]]; then
         sha256sum "$run/mockfs-config.json" "$mockfs_master/MASTER" "$mockfs_master/MASTER.x86_64"
     fi
@@ -549,14 +556,20 @@ done
 artifact=xnu-hosted.kernel
 if [[ $fat_diag == 1 ]]; then
     artifact=xnulinux-hosted-fatdiag.kernel
-    for sym in _linux64_smoke_fat_diag_verified _xnufatdiag_probe_complete; do
-        grep -q " $sym$" "$run/kernel-symbols.txt" || fail "Missing diagnostic symbol $sym"
-    done
-else
-    if grep -Eq ' (_linux64_smoke_fat_diag_verified|_xnufatdiag_probe_complete)$' "$run/kernel-symbols.txt"; then
-        fail 'Unexpected dedicated diagnostic code in normal kernel.'
-    fi
+elif [[ $macho_diag == 1 ]]; then
+    artifact=xnulinux-hosted-machodiag.kernel
 fi
+for declaration in \
+    "$fat_diag:_linux64_smoke_fat_diag_verified" "$fat_diag:_xnufatdiag_probe_complete" \
+    "$macho_diag:_linux64_smoke_macho_diag_verified" "$macho_diag:_xnumachodiag_probe_complete"; do
+    selected=${declaration%%:*}
+    sym=${declaration#*:}
+    if grep -q " $sym$" "$run/kernel-symbols.txt"; then
+        [[ $selected == 1 ]] || fail "Unexpected diagnostic symbol $sym in $artifact"
+    else
+        [[ $selected == 0 ]] || fail "Missing diagnostic symbol $sym in $artifact"
+    fi
+done
 cp -- "$kernel" "$run/$artifact"
 sha256sum "$run/$artifact" > "$run/$artifact.sha256"
 cat "$run/$artifact.sha256"

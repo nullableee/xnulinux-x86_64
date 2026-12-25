@@ -147,6 +147,7 @@ saved evidence, not fresh hardware runs. Additional tests passed:
 | Existing test | Verified scope (not Ring 3 execution) |
 | --- | --- |
 | `tests/test-task-root-dispatch.py` | 220 root registry checks and actual host dispatch bodies for kernel-table pin, descriptor readiness, register/unregister and mailbox acknowledgement; reject foreign/restricted/stale roots and deny user-entry notification in registered-root/storage fixtures. Guarded mock arena; not a native descendant user-page walk. |
+| `tests/test-fki-world-fpstate.py` | Assembled capture and reload of STAR, LSTAR, CSTAR, SFMASK and the three SYSENTER MSRs through the expected ABI fields. The host model checks different Linux and guest MSR values over repeated entries and after rejected transitions. See the QEMU round trip below for instruction-level evidence. |
 | `tests/test-world-run-cleanup.py` | Actual loader normal/abort result, XSAVE/CPU affinity and resource cleanup against mocks. |
 | `tests/world-stack.sh` | Actual world-stack assembly with mocked FKI/CR3 switch, stack exclusion, live guest CR3 preservation, rejection and normal/abort paths. Earlier separate synthetic QEMU private-stack runs also proved real kernel-world IDLE/PREEMPTED round trips, not CPL 3. |
 | `scripts/linux/test-hosted-ast-mask.py` | Actual 0041 AST assembly/hosted mask source with privileged CLI mocked; APIC slot, ABI alignment, immutable saved state, repeated dispatch. |
@@ -178,6 +179,26 @@ python3 -B x86_64/scripts/linux/test-commpage-alias.py "$XNU_SOURCE"
 They compile only small temporary, unprivileged host-mock executables;
 no guest image, live kernel module, proprietary executable, or VM is run.
 
+## Syscall register round trip in QEMU
+
+The opt-in `qemu-smoke.sh --world-syscall-msr` passed under QEMU TCG.
+The original synthetic CPL 0 payload wrote and read back STAR, LSTAR,
+CSTAR, SFMASK, SYSENTER_CS, SYSENTER_ESP and SYSENTER_EIP. It verified all
+seven values again after the real FKI `IDLE` and `PREEMPTED` round
+trips. The Linux init process, pinned to CPU 0, read the same seven
+registers through Linux's MSR device before the switch and after the
+normal return. They matched byte for byte. The kernel fixture unloaded and
+QEMU exited normally. This exercises the hardware register instructions as
+emulated by TCG. Native XNU syscall entry, dispatch and CPL 3 remain open.
+
+The test used 512 MiB of guest RAM and took 3.740 s. Peak service memory
+was 412.8 MiB, with zero swap. The Linux kernel was 7.3.9-arch1-1 with
+`CONFIG_X86_MSR=y`; the FKI and XNU modules were the same artifacts used
+in the [0044 Mach-O test](native-machodiag-evidence.md). The successful
+synthetic kernel and serial log SHA-256 values were respectively
+`24799cccedde36511a0d7f7a5337f390663492bfd862c8c716bf64dcaca953f8` and
+`85077e96accc8c67fe35d06daf7ccfcd7771aa0df40c21e0dd478e58fcb0e121`.
+
 ## Next legitimate milestones
 
 - Before any native user transition: establish a genuinely compatible
@@ -202,3 +223,75 @@ no guest image, live kernel module, proprietary executable, or VM is run.
   clean teardown. A notification/log alone is never sufficient.
 - Genuine macOS userland and launchd are separate later milestones, not
   implied by a synthetic or kernel-only test.
+
+## Additional source-only regression evidence
+
+The new host tests below passed without loading any real module or booting
+another VM. They complement the recorded QEMU runs, not replace them.
+
+- `bash x86_64/tests/test-task-root-descendants.sh`: the offline oracle
+  checked both registered roots of one synthetic low-half topology with
+  inert text/stack PFNs, and rejected 31 malformed, aliased, unowned,
+  permission-invalid or stale cases. It uses the real task-root registry
+  and bounded arena helpers with a fixture-specific descendant scan; the
+  leaf pages stay inaccessible to the process. This does not certify
+  arbitrary descendant mappings or a native XNU pmap.
+- `python3 -B x86_64/tests/test-task-root-dispatch.py`,
+  `python3 -B x86_64/tests/test-disk-bounce.py` and
+  `python3 -B x86_64/tests/test-loader-ram-cleanup.py` now independently
+  exercise the separate Mach-O data diagnostic opt-in alongside the
+  earlier modes. They check rejection of conflicting selections, alternate
+  and task roots, user entry, incorrect diagnostic declarations, malformed
+  reads and injected loader faults; the positive disk test checks exact
+  bytes from the pinned original read-only fixture and guarded bounds.
+- `python3 -B x86_64/tests/test-fki-world-fpstate.py`: 27 ordered normal,
+  re-entry or rejected transitions against mock hardware, plus disassembly
+  checks of the assembled capture/restore code for all seven syscall and
+  SYSENTER MSRs in their ABI slots. This is complementary source-only
+  evidence for the earlier synthetic hardware register round trip.
+- `bash x86_64/scripts/test-macho-fileset-metadata.sh`: 15 parse-only
+  checks of synthetic public-format fileset metadata, including exact
+  kernel-member selection and rejection of duplicate kernel declarations.
+  No copying, allocation, or stock kernel collection loading occurs.
+
+None of these checks establishes native CPL 3, native syscall ingress or
+return, AMFI registration, or authorization to execute macOS userland.
+
+### Native kernel-only stock turnstile-chain POST #15 (partial, 25 December)
+
+Reused the exact 0042 kernel and matching two modules plus the Linux bzimage
+listed for #12. A private profile selected only stock
+`xnu.ts_kernel_turnstile_chain_test` (`15_15`), with eight hardware targets
+and permanently armed BSD/user-return guards. Six direct intermediate
+observations were prepared for sleep, gate, and mixed chain priority and
+barrier completion. All eight synthetic parser/profile tests and exact
+four-artifact identity/table/instruction `--check` passed. The source
+manifest SHA-256 is
+`4936d7fb9f7852ad1055fd1f84bea2fc88f24fd8edadfc63c93dc66e7e98d070`.
+No native test/kernel or modules were changed.
+
+One actual isolated diskless TCG run reached `_kernel_do_post` and the
+first sleep-chain owner's native priority-read instruction
+`0xffffff800040439e` before its stock assertion. Direct observations
+identified six distinct kernel threads other than the bootstrap thread,
+base priorities 75/80/85/90/95/95, active owner promotion and schedule
+priority both 95, five other thread states `0x9` (waiting/not runnable),
+all five lower/earlier threads promoted to 95 and final thread promotion
+zero. The owner matched the actual CPU thread and native kernel task/map;
+barriers showed `synch_value=6`, `synch=5`, `test_done=0`. CS8 and raw
+IF0 were observed. At preflight initproc, rootvnode, AMFI and the task-root
+fixture flag were zero. Independent replay validated the captured native
+preflight and first-priority observations and host 210/844 kernel-root
+witness (`0xac8a000`); initial QMP block list was empty.
+
+The host resource watchdog interrupted the service immediately on physical
+memory PSI full avg10=0.18 (available memory 4,714,512 KiB). QEMU was paused
+and terminated cleanly with exit 0. Service runtime 6.460 s, peak memory
+615.7 MiB, swap 0. None of the sleep cleanup, gate, mixed, or terminal POST
+witnesses were reached; no retry was attempted. **INCOMPLETE, not a passed
+POST.** The result below records real sleep-chain priority propagation at
+that specific stop, not successful barrier cleanup, CPL3 or a syscall.
+Recorded result, serial, GDB SHA-256 respectively:
+`6ad132dd66e3c642c40fef1c4483418402afbcc9655a49d31c337c7ec8518ce2`,
+`69d4fc0fac772d8375048b9845d9fbc2e84b746ac1189bf61875fa843231b64f`,
+`c6c9ace7104437251c9e54f9ceaca0478fdb17135f285f4667ff206d11c9933b`.

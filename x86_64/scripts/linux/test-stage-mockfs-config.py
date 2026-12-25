@@ -64,6 +64,28 @@ class StageMockFS(unittest.TestCase):
             module.stage(self.src, self.dst, fat_diag=True)
         self.assertFalse(self.dst.exists())
 
+    def test_macho_diag_requires_both_options_and_is_private(self):
+        master = self.src / "MASTER"
+        master.write_bytes(master.read_bytes() + b"options XNUFATDIAG # <xnufatdiag>\n")
+        with self.assertRaisesRegex(ValueError, "XNUMACHODIAG"):
+            module.stage(self.src, self.dst, macho_diag=True)
+        master.write_bytes(master.read_bytes() + b"options XNUMACHODIAG # <xnumachodiag>\n")
+        with self.assertRaisesRegex(ValueError, "only one"):
+            module.stage(self.src, self.dst, fat_diag=True, macho_diag=True)
+        x86 = self.src / "MASTER.x86_64"
+        original = x86.read_bytes()
+        module.stage(self.src, self.dst, macho_diag=True)
+        self.assertEqual((self.dst / x86.name).read_bytes(), original.replace(
+            b"config_iocount_trace ]", b"config_iocount_trace mockfs xnufatdiag xnumachodiag ]"))
+        self.assertEqual(x86.read_bytes(), original)
+        fat = self.dst.with_name("fat")
+        module.stage(self.src, fat, fat_diag=True)
+        self.assertNotIn(b"xnumachodiag", (fat / x86.name).read_bytes())
+        x86.write_bytes(original.replace(
+            b"config_iocount_trace ]", b"config_iocount_trace xnumachodiag ]"))
+        with self.assertRaisesRegex(ValueError, "FILESYS_DEV"):
+            module.stage(self.src, self.dst.with_name("other"), macho_diag=True)
+
     def test_reject_ambiguous_or_already_enabled(self):
         p = self.src / "MASTER.x86_64"
         orig = p.read_bytes()

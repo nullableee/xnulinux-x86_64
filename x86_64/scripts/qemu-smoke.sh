@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256 | --real-exec-ramdisk HOSTED_KERNEL SHA256 | --real-storage-transport HOSTED_KERNEL SHA256 | --real-fat-diag HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-syscall-msr | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256 | --real-exec-ramdisk HOSTED_KERNEL SHA256 | --real-storage-transport HOSTED_KERNEL SHA256 | --real-fat-diag HOSTED_KERNEL SHA256 | --real-macho-diag HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
 By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
@@ -22,6 +22,9 @@ SITE_TAG upcalls, scalar LOG_WORD/flush and foreign abort, no XNU code).
 the fixture onto an XNU-only high virtual stack, verify CR3, stack pointer,
 canaries, registers and multiple completed hooks, then test abort / return.
 These modes retain QEMU exception diagnostics for negative reproduction.
+--world-syscall-msr uses the private-stack normal-return fixture to exercise
+seven real syscall/SYSENTER MSRs through the cooperative round trip. It
+requires CONFIG_X86_MSR=y in the disposable Linux kernel and uses 512 MiB.
 Synthetic modes cover bounded RANDOM/WALLCLOCK replies and genuine AES KATs.
 --world-rng-invalid / --world-clock-invalid / --world-aes-invalid run the private-stack variant
 then issue one malformed request and require a clean ECANCELED abort.
@@ -57,6 +60,12 @@ Requires --check or --prepare; only the staged hardware-breakpoint controller
 may run the dedicated kernel alias, stopping at _xnufatdiag_probe_complete
 before PID1 or user execution. This is not Apple msdosfs or a macOS root.
 No external image, host disk, host mount, network or proprietary files.
+--real-macho-diag prepares ONLY the separate original 16 MiB inert FAT16
+volume with one non-executable 1,208-byte x86_64 MH_OBJECT data file. This
+uses an opt-in source-built xnufatdiag metadata/read diagnostic, no Apple
+userland, executable sections, host media or filesystem mounting on the host.
+Requires --check or --prepare only; the independently reviewed staged
+controller must stop the dedicated kernel before PID1 or user execution.
 Serial output and test artifacts are in a fresh private directory under TMPDIR.
 HELP
 }
@@ -65,6 +74,7 @@ mode=run
 case "${1:-}" in --check) mode=check; shift;; --prepare) mode=prepare; shift;; esac
 world=none
 private_stack=0
+syscall_msr=0
 invalid_bounce=none
 disk_test=none
 firmware=
@@ -72,17 +82,19 @@ expected=
 case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shift;;
     --world-private-stack) world=abort; private_stack=1; shift;;
     --world-private-stack-return) world=return; private_stack=1; shift;;
+    --world-syscall-msr) world=return; private_stack=1; syscall_msr=1; shift;;
     --world-rng-invalid) world=abort; private_stack=1; invalid_bounce=rng; shift;;
     --world-clock-invalid) world=abort; private_stack=1; invalid_bounce=clock; shift;;
     --world-aes-invalid) world=abort; private_stack=1; invalid_bounce=aes; shift;;
     --world-disk) world=return; private_stack=1; disk_test=present; shift;;
     --world-disk-absent) world=return; private_stack=1; disk_test=absent; shift;;
     --world-disk-invalid) world=abort; private_stack=1; disk_test=present; invalid_bounce=disk; shift;;
-    --real|--real-ramdisk|--real-exec-ramdisk|--real-storage-transport|--real-fat-diag) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+    --real|--real-ramdisk|--real-exec-ramdisk|--real-storage-transport|--real-fat-diag|--real-macho-diag) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
         [[ $1 != --real-ramdisk ]] || disk_test=present
         [[ $1 != --real-exec-ramdisk ]] || disk_test=exec
         [[ $1 != --real-storage-transport ]] || disk_test=transport
         [[ $1 != --real-fat-diag ]] || disk_test=fatdiag
+        [[ $1 != --real-macho-diag ]] || disk_test=machodiag
         world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
 esac
 [[ $# == 3 ]] || { usage >&2; exit 2; }
@@ -96,6 +108,9 @@ if [[ $mode == run ]]; then
             exit 2;;
         fatdiag)
             echo 'FAT16 diagnostic fixture requires --check or --prepare and a staged pre-PID1 hardware breakpoint; direct execution is not approved.' >&2
+            exit 2;;
+        machodiag)
+            echo 'Mach-O data diagnostic fixture requires --check or --prepare and a staged pre-PID1 hardware breakpoint; direct execution is not approved.' >&2
             exit 2;;
     esac
 fi
@@ -167,6 +182,7 @@ if [[ $disk_test != none ]]; then
     [[ $disk_test != exec ]] || disk_parm=smoke_exec_ramdisk
     [[ $disk_test != transport ]] || disk_parm=smoke_storage_transport
     [[ $disk_test != fatdiag ]] || disk_parm=smoke_fat_diag
+    [[ $disk_test != machodiag ]] || disk_parm=smoke_macho_diag
     grep -Eq "^${disk_parm}:(bool|int)$" <<<"$parms" ||
         { echo "Refusing older loader: $disk_parm parameter missing" >&2; exit 2; }
 fi
@@ -180,11 +196,14 @@ echo "Inputs: x86_64 Linux $release and matching fki_x86/xnu_x86 modules"
 umask 077
 work="$(mktemp -d -- "${TMPDIR:-/tmp}/xnulinux-qemu.XXXXXXXX")"
 echo "Private work dir: $work"
-cc -static -Os -Wall -Wextra -Werror "$here/../tests/qemu-smoke-init.c" -o "$work/init"
+init_flags=()
+(( syscall_msr == 0 )) || init_flags+=(-DSMOKE_SYSCALL_MSRS)
+cc -static -Os -Wall -Wextra -Werror "${init_flags[@]}" "$here/../tests/qemu-smoke-init.c" -o "$work/init"
 if [[ $world == abort || $world == return ]]; then
     flags=()
     [[ $world != return ]] || flags+=(-DSMOKE_NORMAL_RETURN)
     (( private_stack == 0 )) || flags+=(-DSMOKE_PRIVATE_STACK)
+    (( syscall_msr == 0 )) || flags+=(-DSMOKE_SYSCALL_MSRS)
     [[ $invalid_bounce != rng ]] || flags+=(-DSMOKE_RNG_INVALID)
     [[ $invalid_bounce != clock ]] || flags+=(-DSMOKE_CLOCK_INVALID)
     [[ $invalid_bounce != aes ]] || flags+=(-DSMOKE_AES_INVALID)
@@ -195,7 +214,7 @@ if [[ $world == abort || $world == return ]]; then
     objcopy -O binary -j .text "$work/world.o" "$work/world.bin"
     python3 "$here/../tests/make-smoke-world.py" "$work/world.bin" "$work/world.kernel"
 fi
-python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" "$disk_test" "$here/../tests/make-smoke-exec.py" "$here/../tests/make-storage-transport.py" "$here/../tests/make-fat-transport.py" <<'PY'
+python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" "$disk_test" "$here/../tests/make-smoke-exec.py" "$here/../tests/make-storage-transport.py" "$here/../tests/make-fat-transport.py" "$here/../tests/make-macho-data-transport.py" <<'PY'
 # Write a tiny newc (root-owned *inside the archive*), including /dev/console
 # without ever making a device node on the host.
 from pathlib import Path
@@ -205,6 +224,8 @@ if sys.argv[9] == 'transport' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0
     sys.exit('Storage transport fixture requires a real development kernel without other modes')
 if sys.argv[9] == 'fatdiag' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0', 'none']):
     sys.exit('FAT16 diagnostic fixture requires a real development kernel without other modes')
+if sys.argv[9] == 'machodiag' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0', 'none']):
+    sys.exit('Mach-O data diagnostic fixture requires a real development kernel without other modes')
 with (w/'initramfs.cpio').open('wb') as out:
     ino = 0
     def pad(): out.write(b'\0' * (-out.tell() % 4))
@@ -230,8 +251,9 @@ with (w/'initramfs.cpio').open('wb') as out:
                 data = f.read(128*1024*1024+1)
             if len(data) > 128*1024*1024 or hashlib.sha256(data).hexdigest() != sys.argv[6]:
                 sys.exit('Hosted kernel changed before archiving')
-            hosted = ('xnulinux-hosted-fatdiag.kernel' if sys.argv[9] == 'fatdiag'
-                      else 'xnulinux-hosted-real.kernel')
+            hosted = {'fatdiag': 'xnulinux-hosted-fatdiag.kernel',
+                      'machodiag': 'xnulinux-hosted-machodiag.kernel'}.get(
+                          sys.argv[9], 'xnulinux-hosted-real.kernel')
             entry('lib/firmware/'+hosted, stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-real', stat.S_IFREG | 0o444)
         else:
@@ -289,6 +311,19 @@ with (w/'initramfs.cpio').open('wb') as out:
                 sys.exit('Original FAT16 diagnostic fixture SHA256 mismatch')
             entry('lib/firmware/xnulinux-smoke-fat-diag.bin', stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-fat-diag', stat.S_IFREG | 0o444)
+        elif sys.argv[9] == 'machodiag':
+            # Separate original inert FAT16 volume with non-executable
+            # MH_OBJECT data only; generated in memory, never from a path
+            # to an external filesystem, device, or executable object.
+            import runpy
+            fixture = runpy.run_path(sys.argv[13], run_name="xnusmoke_machodiag_fixture")
+            data = fixture['generate']()
+            pin = '8b1bc001c8b6414ee839b98aafc5548b66e472f017a236c22fd11669b85d7ea0'
+            if (type(data) is not bytes or len(data) != 16*1024*1024 or
+                    hashlib.sha256(data).hexdigest() != pin):
+                sys.exit('Original Mach-O data diagnostic fixture SHA256 mismatch')
+            entry('lib/firmware/xnulinux-smoke-macho-diag.bin', stat.S_IFREG | 0o400, data)
+            entry('xnulinux-smoke-macho-diag', stat.S_IFREG | 0o444)
         if sys.argv[4] != 'real' and sys.argv[9] != 'none':
             entry('xnulinux-smoke-world-disk-test', stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)
@@ -307,6 +342,7 @@ if [[ $world != none ]]; then
     cpu=Haswell-noTSX
     memory=768M
 fi
+(( syscall_msr == 0 )) || memory=512M
 extra=()
 if [[ $world == real ]]; then
     cpu=Haswell-noTSX
@@ -363,6 +399,13 @@ fi
 echo "PASS: FKI initialized; XNU loader rejected absent firmware before execution. See $log"
 
 if [[ $world != none ]]; then
+    if (( syscall_msr )); then
+        for marker in 'site tag done a1=0x58530c' 'XNUSMOKE:LINUX_MSR_RESTORED'; do
+            grep -Fq -- "$marker" "$log" ||
+                { echo "FAIL: missing syscall MSR witness '$marker'. See $log" >&2; exit 1; }
+        done
+        echo 'PASS: seven syscall/SYSENTER MSRs persisted over IDLE/PREEMPTED and Linux values were restored.'
+    fi
     for marker in 'XNUSMOKE:WORLD_BEGIN' 'site tag done a1=0x585301' 'site tag done a1=0x585302' 'site tag done a1=0x585304' 'site tag done a1=0x585305' 'site tag done a1=0x585308' 'site tag done a1=0x58530a' 'XNUSMOKE:WORLD_UNLOADED' 'XNUSMOKE:WORLD_COMPLETE'; do
         grep -Fq -- "$marker" "$log" ||
             { echo "FAIL: missing '$marker'. See $log" >&2; exit 1; }

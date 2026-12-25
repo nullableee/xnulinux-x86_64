@@ -204,6 +204,25 @@ static void test_fat_diag_layout(void)
     img.filetype = MH_EXECUTE;
     assert(macho_x86_fat_diag_layout(&img, 1));
 
+    static const char macho_names[] =
+        "\0_linux64_smoke_macho_diag_verified\0_xnumachodiag_probe_complete";
+    static const char macho_witness[] = "_linux64_smoke_macho_diag_verified";
+    assert(macho_x86_macho_diag_layout(&img, 0));
+    assert(!macho_x86_macho_diag_layout(&img, 1));
+    syms->strsize = sizeof(macho_names);
+    memcpy(f.b + string_offset, macho_names, sizeof(macho_names));
+    n[1].n_strx = 1 + sizeof(macho_witness);
+    assert(macho_x86_macho_diag_layout(&img, 1));
+    assert(!macho_x86_macho_diag_layout(&img, 0));
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    n[0].n_type = 0x01;
+    assert(!macho_x86_macho_diag_layout(&img, 1));
+    assert(!macho_x86_macho_diag_layout(&img, 0));
+    n[0].n_type = 0x0f;
+    syms->strsize = sizeof(names);
+    memcpy(f.b + string_offset, names, sizeof(names));
+    n[1].n_strx = 1 + sizeof(first);
+
     /* An overlapping section in another segment cannot supply the same
      * diagnostic symbol, even though its declared section is still good. */
     test_section(h, "__DATA", 3, d, 16);

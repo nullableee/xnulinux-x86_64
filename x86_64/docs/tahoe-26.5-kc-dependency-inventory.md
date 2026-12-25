@@ -23,6 +23,7 @@ kext/KC средствами поддерживаемой платформы.
 | SHA256 | `05fd4602232aa9e046b1ef59f0ed763290396a6b7f8c3ddd0b28732b8548912c` |
 | Архитектура | x86_64, CPU subtype 3 |
 | UUID коллекции | `9f33ce3e-6cb5-8e7c-9133-1e316dc29bc6` |
+| Идентификатор `_PrelinkKCID` | `9f33ce3e-6cb5-8e7c-9133-1e316dc29bc6` |
 | UUID встроенного ядра | `ab956da9-c0c4-3c62-b5ad-5d3fccb651a3` |
 | Darwin / XNU | 25.5.0 / `xnu-12377.121.6~2/RELEASE_X86_64` |
 | KernelManagement_host (KMBuildVersion) | `487.100.11` |
@@ -68,6 +69,28 @@ BootKC, с повторной сверкой размера, CRC32 и SHA256 в�
 Прочитано 330 048 байт load commands и 4 538 368 байт метаданных plist;
 образ не исполнялся, временная копия удалена. Этот инструмент не
 проверяет подписи или runtime ABI.
+
+## Сопоставление BootKC и SystemKC
+
+Точная BootKC повторно проверена из локального установщика с теми же
+размером, CRC32 и SHA-256. В её `__PRELINK_INFO,__info` прочитан
+`_PrelinkKCID` длиной 16 байт. Для этого экземпляра его значение совпадает
+с внешним `LC_UUID`. Инструмент выводит эти поля отдельно и при проверке
+пары сравнивает `_BootKCID` из SystemKC именно с `_PrelinkKCID` из BootKC.
+
+```sh
+python3 -B x86_64/scripts/inventory-kc-dependencies.py /path/to/BootKernelExtensions.kc \
+  --system-kc /path/to/SystemKernelExtensions.kc
+```
+
+Совпадающая синтетическая пара прошла. Тесты отклоняют ссылку на
+другой BootKC, отсутствующие или повреждённые идентификаторы, BootKC
+в роли SystemKC и auxiliary collection. Реальная Intel SystemKC
+25F71 прочитана целиком из `payload.005` того же установщика.
+Её `_BootKCID` совпал с `_PrelinkKCID` BootKC
+`9f33ce3e-6cb5-8e7c-9133-1e316dc29bc6`. Подпись отдельных коллекций
+и runtime ABI проверяются отдельно.
+[Метаданные SystemKC](tahoe-26.5-offline-inventory.md#intel-systemkernelextensionskc)
 
 ## Объявленная цепочка AMFI / AppleImage4
 
@@ -156,8 +179,9 @@ CoreEntitlements или TrustCache.
 Необходимо подтверждение подлинного совместимого комплекта из
 разрешённого источника и поддерживаемой штатной последовательности
 инициализации с сохранением проверок доверия. В частности, сочетание
-stock RELEASE BootKC и hosted DEVELOPMENT kernel пока не верифицировано,
-а парная SystemKC и реальный системный корень не подтверждены.
+stock RELEASE BootKC и hosted DEVELOPMENT kernel пока не верифицировано.
+Парность установочных KC подтверждена. Загрузочный контекст и реально
+установленный системный корень остаются отдельными этапами.
 Офлайн-инвентаризация не авторизует загрузку исполняемых компонентов.
 Нативная проверка entitlements, разрешение exec, CPL3 и выполнение
 `launchd` остаются неподтверждёнными.

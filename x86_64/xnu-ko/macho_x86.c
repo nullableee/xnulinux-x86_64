@@ -146,6 +146,8 @@ int macho_x86_load(struct xnu_image_x86 *img, const void *file,
 	img->filetype = mh->filetype;
 
 	if (mh->filetype == MH_FILESET) {
+		unsigned int kernel_entries = 0;
+
 		img->symtab = NULL;
 		FOR_EACH_LC(img, l) {
 			const struct fileset_entry_lc *fe;
@@ -158,6 +160,9 @@ int macho_x86_load(struct xnu_image_x86 *img, const void *file,
 			fe = (const void *)l;
 			if (strcmp((const char *)fe + fe->entry_id, "com.apple.kernel"))
 				continue;
+			/* An ambiguous kernel identity must not be resolved by entry order. */
+			if (++kernel_entries != 1)
+				return -ENOEXEC;
 			if (check_commands(file, size, fe->fileoff))
 				return -8;
 			img->kernel_mh = fe->vmaddr;
@@ -437,14 +442,14 @@ static int fat_diag_span(const struct xnu_image_x86 *img,
     return containing == 1 && matched == 1;
 }
 
-int macho_x86_fat_diag_layout(const struct xnu_image_x86 *img, int selected)
+static int diagnostic_layout(const struct xnu_image_x86 *img, int selected,
+    const char *witness_name, size_t witness_len, const char *complete_name,
+    size_t complete_len)
 {
     const struct symtab_lc *st;
     const struct nlist64 *nl, *witness = NULL, *complete = NULL;
     const char *strs;
     unsigned int i, symtabs = 0;
-    static const char witness_name[] = "_linux64_smoke_fat_diag_verified";
-    static const char complete_name[] = "_xnufatdiag_probe_complete";
 
     if (!img || !img->file || !img->symtab || img->slide ||
         (selected != 0 && selected != 1))
@@ -458,11 +463,11 @@ int macho_x86_fat_diag_layout(const struct xnu_image_x86 *img, int selected)
 
         if (x >= st->strsize)
             continue;
-        if (sizeof(witness_name) <= st->strsize - x &&
-            !memcmp(strs + x, witness_name, sizeof(witness_name)))
+        if (witness_len <= st->strsize - x &&
+            !memcmp(strs + x, witness_name, witness_len))
             slot = &witness;
-        else if (sizeof(complete_name) <= st->strsize - x &&
-            !memcmp(strs + x, complete_name, sizeof(complete_name)))
+        else if (complete_len <= st->strsize - x &&
+            !memcmp(strs + x, complete_name, complete_len))
             slot = &complete;
         if (!slot)
             continue;
@@ -485,6 +490,24 @@ int macho_x86_fat_diag_layout(const struct xnu_image_x86 *img, int selected)
         fat_diag_span(img, complete, 0) &&
         (complete->n_value < witness->n_value ||
         complete->n_value - witness->n_value >= 4);
+}
+
+int macho_x86_fat_diag_layout(const struct xnu_image_x86 *img, int selected)
+{
+    static const char witness[] = "_linux64_smoke_fat_diag_verified";
+    static const char complete[] = "_xnufatdiag_probe_complete";
+
+    return diagnostic_layout(img, selected, witness, sizeof(witness),
+        complete, sizeof(complete));
+}
+
+int macho_x86_macho_diag_layout(const struct xnu_image_x86 *img, int selected)
+{
+    static const char witness[] = "_linux64_smoke_macho_diag_verified";
+    static const char complete[] = "_xnumachodiag_probe_complete";
+
+    return diagnostic_layout(img, selected, witness, sizeof(witness),
+        complete, sizeof(complete));
 }
 
 /* Slide the in-memory Mach-O load commands, as iBoot does for a static KC. */
