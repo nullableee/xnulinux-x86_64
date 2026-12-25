@@ -6,8 +6,9 @@ The generated original image is data only. Extract XNU's existing
 cs_validate_blob/codedirectory/csblob, hashes and cs_validate_hash from
 ubc_subr.c, use the actual cs_blobs.h layouts and the already linked portable
 LTC SHA256 implementation + 0039 wrapper. Added raw in-memory data-only
-metadata tests exercise truncated SHA256 and the explicit missing-SHA384
-provider refusal. Do not construct a production
+metadata tests exercise truncated SHA256, hierarchical SHA256, mixed
+algorithm declarations and the explicit missing-SHA384 provider refusal.
+Do not construct a production
 code-signing blob, attach one to a vnode, register AMFI or a policy, set any
 authorization flag, change security settings, or execute the image.
 """
@@ -99,6 +100,25 @@ assert tuple(hashlib.sha256(x).hexdigest() for x in
              (pattern[:4096], pattern[4096:], pattern[4096:4096+128])) == known
 oracle = "static const uint8_t known_truncated[3][20] = {\n" + "\n".join(
     "{" + ",".join(str(b) for b in bytes.fromhex(h)[:20]) + "}," for h in known) + "\n};"
+
+# Independent hierarchical oracle: SHA256 of the concatenated SHA256
+# digests of the constituent data chunks (including a last short chunk).
+# Keep it on the same inert pattern, not the original Mach-O bytes.
+def hierarchical_digest(data):
+    return hashlib.sha256(b"".join(
+        hashlib.sha256(data[i:i+1024]).digest()
+        for i in range(0, len(data), 1024))).hexdigest()
+
+
+hierarchical_known = (
+    "41248a737b171e53698ababe015e635a788d3a812d2c3f63bb240c5d6e622799",
+    "e66b9d366d1ec928963cb2801ee92ffaf6e67af55883c76f539acfcf2a3a793c",
+    "8c44695dbd5a68bb250c23549196959bf284681410e861a9bce15b95f506306c",
+)
+assert tuple(hierarchical_digest(x) for x in
+             (pattern[:4096], pattern[4096:], pattern[4096:4096+1280])) == hierarchical_known
+oracle += "\nstatic const uint8_t known_hierarchical[3][32] = {\n" + "\n".join(
+    "{" + ",".join(str(b) for b in bytes.fromhex(h)) + "}," for h in hierarchical_known) + "\n};"
 
 preamble = r'''
 #include <arpa/inet.h>
@@ -364,6 +384,87 @@ static struct cs_blob data_view(uint8_t *raw,size_t len,const CS_CodeDirectory *
 static void fill_data(uint8_t *data) {
     for(size_t i=0;i<2*PAGE;i++)data[i]=(uint8_t)(i*37+(i>>7)*13+0x5a);
 }
+static void test_mixed_algorithm_metadata(const uint8_t *sig) {
+    /* Two different hash declarations, not a signed image. Leave every
+     * digest byte zero; use only the native metadata parser. The strongest
+     * declaration should be selected irrespective of primary/alternate
+     * role or index order, but a malformed declaration must be rejected. */
+    enum { IDX=28,FULL=112+2*SHA256_DIGEST_LENGTH,
+        TRUNC=112+2*CS_SHA256_TRUNCATED_LEN,RAW=IDX+FULL+TRUNC };
+    _Alignas(CS_CodeDirectory) uint8_t raw[RAW];
+    memset(raw,0,sizeof(raw));
+    memcpy(raw,sig,sizeof(CS_SuperBlob));
+    set32(raw,4,sizeof(raw));set32(raw,8,2);
+    data_directory(raw+IDX,FULL,sig,CS_HASHTYPE_SHA256,SHA256_DIGEST_LENGTH);
+    data_directory(raw+IDX+FULL,TRUNC,sig,CS_HASHTYPE_SHA256_TRUNCATED,
+        CS_SHA256_TRUNCATED_LEN);
+    for(unsigned strong_primary=0;strong_primary<2;strong_primary++){
+        for(unsigned strongest_first=0;strongest_first<2;strongest_first++){
+            size_t full_index=strongest_first?12:20;
+            size_t truncated_index=strongest_first?20:12;
+            set32(raw,full_index,strong_primary?CSSLOT_CODEDIRECTORY:
+                CSSLOT_ALTERNATE_CODEDIRECTORIES);
+            set32(raw,full_index+4,IDX);
+            set32(raw,truncated_index,strong_primary?CSSLOT_ALTERNATE_CODEDIRECTORIES:
+                CSSLOT_CODEDIRECTORY);
+            set32(raw,truncated_index+4,IDX+FULL);
+            assert(parse(raw,sizeof(raw))==(const CS_CodeDirectory *)(raw+IDX));
+            size_t alternate=strong_primary?IDX+FULL:IDX;
+            uint8_t old=raw[alternate+CDOFF(hashSize)];
+            raw[alternate+CDOFF(hashSize)]=old-1;
+            malformed(raw,sizeof(raw));
+            raw[alternate+CDOFF(hashSize)]=old;
+            assert(parse(raw,sizeof(raw))==(const CS_CodeDirectory *)(raw+IDX));
+        }
+    }
+    assert(!g_crypto_funcs);
+    puts("PASS: native metadata-only SHA256 versus truncated SHA256 rank selection in four arrangements; malformed alternate rejected");
+}
+static void test_hierarchical_sha256(const uint8_t *sig) {
+    enum { WIDTH=SHA256_DIGEST_LENGTH,RAW=112+2*WIDTH,
+        FIRST_SHIFT=10,FIRST=1<<FIRST_SHIFT,PARTIAL=1280,BASE=3*PAGE };
+    _Alignas(CS_CodeDirectory) uint8_t raw[RAW];
+    uint8_t data[2*PAGE],changed[PAGE];
+    data_directory(raw,sizeof(raw),sig,CS_HASHTYPE_SHA256,WIDTH);
+    fill_data(data);
+    memcpy(raw+112,known_hierarchical[0],WIDTH);
+    memcpy(raw+112+WIDTH,known_hierarchical[1],WIDTH);
+    struct cs_blob v=data_view(raw,sizeof(raw),parse(raw,sizeof(raw)));
+    v.csb_hash_firstlevel_pageshift=FIRST_SHIFT;
+    page(&v,0,data,TRUE,0,PAGE);
+    page(&v,PAGE,data+PAGE,TRUE,0,PAGE);
+    for(unsigned i=0;i<2;i++){
+        for(unsigned j=0;j<PAGE/FIRST;j++){
+            memcpy(changed,data+i*PAGE,PAGE);
+            changed[j*FIRST+9]^=1;
+            page(&v,i*PAGE,changed,TRUE,CS_VALIDATE_TAINTED,PAGE);
+        }
+    }
+
+    /* Exercise the independent range and base-offset handling without
+     * any vnode, authorization or process state. */
+    v.csb_base_offset=BASE;
+    page(&v,BASE,data,TRUE,0,PAGE);
+    page(&v,BASE+PAGE,data+PAGE,TRUE,0,PAGE);
+    page(&v,BASE-PAGE,data,FALSE,0,0);
+    page(&v,BASE+2*PAGE,data,FALSE,0,0);
+    v.csb_start_offset=PAGE;
+    page(&v,BASE,data,FALSE,0,0);
+    page(&v,BASE+PAGE,data+PAGE,TRUE,0,PAGE);
+
+    /* A final short component is included in the hierarchical digest;
+     * even a matching partial page must retain the native NX result. */
+    set32(raw,CDOFF(codeLimit),PAGE+PARTIAL);
+    v=data_view(raw,sizeof(raw),parse(raw,sizeof(raw)));
+    v.csb_hash_firstlevel_pageshift=FIRST_SHIFT;
+    page(&v,PAGE,data+PAGE,TRUE,CS_VALIDATE_NX|CS_VALIDATE_TAINTED,PAGE);
+    memcpy(raw+112+WIDTH,known_hierarchical[2],WIDTH);
+    page(&v,PAGE,data+PAGE,TRUE,CS_VALIDATE_NX,PAGE);
+    memcpy(changed,data+PAGE,PAGE);changed[PARTIAL-1]^=1;
+    page(&v,PAGE,changed,TRUE,CS_VALIDATE_NX|CS_VALIDATE_TAINTED,PAGE);
+    assert(!g_crypto_funcs);
+    puts("PASS: native hierarchical SHA256 inert data, eight subpage mutations, file-offset ranges and short final component NX/taint");
+}
 static void test_truncated_sha256(const uint8_t *sig) {
     enum { WIDTH=CS_SHA256_TRUNCATED_LEN, RAW=112+2*WIDTH };
     uint8_t raw[RAW],data[2*PAGE],changed[PAGE];
@@ -506,6 +607,8 @@ int main(int argc,char **argv) {
     assert(cs_validate_page_no_hash==2 && cs_validate_page_bad_hash==4);
     test_more_malformed(sig);
     test_truncated_sha256(sig);
+    test_mixed_algorithm_metadata(sig);
+    test_hierarchical_sha256(sig);
     test_sha384_metadata(sig);
     assert(!g_crypto_funcs && !munmap(media,TOTAL));
     puts("PASS: native CodeDirectory structural parser and genuine SHA256 page integrity; malformed metadata rejected, altered pages tainted, missing hashes not validated, partial page NX (no authorization/exec)");
