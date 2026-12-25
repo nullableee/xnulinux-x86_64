@@ -120,7 +120,7 @@ fat_entry(struct volume *v, uint16_t cl, uint16_t *value)
 }
 
 static enum xnu_fat16_result
-lookup(struct volume *v, const uint8_t *name, uint16_t *first, uint32_t *length)
+lookup_single(struct volume *v, struct xnu_fat16_metadata *metadata)
 {
     uint8_t b[XNU_FAT16_SECTOR_BYTES];
     int end = 0, found = 0, labels = 0;
@@ -144,20 +144,86 @@ lookup(struct volume *v, const uint8_t *name, uint16_t *first, uint32_t *length)
                 if (++labels > 1 || cl || sz) return XNU_FAT16_INVALID;
                 continue;
             }
-            /* No LFN, subdirectories, deleted entries or device-like names.
-             * Read-only regular files only; FAT attributes are not POSIX
-             * execution permissions. The payload is inert caller-owned data. */
-            if (!(attr & 1) || (attr & 0xd8) || !cluster_valid(v, cl) || !sz)
+            /* No LFN, subdirectories or deleted entries. Names are inert
+             * short-name bytes, never host device names. Read-only regular
+             * files only; FAT attributes are not POSIX execution permissions.
+             * This diagnostic profile contains exactly one root file. */
+            if (found || !(attr & 1) || (attr & 0xd8) ||
+                !cluster_valid(v, cl) || !sz)
                 return XNU_FAT16_INVALID;
-            if (equal(e, name, 11)) {
-                if (found) return XNU_FAT16_INVALID;
-                found = 1;
-                *first = cl;
-                *length = sz;
-            }
+            found = 1;
+            for (unsigned k = 0; k < sizeof(metadata->name); ++k)
+                metadata->name[k] = e[k];
+            metadata->first_cluster = cl;
+            metadata->attributes = attr;
+            metadata->size = sz;
         }
     }
     return found ? XNU_FAT16_OK : XNU_FAT16_NOT_FOUND;
+}
+
+#define MAX_CHAIN (XNU_FAT16_MAX_FILE_BYTES / XNU_FAT16_SECTOR_BYTES)
+
+/* Both public entry points share exactly this validation. No mount, device
+ * manipulation, or authority decision occurs here. */
+static enum xnu_fat16_result
+prepare(struct volume *v, struct xnu_fat16_metadata *metadata,
+        uint16_t chain[MAX_CHAIN], uint32_t *chain_count)
+{
+    if (!v->reader || !v->reader->read_sector || !v->reader->sectors ||
+        v->reader->sectors > XNU_FAT16_MAX_SECTORS)
+        return XNU_FAT16_INVALID;
+    enum xnu_fat16_result r = read_geometry(v);
+    if (r != XNU_FAT16_OK) return r;
+    uint16_t next = 0;
+    r = fat_entry(v, 0, &next);
+    if (r != XNU_FAT16_OK) return r;
+    if (next != 0xfff8) return XNU_FAT16_INVALID;
+    r = fat_entry(v, 1, &next);
+    if (r != XNU_FAT16_OK) return r;
+    if (next != 0xffff) return XNU_FAT16_INVALID;
+    r = lookup_single(v, metadata);
+    if (r != XNU_FAT16_OK) return r;
+    if (metadata->size > XNU_FAT16_MAX_FILE_BYTES) return XNU_FAT16_NO_SPACE;
+    uint32_t per_cluster = v->spc * XNU_FAT16_SECTOR_BYTES;
+    uint32_t count = (metadata->size + per_cluster - 1) / per_cluster;
+    if (!count || count > MAX_CHAIN) return XNU_FAT16_INVALID;
+    uint16_t cl = metadata->first_cluster;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!cluster_valid(v, cl)) return XNU_FAT16_INVALID;
+        for (uint32_t j = 0; j < i; ++j)
+            if (chain[j] == cl) return XNU_FAT16_INVALID;
+        chain[i] = cl;
+        r = fat_entry(v, cl, &next);
+        if (r != XNU_FAT16_OK) return r;
+        if (i+1 == count) {
+            if (next < 0xfff8) return XNU_FAT16_INVALID;
+        } else if (!cluster_valid(v, next)) {
+            return XNU_FAT16_INVALID;
+        }
+        cl = next;
+    }
+    metadata->sectors_per_cluster = v->spc;
+    metadata->data_lba = v->data;
+    metadata->sector_count = v->reader->sectors;
+    metadata->cluster_count = v->clusters;
+    *chain_count = count;
+    return XNU_FAT16_OK;
+}
+
+enum xnu_fat16_result
+xnu_fat16_inspect(const struct xnu_fat16_reader *reader,
+                  struct xnu_fat16_metadata *metadata)
+{
+    if (!metadata) return XNU_FAT16_INVALID;
+    struct xnu_fat16_metadata local = {0};
+    *metadata = local;
+    struct volume v = {.reader = reader};
+    uint16_t chain[MAX_CHAIN];
+    uint32_t count = 0;
+    enum xnu_fat16_result r = prepare(&v, &local, chain, &count);
+    if (r == XNU_FAT16_OK) *metadata = local;
+    return r;
 }
 
 enum xnu_fat16_result
@@ -167,48 +233,16 @@ xnu_fat16_read_short(const struct xnu_fat16_reader *reader,
 {
     if (!actual) return XNU_FAT16_INVALID;
     *actual = 0;
-    if (!reader || !reader->read_sector || !reader->sectors ||
-        reader->sectors > XNU_FAT16_MAX_SECTORS || !name || !out ||
-        !short_name_valid(name))
-        return XNU_FAT16_INVALID;
+    if (!name || !out || !short_name_valid(name)) return XNU_FAT16_INVALID;
+    struct xnu_fat16_metadata metadata = {0};
     struct volume v = {.reader = reader};
-    enum xnu_fat16_result r = read_geometry(&v);
+    uint16_t chain[MAX_CHAIN];
+    uint32_t count = 0;
+    enum xnu_fat16_result r = prepare(&v, &metadata, chain, &count);
     if (r != XNU_FAT16_OK) return r;
-    uint16_t next = 0, first = 0;
-    uint32_t length = 0;
-    if ((r = fat_entry(&v, 0, &next)) != XNU_FAT16_OK) return r;
-    if (next != 0xfff8) return XNU_FAT16_INVALID;
-    if ((r = fat_entry(&v, 1, &next)) != XNU_FAT16_OK) return r;
-    if (next != 0xffff) return XNU_FAT16_INVALID;
-    r = lookup(&v, name, &first, &length);
-    if (r != XNU_FAT16_OK) return r;
-    if (length > XNU_FAT16_MAX_FILE_BYTES || length > capacity)
-        return XNU_FAT16_NO_SPACE;
-    uint32_t per_cluster = v.spc * XNU_FAT16_SECTOR_BYTES;
-    uint32_t count = (length + per_cluster - 1) / per_cluster;
-    uint16_t chain[XNU_FAT16_MAX_FILE_BYTES / XNU_FAT16_SECTOR_BYTES];
-    if (!count || count > sizeof(chain)/sizeof(chain[0]))
-        return XNU_FAT16_INVALID;
-
-    /* Validate the entire needed chain before returning data. The fixed
-     * chain array bounds traversal and detects even short loops; exact EOC
-     * is required after the last cluster (no surplus allocation accepted). */
-    uint16_t cl = first;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!cluster_valid(&v, cl)) return XNU_FAT16_INVALID;
-        for (uint32_t j = 0; j < i; ++j)
-            if (chain[j] == cl) return XNU_FAT16_INVALID;
-        chain[i] = cl;
-        r = fat_entry(&v, cl, &next);
-        if (r != XNU_FAT16_OK) return r;
-        if (i+1 == count) {
-            if (next < 0xfff8) return XNU_FAT16_INVALID;
-        } else if (!cluster_valid(&v, next)) {
-            return XNU_FAT16_INVALID;
-        }
-        cl = next;
-    }
-
+    if (!equal(metadata.name, name, sizeof(metadata.name))) return XNU_FAT16_NOT_FOUND;
+    uint32_t length = metadata.size;
+    if (length > capacity) return XNU_FAT16_NO_SPACE;
     uint8_t b[XNU_FAT16_SECTOR_BYTES];
     size_t written = 0;
     for (uint32_t i = 0; i < count && written < length; ++i) {

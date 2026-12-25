@@ -37,6 +37,24 @@ enum xnu_fat16_result {
  * bytes already copied by this function are cleared. Does not verify SHA
  * or authenticate origin; this is only an independent structural reader.
  */
+/* Structurally inspect the sole read-only root file. Like read_short, this
+ * does not authenticate the fixture. The caller must pin immutable bytes.
+ * Metadata is published only on success, without reading file contents. */
+struct xnu_fat16_metadata {
+    uint8_t name[11];
+    uint8_t attributes;
+    uint16_t first_cluster;
+    uint32_t size;
+    uint32_t sectors_per_cluster;
+    uint32_t data_lba;
+    uint32_t sector_count;
+    uint32_t cluster_count;
+};
+
+enum xnu_fat16_result
+xnu_fat16_inspect(const struct xnu_fat16_reader *reader,
+                   struct xnu_fat16_metadata *metadata);
+
 enum xnu_fat16_result
 xnu_fat16_read_short(const struct xnu_fat16_reader *reader,
                      const uint8_t name[11], uint8_t *out, size_t capacity,

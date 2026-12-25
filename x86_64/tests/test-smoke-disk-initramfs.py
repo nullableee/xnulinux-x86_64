@@ -69,6 +69,11 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
     storage_generator = root/'tests/make-storage-transport.py'
     storage_names = {'lib/firmware/xnulinux-smoke-storage-transport.bin', 'xnulinux-smoke-storage-transport'}
     storage_pin = '815bdc7685cd4abf1bf06a702e20cbcaab4c694588b83a5c2ebd0ad53038f2a2'
+    fat_generator = root/'tests/make-fat-transport.py'
+    fat_names = {'lib/firmware/xnulinux-smoke-fat-diag.bin', 'xnulinux-smoke-fat-diag'}
+    fat_kernel = 'lib/firmware/xnulinux-hosted-fatdiag.kernel'
+    fat_real = (real - {'lib/firmware/xnulinux-hosted-real.kernel'}) | {fat_kernel}
+    fat_pin = '469bf2cdffcb80ab0bd9e5153776e082b10b55a362c32186f1eda3085dc6e2c1'
     cases = (
         ('none', '0', 'none', 'none', set()),
         ('real', '0', 'none', 'none', real),
@@ -79,6 +84,7 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
         ('abort', '1', 'disk', 'present', (synthetic - {'xnulinux-smoke-world-return'}) |
          {'xnulinux-smoke-world-abort', 'xnulinux-smoke-world-disk-invalid'} | disk_test | disk_names),
         ('real', '0', 'none', 'exec', real | exec_names),
+        ('real', '0', 'none', 'fatdiag', fat_real | fat_names),
     )
     if all(shutil.which(x) for x in ('mke2fs', 'debugfs')):
         cases += (('real', '0', 'none', 'transport', real | storage_names),)
@@ -87,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
     for world, private, invalid, disk, extra in cases:
         subprocess.run([sys.executable, '-c', packer, str(w), str(w/'fki.ko'),
                         str(w/'xnu.ko'), world, str(w/'real.kernel'), digest,
-                        private, invalid, disk, str(generator), str(storage_generator)], check=True)
+                        private, invalid, disk, str(generator), str(storage_generator), str(fat_generator)], check=True)
         contents = unpack(w/'initramfs.cpio')
         assert set(contents) == base | extra, (world, disk, set(contents) ^ (base|extra))
         for entry, (mode, major, minor, data) in contents.items():
@@ -100,7 +106,8 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
             assert mode == stat.S_IFREG | 0o400 and data == pattern
             assert contents['xnulinux-smoke-ramdisk'] == (stat.S_IFREG | 0o444, 0, 0, b'')
         if world == 'real':
-            assert contents['lib/firmware/xnulinux-hosted-real.kernel'][3] == files['real.kernel']
+            assert contents[fat_kernel if disk == 'fatdiag' else
+                            'lib/firmware/xnulinux-hosted-real.kernel'][3] == files['real.kernel']
         if disk == 'exec':
             mode, _, _, data = contents['lib/firmware/xnulinux-smoke-exec-ramdisk.bin']
             assert mode == stat.S_IFREG | 0o400 and data == fixture['generate']()
@@ -114,6 +121,13 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
             assert hashlib.sha256(data).hexdigest() == storage_pin
             assert contents['xnulinux-smoke-storage-transport'] == (stat.S_IFREG | 0o444, 0, 0, b'')
             assert data[510:512] == b'\x55\xaa' and data[512:520] == b'EFI PART'
+        if disk == 'fatdiag':
+            mode, _, _, data = contents['lib/firmware/xnulinux-smoke-fat-diag.bin']
+            assert mode == stat.S_IFREG | 0o400 and len(data) == 16777216
+            assert hashlib.sha256(data).hexdigest() == fat_pin
+            assert contents['xnulinux-smoke-fat-diag'] == (stat.S_IFREG | 0o444, 0, 0, b'')
+            assert data[510:512] == b'\x55\xaa' and data[62:510] == bytes(448)
+            assert contents[fat_kernel][0] == stat.S_IFREG | 0o400
         # Never create a disk path beside the archive; the payload was generated in memory.
         assert set(p.name for p in w.iterdir()) == set(files) | {'initramfs.cpio'}
     # Direct run must refuse before checking/loading modules, compiling or QEMU.
@@ -125,11 +139,15 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
         str(w/'real.kernel'), digest, str(w/'real.kernel'), str(w/'fki.ko'), str(w/'xnu.ko')],
         capture_output=True, text=True)
     assert result.returncode == 2 and 'direct execution is not approved' in result.stderr
-    # The embedded packer cannot select transport for a synthetic world.
+    result = subprocess.run(['bash', str(root/'scripts/qemu-smoke.sh'), '--real-fat-diag',
+        str(w/'real.kernel'), digest, str(w/'real.kernel'), str(w/'fki.ko'), str(w/'xnu.ko')],
+        capture_output=True, text=True)
+    assert result.returncode == 2 and 'direct execution is not approved' in result.stderr
+    # The embedded packer cannot select either dedicated fixture for a synthetic world.
     def transport_pack(world, gen):
         return subprocess.run([sys.executable, '-c', packer, str(w), str(w/'fki.ko'),
             str(w/'xnu.ko'), world, str(w/'real.kernel'), digest,
-            '0', 'none', 'transport', str(generator),str(gen)], capture_output=True, text=True)
+            '0', 'none', 'transport', str(generator),str(gen), str(fat_generator)], capture_output=True, text=True)
     for world in ('return', 'none', 'abort'):
         refused = transport_pack(world, storage_generator)
         assert refused.returncode != 0 and 'requires a real development kernel' in refused.stderr
@@ -137,6 +155,19 @@ with tempfile.TemporaryDirectory(prefix='xnu-disk-cpio-') as name:
     bad = w/'fake-storage-generator.py'
     bad.write_text('def generate(): return b"X" * 4194304\n')
     refused = transport_pack('real', bad)
+    assert refused.returncode != 0 and 'SHA256 mismatch' in refused.stderr
+    def fat_pack(world, gen, private='0', invalid='none'):
+        return subprocess.run([sys.executable, '-c', packer, str(w), str(w/'fki.ko'),
+            str(w/'xnu.ko'), world, str(w/'real.kernel'), digest,
+            private, invalid, 'fatdiag', str(generator), str(storage_generator), str(gen)],
+            capture_output=True, text=True)
+    for world, private, invalid in (('return','0','none'),('none','0','none'),
+                                    ('abort','0','none'),('real','1','none'),('real','0','disk')):
+        refused = fat_pack(world, fat_generator, private, invalid)
+        assert refused.returncode != 0 and 'requires a real development kernel' in refused.stderr
+    bad_fat = w/'fake-fat-generator.py'
+    bad_fat.write_text('def generate(): return b"X" * 16777216\n')
+    refused = fat_pack('real', bad_fat)
     assert refused.returncode != 0 and 'SHA256 mismatch' in refused.stderr
 
 print('PASS: actual CPIO packer, unchanged diskless entry set, opt-in exact generated read-only fixtures and no host disk file')

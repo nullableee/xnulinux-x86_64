@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 usage() {
 cat <<'HELP'
-Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256 | --real-exec-ramdisk HOSTED_KERNEL SHA256 | --real-storage-transport HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
+Usage: qemu-smoke.sh [--check | --prepare] [--world | --world-return | --world-private-stack | --world-private-stack-return | --world-rng-invalid | --world-clock-invalid | --world-aes-invalid | --world-disk | --world-disk-absent | --world-disk-invalid | --real HOSTED_KERNEL SHA256 | --real-ramdisk HOSTED_KERNEL SHA256 | --real-exec-ramdisk HOSTED_KERNEL SHA256 | --real-storage-transport HOSTED_KERNEL SHA256 | --real-fat-diag HOSTED_KERNEL SHA256] LINUX_BZIMAGE FKI_X86.KO XNU_X86.KO
 
 By default, boot an isolated x86_64 Linux guest with two vCPUs and 512 MiB using
 QEMU TCG. The guest loads FKI and checks that the XNU loader reports exactly
@@ -51,6 +51,12 @@ ext2 fixture with a text sentinel (e2fsprogs 1.47.4 pin). Requires --check or
 at _mdev_storage_probe_complete before returning to root discovery or any
 filesystem mount. No user-supplied media,
 Apple userland, host device, mount, partition write or execution is accepted.
+--real-fat-diag prepares ONLY the original nonbootable 16 MiB FAT16 text
+fixture for the dedicated source-built xnufatdiag DEVELOPMENT diagnostic.
+Requires --check or --prepare; only the staged hardware-breakpoint controller
+may run the dedicated kernel alias, stopping at _xnufatdiag_probe_complete
+before PID1 or user execution. This is not Apple msdosfs or a macOS root.
+No external image, host disk, host mount, network or proprietary files.
 Serial output and test artifacts are in a fresh private directory under TMPDIR.
 HELP
 }
@@ -72,10 +78,11 @@ case "${1:-}" in --world) world=abort; shift;; --world-return) world=return; shi
     --world-disk) world=return; private_stack=1; disk_test=present; shift;;
     --world-disk-absent) world=return; private_stack=1; disk_test=absent; shift;;
     --world-disk-invalid) world=abort; private_stack=1; disk_test=present; invalid_bounce=disk; shift;;
-    --real|--real-ramdisk|--real-exec-ramdisk|--real-storage-transport) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+    --real|--real-ramdisk|--real-exec-ramdisk|--real-storage-transport|--real-fat-diag) [[ $# -ge 3 ]] || { usage >&2; exit 2; }
         [[ $1 != --real-ramdisk ]] || disk_test=present
         [[ $1 != --real-exec-ramdisk ]] || disk_test=exec
         [[ $1 != --real-storage-transport ]] || disk_test=transport
+        [[ $1 != --real-fat-diag ]] || disk_test=fatdiag
         world=real; firmware="$(realpath -e -- "$2")"; expected=${3,,}; shift 3;;
 esac
 [[ $# == 3 ]] || { usage >&2; exit 2; }
@@ -86,6 +93,9 @@ if [[ $mode == run ]]; then
             exit 2;;
         transport)
             echo 'Storage transport fixture requires --check or --prepare and a staged pre-mount hardware breakpoint; direct execution is not approved.' >&2
+            exit 2;;
+        fatdiag)
+            echo 'FAT16 diagnostic fixture requires --check or --prepare and a staged pre-PID1 hardware breakpoint; direct execution is not approved.' >&2
             exit 2;;
     esac
 fi
@@ -156,6 +166,7 @@ if [[ $disk_test != none ]]; then
     disk_parm=smoke_ramdisk
     [[ $disk_test != exec ]] || disk_parm=smoke_exec_ramdisk
     [[ $disk_test != transport ]] || disk_parm=smoke_storage_transport
+    [[ $disk_test != fatdiag ]] || disk_parm=smoke_fat_diag
     grep -Eq "^${disk_parm}:(bool|int)$" <<<"$parms" ||
         { echo "Refusing older loader: $disk_parm parameter missing" >&2; exit 2; }
 fi
@@ -184,7 +195,7 @@ if [[ $world == abort || $world == return ]]; then
     objcopy -O binary -j .text "$work/world.o" "$work/world.bin"
     python3 "$here/../tests/make-smoke-world.py" "$work/world.bin" "$work/world.kernel"
 fi
-python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" "$disk_test" "$here/../tests/make-smoke-exec.py" "$here/../tests/make-storage-transport.py" <<'PY'
+python3 - "$work" "$fki" "$xnu" "$world" "$firmware" "$expected" "$private_stack" "$invalid_bounce" "$disk_test" "$here/../tests/make-smoke-exec.py" "$here/../tests/make-storage-transport.py" "$here/../tests/make-fat-transport.py" <<'PY'
 # Write a tiny newc (root-owned *inside the archive*), including /dev/console
 # without ever making a device node on the host.
 from pathlib import Path
@@ -192,6 +203,8 @@ import hashlib, stat, sys
 w = Path(sys.argv[1])
 if sys.argv[9] == 'transport' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0', 'none']):
     sys.exit('Storage transport fixture requires a real development kernel without other modes')
+if sys.argv[9] == 'fatdiag' and (sys.argv[4] != 'real' or sys.argv[7:9] != ['0', 'none']):
+    sys.exit('FAT16 diagnostic fixture requires a real development kernel without other modes')
 with (w/'initramfs.cpio').open('wb') as out:
     ino = 0
     def pad(): out.write(b'\0' * (-out.tell() % 4))
@@ -217,7 +230,9 @@ with (w/'initramfs.cpio').open('wb') as out:
                 data = f.read(128*1024*1024+1)
             if len(data) > 128*1024*1024 or hashlib.sha256(data).hexdigest() != sys.argv[6]:
                 sys.exit('Hosted kernel changed before archiving')
-            entry('lib/firmware/xnulinux-hosted-real.kernel', stat.S_IFREG | 0o400, data)
+            hosted = ('xnulinux-hosted-fatdiag.kernel' if sys.argv[9] == 'fatdiag'
+                      else 'xnulinux-hosted-real.kernel')
+            entry('lib/firmware/'+hosted, stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-real', stat.S_IFREG | 0o444)
         else:
             entry('lib/firmware/xnulinux-smoke-world.kernel', stat.S_IFREG | 0o400, (w/'world.kernel').read_bytes())
@@ -262,6 +277,18 @@ with (w/'initramfs.cpio').open('wb') as out:
                 sys.exit('Original storage transport fixture SHA256 mismatch (requires audited e2fsprogs output)')
             entry('lib/firmware/xnulinux-smoke-storage-transport.bin', stat.S_IFREG | 0o400, data)
             entry('xnulinux-smoke-storage-transport', stat.S_IFREG | 0o444)
+        elif sys.argv[9] == 'fatdiag':
+            # Generated original FAT16 bytes only; no external image or
+            # arbitrary filesystem, and no existing smoke fixture alias.
+            import runpy
+            fixture = runpy.run_path(sys.argv[12], run_name="xnusmoke_fatdiag_fixture")
+            data = fixture['generate']()
+            pin = '469bf2cdffcb80ab0bd9e5153776e082b10b55a362c32186f1eda3085dc6e2c1'
+            if (type(data) is not bytes or len(data) != 16*1024*1024 or
+                    hashlib.sha256(data).hexdigest() != pin):
+                sys.exit('Original FAT16 diagnostic fixture SHA256 mismatch')
+            entry('lib/firmware/xnulinux-smoke-fat-diag.bin', stat.S_IFREG | 0o400, data)
+            entry('xnulinux-smoke-fat-diag', stat.S_IFREG | 0o444)
         if sys.argv[4] != 'real' and sys.argv[9] != 'none':
             entry('xnulinux-smoke-world-disk-test', stat.S_IFREG | 0o444)
     entry('TRAILER!!!', 0)

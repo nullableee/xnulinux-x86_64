@@ -370,6 +370,123 @@ int macho_x86_hosted_layout(const struct xnu_image_x86 *img, u64_t entry,
 	    in_named_section(img, "__DATA", 3 /* rw- */, slide, 8);
 }
 
+/* The opt-in diagnostic requires each linked symbol to describe its actual
+ * section. Only the diagnostic path applies these stricter metadata checks;
+ * these are not an authenticity verifier, and the loader never writes either
+ * symbol. The controller also binds the reviewed DEVELOPMENT artifact digest. */
+static int fat_diag_span(const struct xnu_image_x86 *img,
+    const struct nlist64 *sym, int witness)
+{
+    const u64_t va = sym->n_value, bytes = witness ? 4 : 1;
+    const char *segment = witness ? "__DATA" : "__TEXT";
+    const u32_t prot = witness ? 3 : 5;
+    unsigned int section_index = 0, containing = 0, matched = 0;
+
+    if ((sym->n_type & 0xeeU) != 0x0eU || !sym->n_sect ||
+        !va || va < img->vmlow || va >= img->vmhigh ||
+        bytes > img->vmhigh - va || (witness && (va & 3)))
+        return 0;
+
+    FOR_EACH_LC(img, l) {
+        const struct seg64 *seg = (const void *)l;
+        const struct sect64 *sec;
+        u32_t i;
+        int overlaps;
+
+        if (l->cmd != LC_SEGMENT_64)
+            continue;
+        overlaps = seg->vmsize && va < seg->vmaddr + seg->vmsize &&
+            seg->vmaddr < va + bytes;
+        if (overlaps && (++containing != 1 ||
+            strncmp(seg->segname, segment, sizeof(seg->segname)) ||
+            seg->initprot != prot || seg->maxprot != prot ||
+            va < seg->vmaddr || !fits(va - seg->vmaddr, bytes, seg->vmsize)))
+            return 0;
+        sec = (const void *)(seg + 1);
+        for (i = 0; i < seg->nsects; i++, sec++) {
+            ++section_index;
+            if (!sec->size)
+                continue;
+            if (sec->addr < seg->vmaddr ||
+                !fits(sec->addr - seg->vmaddr, sec->size, seg->vmsize))
+                return 0;
+            if (va >= sec->addr + sec->size || sec->addr >= va + bytes)
+                continue;
+            if (!overlaps || ++matched != 1 || section_index != sym->n_sect ||
+                strncmp(sec->segname, segment, sizeof(sec->segname)) ||
+                va < sec->addr || !fits(va - sec->addr, bytes, sec->size))
+                return 0;
+            if (witness) {
+                if ((strncmp(sec->sectname, "__data", sizeof(sec->sectname)) &&
+                    strncmp(sec->sectname, "__common", sizeof(sec->sectname)) &&
+                    strncmp(sec->sectname, "__bss", sizeof(sec->sectname))) ||
+                    (sec->flags & 0x80000400U) || (sec->flags & 0xffU) > 1)
+                    return 0;
+            } else if (strncmp(sec->sectname, "__text", sizeof(sec->sectname)) ||
+                !(sec->flags & 0x80000400U) || (sec->flags & 0xffU)) {
+                return 0;
+            }
+            /* Regular bytes (including the terminal instruction) have to
+             * be present in the copied segment, not a VM-only tail or hole. */
+            if (!(sec->flags & 0xffU) &&
+                (!fits(sec->addr - seg->vmaddr, sec->size, seg->filesize) ||
+                sec->offset != seg->fileoff + (sec->addr - seg->vmaddr)))
+                return 0;
+        }
+    }
+    return containing == 1 && matched == 1;
+}
+
+int macho_x86_fat_diag_layout(const struct xnu_image_x86 *img, int selected)
+{
+    const struct symtab_lc *st;
+    const struct nlist64 *nl, *witness = NULL, *complete = NULL;
+    const char *strs;
+    unsigned int i, symtabs = 0;
+    static const char witness_name[] = "_linux64_smoke_fat_diag_verified";
+    static const char complete_name[] = "_xnufatdiag_probe_complete";
+
+    if (!img || !img->file || !img->symtab || img->slide ||
+        (selected != 0 && selected != 1))
+        return 0;
+    st = img->symtab;
+    nl = (const void *)(img->file + st->symoff);
+    strs = (const char *)img->file + st->stroff;
+    for (i = 0; i < st->nsyms; i++) {
+        const u32_t x = nl[i].n_strx;
+        const struct nlist64 **slot = NULL;
+
+        if (x >= st->strsize)
+            continue;
+        if (sizeof(witness_name) <= st->strsize - x &&
+            !memcmp(strs + x, witness_name, sizeof(witness_name)))
+            slot = &witness;
+        else if (sizeof(complete_name) <= st->strsize - x &&
+            !memcmp(strs + x, complete_name, sizeof(complete_name)))
+            slot = &complete;
+        if (!slot)
+            continue;
+        /* Recognize the declaration even if renamed, incomplete, duplicate
+         * or undefined. Ordinary boot must not enter this diagnostic image. */
+        if (!selected || *slot)
+            return 0;
+        *slot = &nl[i];
+    }
+    if (!selected)
+        return 1;
+    if (img->filetype != MH_EXECUTE || !witness || !complete ||
+        img->vmhigh <= img->vmlow)
+        return 0;
+    FOR_EACH_LC(img, l) {
+        if (l->cmd == LC_SYMTAB && ++symtabs != 1)
+            return 0;
+    }
+    return symtabs == 1 && fat_diag_span(img, witness, 1) &&
+        fat_diag_span(img, complete, 0) &&
+        (complete->n_value < witness->n_value ||
+        complete->n_value - witness->n_value >= 4);
+}
+
 /* Slide the in-memory Mach-O load commands, as iBoot does for a static KC. */
 int macho_x86_slide_header(struct xnu_image_x86 *img, u64_t *mh_unslid)
 {

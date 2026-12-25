@@ -43,6 +43,7 @@ source = r'''
 #include <stdbool.h>
 #include "fki.h"
 #include "guest_rng_verify.h"
+#include "fki_disk_bounce.h"
 #define PAGE_SIZE 4096UL
 #define __aligned(x) __attribute__((aligned(x)))
 #define READ_ONCE(x) (x)
@@ -286,6 +287,20 @@ int main(void) {
     deny_before_dispatch(&f,KERNEL_ROOT,8);
     kernel_tables_registration.state.task_roots=NULL;
     f.l.smoke_storage_transport=0;
+    /* FAT diagnostic is also confined to the canonical kernel root, may
+     * not register any process roots, enter user mode or use an alt root. */
+    f.l.smoke_fat_diag=1;
+    deny_pair(&f,LINUX64_CALL_PMAP_REGISTER,F,U);
+    deny_pair(&f,LINUX64_CALL_PMAP_UNREGISTER,F,U);
+    assert(actual.cr3==KERNEL_ROOT);
+    assert(fixture_hook(LINUX64_CALL_USER_ENTER,0x100001000ULL,0)==1&&!n_user_enter);
+    assert(strstr(last_error,"prohibited for FAT diagnostic fixture"));
+    kernel_tables_registration.state.task_roots=&f.r;
+    deny_before_dispatch(&f,KERNEL_ROOT,8);
+    kernel_tables_registration.state.task_roots=NULL;
+    f.l.desc.smoke_root=5*P;deny_before_dispatch(&f,KERNEL_ROOT,8);
+    f.l.desc.smoke_root=0;
+    f.l.smoke_fat_diag=0;
     assert(fixture_hook(LINUX64_CALL_USER_ENTER,0x100001000ULL,0)==0&&n_user_enter==1);
     capture_valid=false;
     unsigned before=root_side_effects;

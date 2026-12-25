@@ -16,6 +16,7 @@
 #include "fki_disk_bounce.h"
 #include "fki_smoke_exec.h"
 #include "fki_smoke_storage_transport.h"
+#include "fki_smoke_fat_diag.h"
 #include "fki_task_roots.h"
 #include <crypto/aes.h>
 #include <crypto/sha2.h>
@@ -162,9 +163,15 @@ static bool fki_smoke_backing_matches(const struct xnu_kernel_tables_snapshot *l
 
 	_Static_assert(sizeof(fki_smoke_storage_transport_sha256) == SHA256_DIGEST_SIZE,
 	    "storage transport fixture digest size");
+	_Static_assert(sizeof(fki_smoke_fat_diag_sha256) == SHA256_DIGEST_SIZE,
+	    "FAT diagnostic fixture digest size");
 	if (!fki_disk_policy_valid(ledger) || !disk || !bytes ||
 	    bytes != fki_disk_fixture_bytes(ledger))
 		return false;
+	if (ledger->smoke_fat_diag) {
+		sha256(disk, bytes, digest);
+		return !memcmp(digest, fki_smoke_fat_diag_sha256, sizeof(digest));
+	}
 	if (ledger->smoke_storage_transport) {
 		sha256(disk, bytes, digest);
 		return !memcmp(digest, fki_smoke_storage_transport_sha256, sizeof(digest));
@@ -198,7 +205,11 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 		*out = NULL;
 		return 0;
 	}
-	if (ledger->smoke_storage_transport)
+	_Static_assert(PAGE_SIZE == 4096 && FKI_SMOKE_FAT_DIAG_BYTES / PAGE_SIZE == 4096 &&
+	    FKI_SMOKE_FAT_DIAG_BYTES % PAGE_SIZE == 0, "FAT private page count");
+	if (ledger->smoke_fat_diag)
+		name = FKI_SMOKE_FAT_DIAG_NAME;
+	else if (ledger->smoke_storage_transport)
 		name = FKI_SMOKE_STORAGE_TRANSPORT_NAME;
 	else if (ledger->smoke_exec_ramdisk)
 		name = FKI_SMOKE_EXEC_NAME;
@@ -336,7 +347,10 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		vfree(copy);
 		return err;
 	}
-	if (disk && copy->smoke_storage_transport)
+	if (disk && copy->smoke_fat_diag)
+		pr_info("xnu: synthetic read-only FAT diagnostic registered (%u bytes, SHA256 verified)\n",
+		    FKI_SMOKE_FAT_DIAG_BYTES);
+	else if (disk && copy->smoke_storage_transport)
 		pr_info("xnu: synthetic read-only storage transport registered (%u bytes, SHA256 verified)\n",
 		    FKI_SMOKE_STORAGE_TRANSPORT_BYTES);
 	else if (disk && copy->smoke_exec_ramdisk)
@@ -374,11 +388,11 @@ static int fki_root_proof_pa(const struct fki_x86_state *state,
     struct xnu_task_root_cert cert;
     int err;
 
-    if (!ledger || !state || !proof_pa || state->cs != 0x08U ||
+    if (!fki_disk_policy_valid(ledger) || !state || !proof_pa || state->cs != 0x08U ||
         !state->cr3 || (state->cr3 & ~XNU_TR_PFN))
         return -EINVAL;
     if ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1) ||
-        (roots && ledger->smoke_storage_transport))
+        (roots && (ledger->smoke_storage_transport || ledger->smoke_fat_diag)))
         return -EINVAL;
     if (stage == XNU_DESC_STAGE_BOOT) {
         if (kernel_root || (roots && roots->phase) ||
@@ -641,7 +655,8 @@ static long fki_task_pair(unsigned long call, unsigned long a1, unsigned long a2
     char trace[192];
     int err = -EINVAL, n;
 
-    if (!ledger || !roots || !actual || !capture || ledger->smoke_storage_transport ||
+    if (!fki_disk_policy_valid(ledger) || !roots || !actual || !capture ||
+        ledger->smoke_storage_transport || ledger->smoke_fat_diag ||
         stage != XNU_DESC_STAGE_READY ||
         (call != LINUX64_CALL_PMAP_REGISTER &&
         call != LINUX64_CALL_PMAP_UNREGISTER))
@@ -955,6 +970,10 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 	case LINUX64_CALL_USER_ENTER: {
 		const struct xnu_kernel_tables_snapshot *ledger =
 		    READ_ONCE(kernel_tables_registration.state.ledger);
+		if (ledger && ledger->smoke_fat_diag) {
+			pr_err("xnu: native user entry is prohibited for FAT diagnostic fixture\n");
+			return 1;
+		}
 		if (ledger && ledger->smoke_storage_transport) {
 			pr_err("xnu: native user entry is prohibited for storage transport fixture\n");
 			return 1;
@@ -980,10 +999,10 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		/* a1 is a raw CR3 value, not a dereferenceable guest pointer.
 		 * The loader owns the only bounded verification view. */
         const struct fki_x86_state *capture = fki_desc_last_guest();
-		if (!verify || !ledger || a2 || !capture || capture->cs != 0x08U ||
+		if (!verify || !fki_disk_policy_valid(ledger) || a2 || !capture || capture->cs != 0x08U ||
             capture->cr3 != a1 ||
             ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1)) ||
-            (roots && ledger->smoke_storage_transport) ||
+            (roots && (ledger->smoke_storage_transport || ledger->smoke_fat_diag)) ||
             kernel_tables_registration.state.desc_stage != XNU_DESC_STAGE_BOOT ||
             verify(ledger, a1)) {
 			pr_err("xnu: invalid KERNEL_TABLES request\n");

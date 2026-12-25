@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: APSL-2.0
 """Exercise the actual bounded read-only 994/995 reply helper with a
 synthetic immutable 64 KiB sector pattern, original Mach-O medium, and
-fixed non-executable 4 MiB transport medium. Use actual bounded mailbox walk
+fixed non-executable 4 MiB transport plus original nonbootable 16 MiB FAT
+diagnostic. Use actual bounded mailbox walk
 and separately protected guest/host aliases; deliberately make the backing
 PROT_READ and guard it. No device, filesystem, host file, VM or privilege.
 """
@@ -33,11 +34,17 @@ _Static_assert(LINUX64_RAMDISK_SIZE_BYTES==8 && LINUX64_RAMDISK_STATUS_BYTES==8 
 _Static_assert(FKI_SMOKE_DISK_BYTES==DISK_BYTES,"exact synthetic disk");
 static unsigned char *disk;
 static unsigned char exec_expected[DISK_BYTES];
-static bool is_exec, is_transport;
+static bool is_exec, is_transport, is_fat;
 static unsigned char transport_expected[FKI_SMOKE_STORAGE_TRANSPORT_BYTES];
+static unsigned char fat_expected[FKI_SMOKE_FAT_DIAG_BYTES];
 static void *disk_reserved;
-static unsigned char expected_byte(uint64_t n) {return is_transport?transport_expected[n]:is_exec?exec_expected[n]:(unsigned char)((n*37u+(n>>9)*11u+0x5au)&255u);}
-static void disk_reset(void) {reset();ledger.smoke_ramdisk=!is_exec&&!is_transport;ledger.smoke_exec_ramdisk=is_exec;ledger.smoke_storage_transport=is_transport;capture.cr3=KC_PA+ROOT_PAGE*PG;}
+static unsigned char expected_byte(uint64_t n) {return is_fat?fat_expected[n]:is_transport?transport_expected[n]:is_exec?exec_expected[n]:(unsigned char)((n*37u+(n>>9)*11u+0x5au)&255u);}
+static void disk_reset(void) {
+    reset();ledger.smoke_ramdisk=!is_exec&&!is_transport&&!is_fat;
+    ledger.smoke_exec_ramdisk=is_exec;ledger.smoke_storage_transport=is_transport;
+    ledger.smoke_fat_diag=is_fat;if(is_fat)ledger.desc.smoke_root=0;
+    capture.cr3=KC_PA+ROOT_PAGE*PG;
+}
 static int invoke(const struct xnu_kernel_tables_snapshot *l,const struct fki_x86_state *state,
     uint64_t root,unsigned int stage,unsigned long call,unsigned long a1,unsigned long a2,const unsigned char *image) {
     assert(!mprotect(guest,KC_BYTES,PROT_NONE));
@@ -49,7 +56,7 @@ static void put64(unsigned char *dst,uint64_t x) {for(unsigned int i=0;i<8;i++)d
 static void expect_size(const unsigned char *image,uint64_t root,unsigned int stage) {
     memcpy(saved,host,KC_BYTES);memcpy(boot_saved,boot_pt,BOOT_BYTES);
     unsigned char *s=saved+RNG_PAGE*PG;
-    put64(s,((uint64_t)SIZE_CALL<<32)|8);put64(s+8,image?(is_transport?FKI_SMOKE_STORAGE_TRANSPORT_BYTES:DISK_BYTES):0);
+    put64(s,((uint64_t)SIZE_CALL<<32)|8);put64(s+8,image?(is_fat?FKI_SMOKE_FAT_DIAG_BYTES:is_transport?FKI_SMOKE_STORAGE_TRANSPORT_BYTES:DISK_BYTES):0);
     assert(!invoke(&ledger,&capture,root,stage,SIZE_CALL,8,0,image));
     assert(!memcmp(saved,host,KC_BYTES)&&!memcmp(saved,guest,KC_BYTES)&&!memcmp(boot_saved,boot_pt,BOOT_BYTES));
 }
@@ -71,7 +78,7 @@ static void reject(const struct xnu_kernel_tables_snapshot *l,const struct fki_x
 #define BAD(call,a1,a2) reject(&ledger,&capture,LIVE,XNU_DESC_STAGE_READY,call,a1,a2,disk)
 #define BAD_READ(a1,a2) BAD(READ_CALL,a1,a2)
 int main(int argc,char **argv) {
-    assert(argc==2||argc==3);FILE *fp=fopen(argv[1],"rb");assert(fp&&fread(exec_expected,1,DISK_BYTES,fp)==DISK_BYTES&&fgetc(fp)==EOF&&!fclose(fp));
+    assert(argc==3||argc==4);FILE *fp=fopen(argv[1],"rb");assert(fp&&fread(exec_expected,1,DISK_BYTES,fp)==DISK_BYTES&&fgetc(fp)==EOF&&!fclose(fp));
     int fd=memfd_create("disk-mailbox-fixture",MFD_CLOEXEC);
     assert(fd>=0&&!ftruncate(fd,KC_BYTES));host=guarded_alias(fd,&host_reservation);guest=guarded_alias(fd,&guest_reservation);
     assert(host!=guest&&!close(fd));
@@ -159,8 +166,8 @@ int main(int argc,char **argv) {
     disk_reset();ledger.smoke_exec_ramdisk=0;ledger.smoke_storage_transport=1;
     assert(fki_disk_policy_valid(&ledger)&&fki_disk_fixture_bytes(&ledger)==FKI_SMOKE_STORAGE_TRANSPORT_BYTES);
     ledger.smoke_ramdisk=1;assert(!fki_disk_policy_valid(&ledger));
-    if(argc==3) {
-        fp=fopen(argv[2],"rb");
+    if(argc==4) {
+        fp=fopen(argv[3],"rb");
         assert(fp&&fread(transport_expected,1,sizeof(transport_expected),fp)==sizeof(transport_expected)&&fgetc(fp)==EOF&&!fclose(fp));
         const unsigned int bytes=sizeof(transport_expected);
         disk_reserved=mmap(NULL,bytes+2*PG,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -191,6 +198,45 @@ int main(int argc,char **argv) {
         assert(!munmap(disk_reserved,bytes+2*PG));
         puts("PASS: fixed 4 MiB transport disk bounds, READY-only mailbox, guarded immutable backing");
     }
+    // A real generated FAT16 superfloppy is a separate immutable medium.
+    fp=fopen(argv[2],"rb");assert(fp&&fread(fat_expected,1,sizeof(fat_expected),fp)==sizeof(fat_expected)&&fgetc(fp)==EOF&&!fclose(fp));
+    const unsigned int fat_bytes=sizeof(fat_expected);
+    disk_reserved=mmap(NULL,fat_bytes+2*PG,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(disk_reserved!=MAP_FAILED);disk=(unsigned char *)disk_reserved+PG;
+    assert(!mprotect(disk,fat_bytes,PROT_READ|PROT_WRITE));
+    memcpy(disk,fat_expected,fat_bytes);is_exec=is_transport=false;is_fat=true;
+    assert(!mprotect(disk,fat_bytes,PROT_READ));
+    disk_reset();assert(fki_disk_policy_valid(&ledger)&&fki_disk_fixture_bytes(&ledger)==fat_bytes);
+    expect_size(disk,LIVE,XNU_DESC_STAGE_READY);
+    // BPB, both FATs, root directory, sentinel data, old fixture limits,
+    // cross-page ranges and final sector retain the exact supplied bytes.
+    const unsigned int fat_offsets[]={0,511,512,4095,32768,33280,65535,65536,66048,82432,4*1024*1024-1,4*1024*1024,fat_bytes-512,fat_bytes-1};
+    for(unsigned int i=0;i<sizeof(fat_offsets)/sizeof(fat_offsets[0]);i++) {
+        disk_reset();expect_read(disk,fat_offsets[i],fat_offsets[i]==fat_bytes-1?1:512,0,LIVE,XNU_DESC_STAGE_READY);
+    }
+    disk_reset();expect_read(disk,fat_bytes-1,2,-EINVAL,LIVE,XNU_DESC_STAGE_READY);
+    disk_reset();expect_read(disk,fat_bytes,1,-EINVAL,LIVE,XNU_DESC_STAGE_READY);
+    disk_reset();expect_read(disk,UINT64_MAX,512,-EINVAL,LIVE,XNU_DESC_STAGE_READY);
+    disk_reset();BAD_READ(0,0);BAD_READ(0,513);BAD_READ(0,ULONG_MAX);
+    disk_reset();capture.cr3=BOOT_PA;
+    reject(&ledger,&capture,0,XNU_DESC_STAGE_BOOT,SIZE_CALL,8,0,disk);
+    reject(&ledger,&capture,0,XNU_DESC_STAGE_BOOT,READ_CALL,0,1,disk);
+    disk_reset();reject(&ledger,&capture,LIVE,XNU_DESC_STAGE_TABLES,READ_CALL,0,1,disk);
+    disk_reset();ledger.desc.smoke_root=CLONE_PAGE*PG;capture.cr3=KC_PA+CLONE_PAGE*PG;
+    assert(!fki_disk_policy_valid(&ledger));
+    reject(&ledger,&capture,0,XNU_DESC_STAGE_BOOT,READ_CALL,0,1,disk);
+    disk_reset();ledger.desc.smoke_root=CLONE_PAGE*PG;BAD_READ(0,1);
+    disk_reset();ledger.smoke_fat_diag=2;BAD_READ(0,1);
+    disk_reset();ledger.smoke_fat_diag=0;BAD_READ(0,1);
+    disk_reset();ledger.smoke_ramdisk=1;BAD_READ(0,1);
+    disk_reset();ledger.smoke_exec_ramdisk=1;BAD_READ(0,1);
+    disk_reset();ledger.smoke_storage_transport=1;BAD_READ(0,1);
+    disk_reset();reject(&ledger,&capture,LIVE,XNU_DESC_STAGE_READY,READ_CALL,0,1,NULL);
+    disk_reset();*leaf_live&=~2ULL;BAD_READ(0,1);
+    disk_reset();host[RNG_PAGE*PG+7]=0xff;BAD_READ(0,1);
+    assert(!memcmp(disk,fat_expected,fat_bytes));
+    assert(!munmap(disk_reserved,fat_bytes+2*PG));
+    puts("PASS: fixed 16 MiB FAT diagnostic bounds, no alternate root, READY-only mailbox, guarded immutable backing");
     assert(!munmap(guest_reservation,KC_BYTES+2*PG));assert(!munmap(host_reservation,KC_BYTES+2*PG));
     puts("PASS: read-only synthetic disk scalar size/read, exact sectors/ranges/errors and token, live mapping/clone proof, immutable backing");return 0;
 }
@@ -201,7 +247,11 @@ with tempfile.TemporaryDirectory(prefix="xnu-disk-bounce-") as temp:
     original.write_bytes(runpy.run_path(str(root/"tests/make-smoke-exec.py"))["generate"]())
     subprocess.run([os.environ.get("CC","cc"),"-std=gnu11","-O2","-Wall","-Wextra","-Werror","-fsanitize=undefined",
         "-I",str(root/"fki-ko"),"-I",str(root/"tests"),str(c),"-o",str(b)],check=True)
-    args=[str(b),str(original)]
+    fat=Path(temp)/"fat.bin"
+    data=runpy.run_path(str(root/"tests/make-fat-transport.py"))["generate"]()
+    assert len(data)==16777216 and hashlib.sha256(data).hexdigest()=="469bf2cdffcb80ab0bd9e5153776e082b10b55a362c32186f1eda3085dc6e2c1"
+    fat.write_bytes(data);del data
+    args=[str(b),str(original),str(fat)]
     # Keep the older test independent of e2fsprogs installations. An
     # installed pinned toolchain must reproduce the real fixed digest.
     tools=("mke2fs","debugfs")

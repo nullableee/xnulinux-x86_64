@@ -88,11 +88,12 @@ static _Alignas(4096) unsigned char copy_page[PAGE_SIZE], desc_page[PAGE_SIZE], 
 static struct page registry_phys={0x30003000ULL};
 static bool registry_live, registry_alloc_fail;
 static unsigned int registry_allocs,registry_frees;
-static _Alignas(4096) unsigned char disk_pages[FKI_SMOKE_STORAGE_TRANSPORT_BYTES];
-static struct page disk_phys[FKI_SMOKE_STORAGE_TRANSPORT_BYTES/PAGE_SIZE];
-static bool disk_live, fw_live, disk_alloc_fail, device_live, fetched_exec, fetched_storage;
+static _Alignas(4096) unsigned char disk_pages[FKI_SMOKE_FAT_DIAG_BYTES];
+static struct page disk_phys[FKI_SMOKE_FAT_DIAG_BYTES/PAGE_SIZE];
+static bool disk_live, fw_live, disk_alloc_fail, device_live, fetched_exec, fetched_storage, fetched_fat;
 static unsigned char exact_exec[FKI_SMOKE_EXEC_BYTES];
 static unsigned char exact_storage[FKI_SMOKE_STORAGE_TRANSPORT_BYTES];
+static unsigned char exact_fat[FKI_SMOKE_FAT_DIAG_BYTES];
 static size_t active_disk_bytes;
 static bool storage_available;
 static unsigned int sha_calls;
@@ -140,7 +141,7 @@ static void *vzalloc(size_t n) {
         if(registry_alloc_fail)return NULL;
         registry_live=true;registry_allocs++;memset(task_registry_page,0,sizeof(task_registry_page));return task_registry_page;
     }
-    if(n==FKI_SMOKE_DISK_BYTES||n==FKI_SMOKE_STORAGE_TRANSPORT_BYTES) {
+    if(n==FKI_SMOKE_DISK_BYTES||n==FKI_SMOKE_STORAGE_TRANSPORT_BYTES||n==FKI_SMOKE_FAT_DIAG_BYTES) {
         assert(copy_live&&!disk_live&&!fw_live);
         if(disk_alloc_fail)return NULL;
         disk_live=true;disk_allocs++;active_disk_bytes=n;memset(disk_pages,0,n);return disk_pages;
@@ -162,9 +163,9 @@ static void vfree(const void *p) {
     assert(copy_live && p==copy_page&&!disk_live&&!registry_live);copy_live=false;frees++;
 }
 static unsigned char expected_pattern(unsigned int off) {return (unsigned char)((off*37u+(off>>9)*11u+0x5au)&255u);}
-static unsigned char expected_disk(unsigned int off) {return fetched_storage?exact_storage[off]:fetched_exec?exact_exec[off]:expected_pattern(off);}
+static unsigned char expected_disk(unsigned int off) {return fetched_fat?exact_fat[off]:fetched_storage?exact_storage[off]:fetched_exec?exact_exec[off]:expected_pattern(off);}
 static void sha256(const unsigned char *data,unsigned long bytes,unsigned char *out){
-    assert(data&&bytes==(fetched_storage?FKI_SMOKE_STORAGE_TRANSPORT_BYTES:FKI_SMOKE_EXEC_BYTES)&&out);sha_calls++;assert(SHA256(data,bytes,out)==out);
+    assert(data&&bytes==(fetched_fat?FKI_SMOKE_FAT_DIAG_BYTES:fetched_storage?FKI_SMOKE_STORAGE_TRANSPORT_BYTES:FKI_SMOKE_EXEC_BYTES)&&out);sha_calls++;assert(SHA256(data,bytes,out)==out);
 }
 static struct device *root_device_register(const char *name) {
     assert(!strcmp(name,"xnulinux-smoke-ramdisk")&&!device_live&&!fw_live&&disk_live&&disk_lookups==active_disk_bytes/PAGE_SIZE);
@@ -179,11 +180,13 @@ static void root_device_unregister(struct device *dev) {
     if(fw_mode==FW_POST_RELEASE_CORRUPTED)disk_pages[0]^=1;
 }
 static int request_firmware_into_buf(const struct firmware **out,const char *name,struct device *dev,void *buf,size_t bytes) {
-    assert(out&&(!strcmp(name,FKI_SMOKE_DISK_NAME)||!strcmp(name,FKI_SMOKE_EXEC_NAME)||!strcmp(name,FKI_SMOKE_STORAGE_TRANSPORT_NAME))&&dev==&fw_dev&&dev->initialized&&buf==disk_pages&&bytes==active_disk_bytes);
+    assert(out&&(!strcmp(name,FKI_SMOKE_DISK_NAME)||!strcmp(name,FKI_SMOKE_EXEC_NAME)||!strcmp(name,FKI_SMOKE_STORAGE_TRANSPORT_NAME)||!strcmp(name,FKI_SMOKE_FAT_DIAG_NAME))&&dev==&fw_dev&&dev->initialized&&buf==disk_pages&&bytes==active_disk_bytes);
     assert(disk_live&&!fw_live&&device_live&&disk_lookups==active_disk_bytes/PAGE_SIZE&&!kernel_tables_registration.state.smoke_disk);fw_requests++;
     fetched_exec=!strcmp(name,FKI_SMOKE_EXEC_NAME);assert(fetched_exec==(bool)input.smoke_exec_ramdisk);
     fetched_storage=!strcmp(name,FKI_SMOKE_STORAGE_TRANSPORT_NAME);
-    assert(fetched_storage==(bool)input.smoke_storage_transport&&bytes==(fetched_storage?FKI_SMOKE_STORAGE_TRANSPORT_BYTES:FKI_SMOKE_DISK_BYTES));
+    fetched_fat=!strcmp(name,FKI_SMOKE_FAT_DIAG_NAME);
+    assert(fetched_storage==(bool)input.smoke_storage_transport&&fetched_fat==(bool)input.smoke_fat_diag&&
+        bytes==(fetched_fat?FKI_SMOKE_FAT_DIAG_BYTES:fetched_storage?FKI_SMOKE_STORAGE_TRANSPORT_BYTES:FKI_SMOKE_DISK_BYTES));
     if(fw_mode==FW_MISSING)return -ENOENT;
     if(fw_mode==FW_NULL_HANDLE){*out=NULL;return 0;}
     if(fw_mode==FW_NO_OUTPUT)return 0;
@@ -195,7 +198,7 @@ static int request_firmware_into_buf(const struct firmware **out,const char *nam
     if(fw_mode==FW_WRONG_PATTERN)disk_pages[active_disk_bytes-1]^=1;
     if(fw_mode==FW_WRONG_MEDIUM){
         for(unsigned int i=0;i<active_disk_bytes;i++)
-            disk_pages[i]=fetched_storage||fetched_exec?expected_pattern(i):exact_exec[i];
+            disk_pages[i]=fetched_fat||fetched_storage||fetched_exec?expected_pattern(i):exact_exec[i];
     }
     if(fw_mode==FW_TAMPER_HEADER)disk_pages[0]^=1;
     if(fw_mode==FW_TAMPER_CODE)disk_pages[4096]^=1;
@@ -204,7 +207,7 @@ static int request_firmware_into_buf(const struct firmware **out,const char *nam
 }
 static void release_firmware(const struct firmware *p) {assert(fw_live&&device_live&&p==&fw);fw_live=false;fw_releases++;}
 static void pr_info(const char *fmt,...) {
-    assert(!strcmp(fmt,fetched_storage?"xnu: synthetic read-only storage transport registered (%u bytes, SHA256 verified)\n":fetched_exec?"xnu: synthetic read-only smoke executable registered (%u bytes, SHA256 verified)\n":"xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n"));info_logs++;
+    assert(!strcmp(fmt,fetched_fat?"xnu: synthetic read-only FAT diagnostic registered (%u bytes, SHA256 verified)\n":fetched_storage?"xnu: synthetic read-only storage transport registered (%u bytes, SHA256 verified)\n":fetched_exec?"xnu: synthetic read-only smoke executable registered (%u bytes, SHA256 verified)\n":"xnu: synthetic read-only smoke ramdisk registered (%u bytes)\n"));info_logs++;
 }
 static void *fki_desc_private_page(void) { return desc_page; }
 static void fki_desc_private_reset(void) { capture_valid=false; resets++; }
@@ -262,7 +265,7 @@ static void reset(void) {
     disk_alloc_fail=registry_alloc_fail=false;missing_disk_page=-1;fw_mode=FW_GOOD;
     registry_allocs=registry_frees=0;registry_phys.pa=0x30003000ULL;
     device_error=0;device_registers=device_unregisters=0;
-    disk_allocs=disk_frees=fw_requests=fw_releases=disk_lookups=info_logs=sha_calls=0;fetched_exec=fetched_storage=false;assert(!active_disk_bytes);
+    disk_allocs=disk_frees=fw_requests=fw_releases=disk_lookups=info_logs=sha_calls=0;fetched_exec=fetched_storage=fetched_fat=false;assert(!active_disk_bytes);
     for(unsigned int i=0;i<sizeof(disk_phys)/sizeof(disk_phys[0]);i++)disk_phys[i].pa=0x30010000ULL+i*PAGE_SIZE;
     clock_value=(struct timespec64){1798131234,987654321};
     copies=frees=resets=wipes=traces=errors=entropy_calls=clock_calls=verifies=0;
@@ -270,6 +273,7 @@ static void reset(void) {
     memcpy(expected,kc,sizeof(kc));
 }
 static void choose_exec(void){input.smoke_exec_ramdisk=1;input.kc_size=EXEC_KC_BYTES;}
+static void choose_fat(void){input.smoke_fat_diag=1;input.desc.smoke_root=0;}
 static void register_valid(void) {
     assert(xnu_hook_set_kernel_tables_verify(kernel_verify,&input)==0);
     assert(copy_live && copies==1 && resets==1 && !wipes);
@@ -360,9 +364,10 @@ static void disk_registration_fail(int error,unsigned int allocations,unsigned i
     assert(!memcmp(expected,kc,sizeof(kc)));
 }
 int main(int argc,char **argv) {
-    assert(argc==2||argc==3);FILE *fp=fopen(argv[1],"rb");assert(fp&&fread(exact_exec,1,sizeof(exact_exec),fp)==sizeof(exact_exec)&&fgetc(fp)==EOF&&!fclose(fp));
-    if(argc==3) {
-        fp=fopen(argv[2],"rb");
+    assert(argc==3||argc==4);FILE *fp=fopen(argv[1],"rb");assert(fp&&fread(exact_exec,1,sizeof(exact_exec),fp)==sizeof(exact_exec)&&fgetc(fp)==EOF&&!fclose(fp));
+    fp=fopen(argv[2],"rb");assert(fp&&fread(exact_fat,1,sizeof(exact_fat),fp)==sizeof(exact_fat)&&fgetc(fp)==EOF&&!fclose(fp));
+    if(argc==4) {
+        fp=fopen(argv[3],"rb");
         assert(fp&&fread(exact_storage,1,sizeof(exact_storage),fp)==sizeof(exact_storage)&&fgetc(fp)==EOF&&!fclose(fp));
         storage_available=true;
     }
@@ -529,6 +534,52 @@ int main(int argc,char **argv) {
         unregister_valid();assert(disk_allocs==1&&disk_frees==1&&fw_requests==1&&fw_releases==1&&!registry_allocs);
         puts("PASS: actual FKI 4 MiB storage transport registration, 1024 page ownership, exact pin/release recheck, bounded READY read-only dispatch");
     }
+    /* Exact original FAT diagnostic must remain a separate READY-only
+     * nonbootable medium; all 4096 backing pages individually checked. */
+    reset();choose_fat();input.smoke_fat_diag=2;disk_registration_fail(-EINVAL,0,0,0);
+    reset();choose_fat();input.smoke_ramdisk=1;disk_registration_fail(-EINVAL,0,0,0);
+    reset();choose_fat();input.smoke_exec_ramdisk=1;disk_registration_fail(-EINVAL,0,0,0);
+    reset();choose_fat();input.smoke_storage_transport=1;disk_registration_fail(-EINVAL,0,0,0);
+    reset();choose_fat();input.desc.smoke_root=5*PAGE_SIZE;disk_registration_fail(-EINVAL,0,0,0);
+    reset();choose_fat();disk_alloc_fail=true;disk_registration_fail(-ENOMEM,0,0,0);
+    const unsigned int fat_pages[]={0,2048,4095};
+    for(unsigned int i=0;i<sizeof(fat_pages)/sizeof(fat_pages[0]);i++) {
+        const unsigned int k=fat_pages[i];
+        reset();choose_fat();missing_disk_page=(int)k;disk_registration_fail(-EACCES,1,0,0);assert(disk_lookups==k+1);
+        reset();choose_fat();input.expected.pa[0]=disk_phys[k].pa;disk_registration_fail(-EACCES,1,0,0);assert(disk_lookups==k+1);
+        reset();choose_fat();disk_phys[k].pa=input.arena_pa;disk_registration_fail(-EACCES,1,0,0);assert(disk_lookups==k+1);
+    }
+    reset();choose_fat();fw_mode=FW_MISSING;disk_registration_fail(-ENOENT,1,1,0);
+    reset();choose_fat();fw_mode=FW_NULL_HANDLE;disk_registration_fail(-ENOEXEC,1,1,0);
+    reset();choose_fat();fw_mode=FW_NO_OUTPUT;disk_registration_fail(-ENOEXEC,1,1,0);
+    for(int m=FW_SHORT;m<=FW_WRONG_BUFFER;m++) {
+        reset();choose_fat();fw_mode=m;disk_registration_fail(-ENOEXEC,1,1,1);assert(!sha_calls);
+    }
+    reset();choose_fat();fw_mode=FW_WRONG_MEDIUM;disk_registration_fail(-ENOEXEC,1,1,1);assert(sha_calls==1);
+    reset();choose_fat();fw_mode=FW_TAMPER_HEADER;disk_registration_fail(-ENOEXEC,1,1,1);assert(sha_calls==1);
+    reset();choose_fat();fw_mode=FW_WRONG_PATTERN;disk_registration_fail(-ENOEXEC,1,1,1);assert(sha_calls==1);
+    reset();choose_fat();fw_mode=FW_POST_RELEASE_CORRUPTED;disk_registration_fail(-ENOEXEC,1,1,1);assert(sha_calls==2);
+    reset();choose_fat();register_valid();
+    assert(fetched_fat&&!fetched_storage&&!fetched_exec&&disk_live&&sha_calls==2&&disk_lookups==4096&&active_disk_bytes==sizeof(exact_fat)&&!registry_live&&!kernel_tables_registration.state.task_roots&&fw_requests==1&&fw_releases==1&&!memcmp(disk_pages,exact_fat,active_disk_bytes));
+    input.smoke_fat_diag=0;input.smoke_exec_ramdisk=1;input.desc.smoke_root=5*PAGE_SIZE; /* immutable copied policy */
+    expect_reject(LINUX64_CALL_RAMDISK_SIZE,8,0);
+    capture.cr3=KC_PA+5*PAGE_SIZE;expect_reject(LINUX64_CALL_RAMDISK_SIZE,8,0);
+    expect_reject(LINUX64_CALL_RAMDISK_RW,0,512);
+    capture.cr3=KC_PA+IMG_BYTES;kernel_tables_registration.state.tables_root=capture.cr3;
+    kernel_tables_registration.state.desc_stage=XNU_DESC_STAGE_TABLES;
+    expect_reject(LINUX64_CALL_RAMDISK_SIZE,8,0);
+    expect_reject(LINUX64_CALL_RAMDISK_RW,0,512);
+    descriptor_ready();disk_reply(LINUX64_CALL_RAMDISK_SIZE,8,0,true,0);
+    const unsigned int fat_offsets[]={0,512,33280,65535,65536,66048,82432,4194303,4194304,sizeof(exact_fat)-512,sizeof(exact_fat)-1};
+    for(unsigned int i=0;i<sizeof(fat_offsets)/sizeof(fat_offsets[0]);i++)
+        disk_reply(LINUX64_CALL_RAMDISK_RW,fat_offsets[i],fat_offsets[i]==sizeof(exact_fat)-1?1:512,true,0);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,sizeof(exact_fat)-1,2,true,-EINVAL);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,sizeof(exact_fat),1,true,-EINVAL);
+    disk_reply(LINUX64_CALL_RAMDISK_RW,UINT64_MAX,512,true,-EINVAL);
+    clear_reply();expect_reject(LINUX64_CALL_RAMDISK_RW,0,513);
+    assert(sha_calls==2&&!memcmp(disk_pages,exact_fat,active_disk_bytes));
+    unregister_valid();assert(disk_allocs==1&&disk_frees==1&&fw_requests==1&&fw_releases==1&&!registry_allocs);
+    puts("PASS: actual FKI 16 MiB FAT diagnostic registration, 4096 page ownership, exact pin/release recheck, bounded READY read-only dispatch");
     puts("PASS: actual FKI RNG/UTC/disk dispatch, private immutable ledger/sector and original executable backing, SHA256 gate and firmware rollback, quiescent full mailbox wipe");
     return 0;
 }
@@ -541,7 +592,11 @@ with tempfile.TemporaryDirectory(prefix="xnu-reply-dispatch-") as temp:
     original=Path(temp)/"original-macho.bin"
     original.write_bytes(runpy.run_path(str(root/"tests/make-smoke-exec.py"))["generate"]())
     subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=undefined", "-I", str(root / "fki-ko"), str(cfile), "-o", str(binary),"-lcrypto"], check=True)
-    args=[str(binary),str(original)]
+    fat=Path(temp)/"fat.bin"
+    data=runpy.run_path(str(root/"tests/make-fat-transport.py"))["generate"]()
+    assert len(data)==16777216 and hashlib.sha256(data).hexdigest()=="469bf2cdffcb80ab0bd9e5153776e082b10b55a362c32186f1eda3085dc6e2c1"
+    fat.write_bytes(data);del data
+    args=[str(binary),str(original),str(fat)]
     tools=("mke2fs","debugfs")
     if all(shutil.which(x) and "1.47.4 (" in subprocess.run([x,"-V"],capture_output=True,text=True,check=True).stderr for x in tools):
         storage=Path(temp)/"transport.bin"

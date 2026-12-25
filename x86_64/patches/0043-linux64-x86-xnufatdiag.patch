@@ -1,0 +1,1032 @@
+diff --git a/config/MASTER b/config/MASTER
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -112,6 +112,7 @@
+ #	4.4 filesystems
+ #
+ options		MOCKFS		# Boot from an executable	# <mockfs>
++options		XNUFATDIAG	# Bounded diagnostic FAT16 root	# <xnufatdiag>
+ options		FIFO		# fifo support			# <fifo>
+ options		FDESC		# fdesc_fs support		# <fdesc>
+ options		DEVFS		# devfs support			# <devfs>
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -155,6 +155,7 @@
+ bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+ bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+ bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
++bsd/miscfs/xnufatdiag/xnufatdiag.c	optional xnufatdiag
+ 
+ bsd/miscfs/routefs/routefs_ops.c	optional routefs
+ 
+diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -98,6 +98,11 @@
+ extern  struct vfsops nullfs_vfsops;
+ extern struct vfsops bindfs_vfsops;
+ 
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++extern struct vfsops xnufatdiag_vfsops;
++extern int xnufatdiag_mountroot(mount_t, vnode_t, vfs_context_t);
++#endif
++
+ #if MOCKFS
+ extern  struct vfsops mockfs_vfsops;
+ extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+@@ -109,7 +114,10 @@
+ 	FT_ROUTEFS = 21,
+ 	FT_NULLFS = 22,
+ 	FT_BINDFS = 23,
+-	FT_MOCKFS  = 0x6D6F636B
++	FT_MOCKFS  = 0x6D6F636B,
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++	FT_XNUFATDIAG = 24
++#endif
+ };
+ 
+ int fstypenumstart = FT_BINDFS + 1;
+@@ -192,6 +200,25 @@
+ 		.vfc_sysctl = NULL
+ 	},
+ #endif /* BINDFS */
++
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++	/* Dedicated development-only diagnostic; callback is fail-closed. */
++	{
++		.vfc_vfsops = &xnufatdiag_vfsops,
++		.vfc_name = "xnufatdiag",
++		.vfc_typenum = FT_XNUFATDIAG,
++		.vfc_refcount = 0,
++		.vfc_flags = MNT_LOCAL | MNT_RDONLY | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV,
++		.vfc_mountroot = xnufatdiag_mountroot,
++		.vfc_next = NULL,
++		.vfc_reserved1 = 0,
++		.vfc_reserved2 = 0,
++		.vfc_vfsflags = VFC_VFSLOCALARGS | VFC_VFS64BITREADY,
++		.vfc_descptr = NULL,
++		.vfc_descsize = 0,
++		.vfc_sysctl = NULL
++	},
++#endif
+ 
+ #if MOCKFS
+ 	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+@@ -292,6 +319,10 @@
+ extern struct vnodeopv_desc devfs_devfd_vnodeop_opv_desc;
+ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
+ #endif /* FDESC */
++
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++extern const struct vnodeopv_desc xnufatdiag_vnodeop_desc;
++#endif
+ 
+ #if MOCKFS
+ extern const struct vnodeopv_desc mockfs_vnodeop_opv_desc;
+@@ -323,6 +354,9 @@
+ #if BINDFS
+ 	&bindfs_vnodeop_opv_desc,
+ #endif /* BINDFS */
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++	&xnufatdiag_vnodeop_desc,
++#endif
+ #if MOCKFS
+ 	&mockfs_vnodeop_opv_desc,
+ #endif /* MOCKFS */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -962,6 +962,11 @@
+ 		if (0 == (err = vfs_mountroot())) {
+ 			break;
+ 		}
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++		if (linux64_hook && PE_parse_boot_argn("linux64-smoke-fat-diag", NULL, 0)) {
++			panic("xnufatdiag: native root mount failed %d", err);
++		}
++#endif
+ 		rootdevice[0] = '\0';
+ #if CONFIG_NETBOOT
+ 		if (netboot) {
+@@ -1031,6 +1036,14 @@
+ 		}
+ 	}
+ 
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++	/* Native root lifecycle and its policy checks above are unchanged.
++	 * The diagnostic must terminate here, before imageboot, devfs or PID1. */
++	if (linux64_hook && PE_parse_boot_argn("linux64-smoke-fat-diag", NULL, 0)) {
++		extern void xnufatdiag_probe_root(void) __attribute__((noreturn));
++		xnufatdiag_probe_root();
++	}
++#endif
+ 
+ #if CONFIG_NETBOOT
+ 	if (netboot) {
+diff --git a/bsd/miscfs/xnufatdiag/xnufatdiag.c b/bsd/miscfs/xnufatdiag/xnufatdiag.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/miscfs/xnufatdiag/xnufatdiag.c
+@@ -0,0 +1,553 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/* Original, isolated FAT16 diagnostic root for an immutable test fixture.
++ * Not Apple msdosfs, a general filesystem driver, or an executable root.
++ */
++#if XNUFATDIAG && DEVELOPMENT && defined(__x86_64__)
++#include <kern/debug.h>
++#include <kern/locks.h>
++#include <kern/kalloc.h>
++#include <libkern/libkern.h>
++#include <linux64/linux64.h>
++#include <miscfs/specfs/specdev.h>
++#include <pexpert/pexpert.h>
++#include <sys/buf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/mount_internal.h>
++#include <sys/namei.h>
++#include <sys/param.h>
++#include <sys/proc_internal.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++#include <sys/vnode_internal.h>
++#if CONFIG_MACF
++#include <security/mac_framework.h>
++#endif
++
++/* Build this exact parser as part of the one opt-in diagnostic TU. Its
++ * source is byte-identical to the independently host-tested parser. */
++#include "fat16-readonly-parser.c"
++
++#define FATDIAG_SIZE (16ULL * 1024 * 1024)
++#define FATDIAG_SENTINEL_SIZE 49u
++#define FATDIAG_FLAGS (MNT_RDONLY | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV | MNT_LOCAL | MNT_ROOTFS)
++#define FATDIAG_FSTYPE 24u
++
++static LCK_GRP_DECLARE(fatdiag_lock_group, "xnufatdiag");
++static int (**fatdiag_vnodeops)(void *);
++extern boolean_t mdev_smoke_exec_device(dev_t, uint64_t);
++extern dev_t mdevlookup(int);
++
++struct fatdiag_mount;
++struct fatdiag_node {
++	struct fatdiag_mount *dm;
++	bool is_root;
++	vnode_t vp;
++	uint32_t vid;
++};
++
++struct fatdiag_mount {
++	mount_t mp;
++	struct xnu_fat16_metadata meta;
++	char name[13]; /* derived from actual, validated on-disk short name */
++	lck_mtx_t lock;
++	struct fatdiag_node root, file;
++};
++
++/* Witness observations only. Never used to authorize anything. */
++volatile uint32_t linux64_smoke_fat_diag_verified = 0;
++volatile uint64_t linux64_smoke_fat_diag_mount = 0;
++volatile uint64_t linux64_smoke_fat_diag_rootvnode = 0;
++volatile uint64_t linux64_smoke_fat_diag_devvp = 0;
++volatile uint64_t linux64_smoke_fat_diag_filevnode = 0;
++volatile uint32_t linux64_smoke_fat_diag_mount_flags = 0;
++volatile uint32_t linux64_smoke_fat_diag_rootdev = 0;
++volatile uint32_t linux64_smoke_fat_diag_fstype = 0;
++volatile uint32_t linux64_smoke_fat_diag_file_vtype = 0;
++volatile uint32_t linux64_smoke_fat_diag_root_vtype = 0;
++volatile uint32_t linux64_smoke_fat_diag_file_mode = 0;
++volatile uint64_t linux64_smoke_fat_diag_filesize = 0;
++volatile uint32_t linux64_smoke_fat_diag_bytes = 0;
++volatile uint32_t linux64_smoke_fat_diag_read_resid = 0;
++volatile uint32_t linux64_smoke_fat_diag_eof_resid = 0;
++volatile uint32_t linux64_smoke_fat_diag_missing_errno = 0;
++volatile uint32_t linux64_smoke_fat_diag_close_errno = 0;
++volatile uint32_t linux64_smoke_fat_diag_block_size = 0;
++volatile uint64_t linux64_smoke_fat_diag_block_count = 0;
++volatile uint32_t linux64_smoke_fat_diag_writable = 0;
++volatile uint8_t linux64_smoke_fat_diag_content[56] __attribute__((aligned(8))) = {0};
++
++static bool
++fatdiag_mode(void)
++{
++	return linux64_hook && PE_parse_boot_argn("linux64-smoke-fat-diag", NULL, 0);
++}
++
++/* Ordinary native buffer-cache path; invalidate each buffer so the
++ * independent mount and file reads cannot succeed via a stale cache. */
++static int
++fatdiag_sector(void *context, uint32_t lba, uint8_t out[512])
++{
++	vnode_t devvp = context;
++	buf_t bp = NULL;
++	if (lba >= XNU_FAT16_MAX_SECTORS) {
++		return EINVAL;
++	}
++	int error = buf_meta_bread(devvp, (daddr64_t)lba, DEV_BSIZE, NOCRED, &bp);
++	if (!error && (bp == NULL || buf_count(bp) != DEV_BSIZE || buf_resid(bp) != 0 ||
++	    buf_error(bp) != 0 || buf_dataptr(bp) == 0)) {
++		error = EIO;
++	}
++	if (!error) {
++		memcpy(out, (const void *)buf_dataptr(bp), DEV_BSIZE);
++	}
++	if (bp != NULL) {
++		buf_markinvalid(bp);
++		buf_brelse(bp);
++	}
++	return error;
++}
++
++static void
++fatdiag_short_name(const uint8_t name[11], char out[13])
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < 8 && name[i] != ' '; ++i) {
++		out[n++] = (char)name[i];
++	}
++	if (name[8] != ' ') {
++		out[n++] = '.';
++		for (unsigned i = 8; i < 11 && name[i] != ' '; ++i) {
++			out[n++] = (char)name[i];
++		}
++	}
++	out[n] = '\0';
++}
++
++static int
++fatdiag_vnode(struct fatdiag_node *node, vnode_t parent, vnode_t *vpp)
++{
++	struct fatdiag_mount *dm = node->dm;
++	int error;
++	*vpp = NULLVP;
++	lck_mtx_lock(&dm->lock);
++	if (node->vp != NULLVP) {
++		vnode_t vp = node->vp;
++		uint32_t vid = node->vid;
++		/* Never wait on vnode reclaim while holding the inode lock. */
++		lck_mtx_unlock(&dm->lock);
++		error = vnode_getwithvid(vp, vid);
++		if (!error) {
++			*vpp = vp;
++		}
++		return error;
++	}
++	/* Only two nodes exist. The parent of any new child is held by the
++	 * caller; a child keeps a native parent reference. No other node on
++	 * this mount can be reclaimed by vnode_create while we hold the lock. */
++	struct vnode_fsparam param = {
++		.vnfs_mp = dm->mp,
++		.vnfs_vtype = node->is_root ? VDIR : VREG,
++		.vnfs_str = "xnufatdiag",
++		.vnfs_dvp = parent,
++		.vnfs_fsnode = node,
++		.vnfs_vops = fatdiag_vnodeops,
++		.vnfs_markroot = node->is_root,
++		.vnfs_marksystem = 0,
++		.vnfs_rdev = 0,
++		.vnfs_filesize = node->is_root ? 0 : dm->meta.size,
++		.vnfs_flags = VNFS_NOCACHE | VNFS_CANTCACHE | VNFS_ADDFSREF,
++	};
++	error = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &param, vpp);
++	if (!error) {
++		node->vp = *vpp;
++		node->vid = vnode_vid(*vpp);
++	}
++	lck_mtx_unlock(&dm->lock);
++	return error;
++}
++
++int xnufatdiag_mountroot(mount_t, vnode_t, vfs_context_t);
++int
++xnufatdiag_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx)
++{
++	uint32_t block_size = 0, writable = UINT32_MAX;
++	uint64_t block_count = 0;
++	struct xnu_fat16_metadata meta;
++	if (!fatdiag_mode()) {
++		return ENODEV;
++	}
++	/* The dedicated loader binds the exact nonbootable 16MiB fixture to
++	 * an immutable md0. A normal mount request cannot reach this method.
++	 * Never let a malformed diagnostic request fall through to another FS. */
++	if (PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-exec", NULL, 0) ||
++	    PE_parse_boot_argn("linux64-smoke-storage-transport", NULL, 0) ||
++	    mp == NULL || devvp == NULLVP || mp->mnt_devvp != devvp ||
++	    (vfs_flags(mp) & FATDIAG_FLAGS) != FATDIAG_FLAGS ||
++	    !vnode_isblk(devvp) || devvp->v_specinfo == NULL ||
++	    vnode_specrdev(devvp) != rootdev || mdevlookup(0) != rootdev ||
++	    !mdev_smoke_exec_device(rootdev, FATDIAG_SIZE)) {
++		panic("xnufatdiag: bad diagnostic root device or mode");
++	}
++	/* bdevvp(rootdev) already opened the device read-only; the generic
++	 * VFC_VFSLOCALARGS unmount path owns that open and the device ref. */
++	if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&block_size, 0, ctx) ||
++	    VNOP_IOCTL(devvp, DKIOCGETBLOCKCOUNT, (caddr_t)&block_count, 0, ctx) ||
++	    VNOP_IOCTL(devvp, DKIOCISWRITABLE, (caddr_t)&writable, 0, ctx) ||
++	    block_size != DEV_BSIZE || block_count != XNU_FAT16_MAX_SECTORS || writable != 0) {
++		panic("xnufatdiag: unexpected native device geometry");
++	}
++	struct xnu_fat16_reader reader = { devvp, fatdiag_sector, (uint32_t)block_count };
++	if (xnu_fat16_inspect(&reader, &meta) != XNU_FAT16_OK ||
++	    meta.sector_count != XNU_FAT16_MAX_SECTORS || meta.size != FATDIAG_SENTINEL_SIZE) {
++		panic("xnufatdiag: malformed bounded FAT16 fixture");
++	}
++	struct fatdiag_mount *dm = kalloc_type(struct fatdiag_mount, Z_WAITOK | Z_ZERO);
++	if (dm == NULL) {
++		panic("xnufatdiag: mount allocation");
++	}
++	dm->mp = mp;
++	dm->meta = meta;
++	fatdiag_short_name(meta.name, dm->name);
++	if (strcmp(dm->name, "SENTINEL.TXT") != 0) {
++		kfree_type(struct fatdiag_mount, dm);
++		panic("xnufatdiag: unexpected fixture name");
++	}
++	lck_mtx_init(&dm->lock, &fatdiag_lock_group, LCK_ATTR_NULL);
++	dm->root.dm = dm;
++	dm->root.is_root = true;
++	dm->file.dm = dm;
++	vfs_setfsprivate(mp, dm);
++	vfs_getnewfsid(mp);
++	linux64_smoke_fat_diag_block_size = block_size;
++	linux64_smoke_fat_diag_block_count = block_count;
++	linux64_smoke_fat_diag_writable = writable;
++	return 0;
++}
++
++static int
++fatdiag_root(mount_t mp, vnode_t *vpp, __unused vfs_context_t ctx)
++{
++	struct fatdiag_mount *dm = vfs_fsprivate(mp);
++	return dm == NULL ? EINVAL : fatdiag_vnode(&dm->root, NULLVP, vpp);
++}
++
++static int
++fatdiag_unmount(mount_t mp, int flags, __unused vfs_context_t ctx)
++{
++	struct fatdiag_mount *dm = vfs_fsprivate(mp);
++	if (dm == NULL) {
++		return EINVAL;
++	}
++	int error = vflush(mp, NULLVP, (flags & MNT_FORCE) ? FORCECLOSE : 0);
++	if (error) {
++		return error;
++	}
++	if (dm->root.vp != NULLVP || dm->file.vp != NULLVP) {
++		panic("xnufatdiag: live vnode after vflush");
++	}
++	vfs_setfsprivate(mp, NULL);
++	lck_mtx_destroy(&dm->lock, &fatdiag_lock_group);
++	kfree_type(struct fatdiag_mount, dm);
++	return 0;
++}
++
++static int
++fatdiag_vfs_getattr(mount_t mp, struct vfs_attr *va, __unused vfs_context_t ctx)
++{
++	struct fatdiag_mount *dm = vfs_fsprivate(mp);
++	if (dm == NULL) {
++		return EINVAL;
++	}
++	VFSATTR_RETURN(va, f_bsize, dm->meta.sectors_per_cluster * DEV_BSIZE);
++	VFSATTR_RETURN(va, f_iosize, DEV_BSIZE);
++	VFSATTR_RETURN(va, f_blocks, dm->meta.cluster_count);
++	VFSATTR_RETURN(va, f_bavail, 0); /* read-only */
++	VFSATTR_RETURN(va, f_objcount, 2);
++	VFSATTR_RETURN(va, f_filecount, 1);
++	VFSATTR_RETURN(va, f_dircount, 1);
++	VFSATTR_RETURN(va, f_fsid, vfs_statfs(mp)->f_fsid);
++	return 0;
++}
++
++static int
++fatdiag_sync(__unused mount_t mp, __unused int flags, __unused vfs_context_t ctx)
++{
++	return 0; /* immutable: never dirty */
++}
++
++static int
++fatdiag_init(__unused struct vfsconf *conf)
++{
++	return 0; /* native vfsinit calls every registered filesystem's init */
++}
++
++struct vfsops xnufatdiag_vfsops = {
++	.vfs_init = fatdiag_init,
++	.vfs_root = fatdiag_root,
++	.vfs_unmount = fatdiag_unmount,
++	.vfs_getattr = fatdiag_vfs_getattr,
++	.vfs_sync = fatdiag_sync,
++	/* No VFS_MOUNT: normal kernel/user mount requests fail. */
++};
++
++static int
++fatdiag_lookup(struct vnop_lookup_args *ap)
++{
++	struct fatdiag_node *node = vnode_fsnode(ap->a_dvp);
++	struct componentname *cnp = ap->a_cnp;
++	*ap->a_vpp = NULLVP;
++	if (node == NULL || !node->is_root) {
++		return ENOTDIR;
++	}
++	if (cnp->cn_nameiop != LOOKUP) {
++		return EROFS;
++	}
++	if ((cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') ||
++	    (cnp->cn_namelen == 2 && memcmp(cnp->cn_nameptr, "..", 2) == 0)) {
++		int error = vnode_get(ap->a_dvp);
++		if (!error) {
++			*ap->a_vpp = ap->a_dvp;
++		}
++		return error;
++	}
++	if (cnp->cn_namelen != strlen(node->dm->name) ||
++	    memcmp(cnp->cn_nameptr, node->dm->name, cnp->cn_namelen) != 0) {
++		return ENOENT;
++	}
++	return fatdiag_vnode(&node->dm->file, ap->a_dvp, ap->a_vpp);
++}
++
++static int
++fatdiag_getattr(struct vnop_getattr_args *ap)
++{
++	struct fatdiag_node *node = vnode_fsnode(ap->a_vp);
++	struct vnode_attr *va = ap->a_vap;
++	if (node == NULL) {
++		return EINVAL;
++	}
++	uint64_t size = node->is_root ? 0 : node->dm->meta.size;
++	uint64_t alloc = node->is_root ? 0 : node->dm->meta.sectors_per_cluster * DEV_BSIZE;
++	VATTR_RETURN(va, va_type, node->is_root ? VDIR : VREG);
++	VATTR_RETURN(va, va_mode, node->is_root ? 0555 : 0444);
++	VATTR_RETURN(va, va_uid, 0);
++	VATTR_RETURN(va, va_gid, 0);
++	VATTR_RETURN(va, va_flags, 0);
++	VATTR_RETURN(va, va_nlink, node->is_root ? 2 : 1);
++	VATTR_RETURN(va, va_fileid, node->is_root ? 2 : 3);
++	VATTR_RETURN(va, va_parentid, 2);
++	VATTR_RETURN(va, va_data_size, size);
++	VATTR_RETURN(va, va_total_size, size);
++	VATTR_RETURN(va, va_data_alloc, alloc);
++	VATTR_RETURN(va, va_total_alloc, alloc);
++	VATTR_RETURN(va, va_iosize, DEV_BSIZE);
++	return 0;
++}
++
++static int
++fatdiag_open(struct vnop_open_args *ap)
++{
++	if (ap->a_mode & (FWRITE | O_TRUNC | O_CREAT | FAPPEND)) {
++		return EROFS;
++	}
++	if ((ap->a_mode & FEXEC) || !(ap->a_mode & FREAD)) {
++		return EACCES;
++	}
++	return 0;
++}
++
++static int
++fatdiag_read(struct vnop_read_args *ap)
++{
++	struct fatdiag_node *node = vnode_fsnode(ap->a_vp);
++	if (node == NULL || node->is_root) {
++		return EISDIR;
++	}
++	if (uio_rw(ap->a_uio) != UIO_READ || uio_offset(ap->a_uio) < 0) {
++		return EINVAL;
++	}
++	uint64_t off = (uint64_t)uio_offset(ap->a_uio);
++	if (off >= node->dm->meta.size || uio_resid(ap->a_uio) == 0) {
++		return 0;
++	}
++	uint8_t content[FATDIAG_SENTINEL_SIZE];
++	size_t actual = 0;
++	vnode_t devvp = node->dm->mp->mnt_devvp;
++	struct xnu_fat16_reader reader = { devvp, fatdiag_sector, node->dm->meta.sector_count };
++	int error = vnode_getwithref(devvp);
++	if (error) {
++		return error;
++	}
++	enum xnu_fat16_result ret = xnu_fat16_read_short(&reader, node->dm->meta.name,
++	    content, sizeof(content), &actual);
++	vnode_put(devvp);
++	if (ret != XNU_FAT16_OK || actual != node->dm->meta.size) {
++		return EIO;
++	}
++	int count = (int)MIN((uint64_t)uio_resid(ap->a_uio), actual - off);
++	return uiomove((const char *)content + off, count, ap->a_uio);
++}
++
++static int
++fatdiag_reclaim(struct vnop_reclaim_args *ap)
++{
++	struct fatdiag_node *node = vnode_fsnode(ap->a_vp);
++	if (node == NULL) {
++		return EINVAL;
++	}
++	struct fatdiag_mount *dm = node->dm;
++	lck_mtx_lock(&dm->lock);
++	if (node->vp != ap->a_vp) {
++		panic("xnufatdiag: reclaim identity mismatch");
++	}
++	node->vp = NULLVP;
++	node->vid = 0;
++	vnode_clearfsnode(ap->a_vp);
++	vnode_removefsref(ap->a_vp);
++	lck_mtx_unlock(&dm->lock);
++	return 0;
++}
++
++static int fatdiag_unsupported(__unused void *ap) { return ENOTSUP; }
++static int fatdiag_readonly(__unused void *ap) { return EROFS; }
++static int fatdiag_noop(__unused void *ap) { return 0; }
++#define DIAG_VOP(name, fn) { &vnop_##name##_desc, (int (*)(void *))(fn) }
++static const struct vnodeopv_entry_desc fatdiag_vnode_entries[] = {
++	DIAG_VOP(default, fatdiag_unsupported),
++	DIAG_VOP(lookup, fatdiag_lookup),
++	DIAG_VOP(getattr, fatdiag_getattr),
++	DIAG_VOP(open, fatdiag_open),
++	DIAG_VOP(close, fatdiag_noop),
++	DIAG_VOP(read, fatdiag_read),
++	DIAG_VOP(write, fatdiag_readonly),
++	DIAG_VOP(setattr, fatdiag_readonly),
++	DIAG_VOP(fsync, fatdiag_noop),
++	DIAG_VOP(inactive, fatdiag_noop),
++	DIAG_VOP(reclaim, fatdiag_reclaim),
++	{ NULL, NULL },
++};
++const struct vnodeopv_desc xnufatdiag_vnodeop_desc = {
++	.opv_desc_vector_p = &fatdiag_vnodeops,
++	.opv_desc_ops = fatdiag_vnode_entries,
++};
++
++/* Debugger stop site. Even without a debugger the fixture never reaches
++ * user execution; normal root-auth policy is not overridden. */
++void xnufatdiag_probe_complete(void) __attribute__((noinline, noreturn));
++void
++xnufatdiag_probe_complete(void)
++{
++	panic("xnufatdiag: diagnostic complete; stop before PID1");
++}
++
++void xnufatdiag_probe_root(void) __attribute__((noreturn));
++void
++xnufatdiag_probe_root(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	struct nameidata nd = {};
++	struct vnode_attr va;
++	uint8_t bytes[FATDIAG_SENTINEL_SIZE], eof = 0xa5;
++	int error, resid = -1, eof_resid = -1, close_error;
++	int mode = FREAD | O_NOFOLLOW_ANY;
++	mount_t mp = mountlist.tqh_first;
++	vnode_t rv = rootvnode, vp;
++	if (!fatdiag_mode() || mp == NULL || rv == NULLVP || rootvp == NULLVP ||
++	    vnode_mount(rv) != mp || !vnode_isdir(rv) || !vnode_isvroot(rv) ||
++	    kernproc == NULL || kernproc->p_fd.fd_cdir != rv ||
++	    mp->mnt_vtable == NULL || mp->mnt_vtable->vfc_typenum != FATDIAG_FSTYPE ||
++	    strcmp(mp->mnt_vtable->vfc_name, "xnufatdiag") != 0 ||
++	    strcmp(mp->mnt_vfsstat.f_fstypename, "xnufatdiag") != 0 ||
++	    (vfs_flags(mp) & FATDIAG_FLAGS) != FATDIAG_FLAGS ||
++	    mp->mnt_devvp != rootvp || vnode_specrdev(rootvp) != rootdev ||
++	    !mdev_smoke_exec_device(rootdev, FATDIAG_SIZE) || vfs_fsprivate(mp) == NULL) {
++		panic("xnufatdiag: installed native root mismatch");
++	}
++	/* Ordinary lookup/open authorization, then the native vnode read
++	 * wrapper including MAC hooks. No IO_NOAUTH or direct vnode shortcut. */
++	NDINIT(&nd, LOOKUP, OP_OPEN, USEDVP | NOCROSSMOUNT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T("SENTINEL.TXT"), ctx);
++	nd.ni_dvp = rv;
++	nd.ni_rootdir = rv;
++	nd.ni_flag = NAMEI_ROOTDIR;
++	VATTR_INIT(&va);
++	error = vn_open_auth(&nd, &mode, &va, NULLVP);
++	if (error) {
++		panic("xnufatdiag: native open failed %d", error);
++	}
++	vp = nd.ni_vp;
++	if (vp == NULLVP || vnode_mount(vp) != mp || !vnode_isreg(vp)) {
++		panic("xnufatdiag: native file vnode mismatch");
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_data_size);
++	VATTR_WANTED(&va, va_type);
++#if CONFIG_MACF
++	error = mac_vnode_check_stat(ctx, NOCRED, vp);
++	if (error) {
++		panic("xnufatdiag: native stat MAC denied %d", error);
++	}
++#endif
++	error = vnode_authorize(vp, NULLVP, KAUTH_VNODE_READ_ATTRIBUTES | KAUTH_VNODE_READ_SECURITY, ctx);
++	if (error || vnode_getattr(vp, &va, ctx) ||
++	    !VATTR_IS_SUPPORTED(&va, va_mode) || !VATTR_IS_SUPPORTED(&va, va_type) ||
++	    !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_mode != 0444 ||
++	    va.va_type != VREG || va.va_data_size != FATDIAG_SENTINEL_SIZE) {
++		panic("xnufatdiag: native attributes rejected");
++	}
++	memset(bytes, 0xa5, sizeof(bytes));
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)bytes, sizeof(bytes), 0,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, kernproc);
++	if (error || resid != 0 ||
++	    memcmp(bytes, "XNULinux FAT16 fixture: read-only text sentinel.\n", sizeof(bytes)) != 0) {
++		panic("xnufatdiag: native file read failed");
++	}
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)&eof, 1, (off_t)va.va_data_size,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &eof_resid, kernproc);
++	if (error || eof_resid != 1 || eof != 0xa5) {
++		panic("xnufatdiag: native EOF failed");
++	}
++	struct nameidata missing = {};
++	NDINIT(&missing, LOOKUP, OP_LOOKUP, USEDVP | NOCROSSMOUNT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T("MISSING.TXT"), ctx);
++	missing.ni_dvp = rv;
++	missing.ni_rootdir = rv;
++	missing.ni_flag = NAMEI_ROOTDIR;
++	error = namei(&missing);
++	nameidone(&missing);
++	if (error != ENOENT || missing.ni_vp != NULLVP) {
++		panic("xnufatdiag: missing path did not fail natively");
++	}
++	linux64_smoke_fat_diag_missing_errno = error;
++	/* Drop the ordinary open usecount, hold only the existing iocount
++	 * until terminal observation. This path cannot return to production. */
++	close_error = vn_close(vp, mode, ctx);
++	if (close_error) {
++		panic("xnufatdiag: native close failed %d", close_error);
++	}
++	linux64_smoke_fat_diag_close_errno = close_error;
++	linux64_smoke_fat_diag_mount = (uintptr_t)mp;
++	linux64_smoke_fat_diag_rootvnode = (uintptr_t)rv;
++	linux64_smoke_fat_diag_devvp = (uintptr_t)rootvp;
++	linux64_smoke_fat_diag_filevnode = (uintptr_t)vp;
++	linux64_smoke_fat_diag_mount_flags = (uint32_t)vfs_flags(mp);
++	linux64_smoke_fat_diag_rootdev = (uint32_t)rootdev;
++	linux64_smoke_fat_diag_fstype = (uint32_t)mp->mnt_vtable->vfc_typenum;
++	linux64_smoke_fat_diag_file_vtype = (uint32_t)vnode_vtype(vp);
++	linux64_smoke_fat_diag_root_vtype = (uint32_t)vnode_vtype(rv);
++	linux64_smoke_fat_diag_file_mode = va.va_mode;
++	linux64_smoke_fat_diag_filesize = va.va_data_size;
++	linux64_smoke_fat_diag_bytes = sizeof(bytes) - (uint32_t)resid;
++	linux64_smoke_fat_diag_read_resid = resid;
++	linux64_smoke_fat_diag_eof_resid = eof_resid;
++	for (unsigned i = 0; i < sizeof(bytes); ++i) {
++		linux64_smoke_fat_diag_content[i] = bytes[i];
++	}
++	linux64_smoke_fat_diag_verified = 1;
++	xnufatdiag_probe_complete();
++}
++#endif /* XNUFATDIAG && DEVELOPMENT && __x86_64__ */
+diff --git a/bsd/miscfs/xnufatdiag/fat16-readonly-parser.c b/bsd/miscfs/xnufatdiag/fat16-readonly-parser.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/miscfs/xnufatdiag/fat16-readonly-parser.c
+@@ -0,0 +1,275 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#include "fat16-readonly-parser.h"
++
++struct volume {
++    const struct xnu_fat16_reader *reader;
++    uint32_t reads, spc, fatsz, fat1, fat2, root, root_sectors, data, clusters;
++};
++
++static uint16_t le16(const uint8_t *p)
++{
++    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
++}
++
++static uint32_t le32(const uint8_t *p)
++{
++    return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
++        ((uint32_t)p[3] << 24);
++}
++
++static int equal(const uint8_t *a, const uint8_t *b, size_t n)
++{
++    for (size_t i = 0; i < n; ++i)
++        if (a[i] != b[i]) return 0;
++    return 1;
++}
++
++static int zero(const uint8_t *a, size_t n)
++{
++    for (size_t i = 0; i < n; ++i)
++        if (a[i] != 0) return 0;
++    return 1;
++}
++
++static int short_name_valid(const uint8_t *name)
++{
++    /* Deliberately narrow portable test profile, no aliases, long names,
++     * path separators, Unicode, case conversion, or special DOS characters. */
++    int pad = 0;
++    if (name[0] == ' ') return 0;
++    for (unsigned i = 0; i < 11; ++i) {
++        uint8_t ch = name[i];
++        if (i == 8) pad = 0;
++        if (ch == ' ') { pad = 1; continue; }
++        if (pad || !((ch >= 'A' && ch <= 'Z') ||
++                     (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
++            return 0;
++    }
++    return 1;
++}
++
++static enum xnu_fat16_result
++sector(struct volume *v, uint32_t lba, uint8_t *data)
++{
++    if (lba >= v->reader->sectors || v->reads >= XNU_FAT16_MAX_READS)
++        return XNU_FAT16_INVALID;
++    ++v->reads;
++    return v->reader->read_sector(v->reader->context, lba, data) == 0 ?
++        XNU_FAT16_OK : XNU_FAT16_IO;
++}
++
++static int cluster_valid(const struct volume *v, uint16_t cl)
++{
++    return cl >= 2 && (uint32_t)cl < v->clusters + 2u;
++}
++
++static enum xnu_fat16_result
++read_geometry(struct volume *v)
++{
++    uint8_t b[XNU_FAT16_SECTOR_BYTES];
++    enum xnu_fat16_result r = sector(v, 0, b);
++    if (r != XNU_FAT16_OK) return r;
++    /* This is a data-only superfloppy, not a partition parser. Require the
++     * known FAT boot/BPB shape and an entirely empty boot-code area. */
++    if (b[0] != 0xeb || b[2] != 0x90 || le16(b+510) != 0xaa55u ||
++        le16(b+11) != XNU_FAT16_SECTOR_BYTES || b[16] != 2 ||
++        b[21] != 0xf8 || b[38] != 0x29 || le32(b+28) || le32(b+32) ||
++        !equal(b+54, (const uint8_t *)"FAT16   ", 8) ||
++        !zero(b+62, 448))
++        return XNU_FAT16_INVALID;
++    uint32_t total = le16(b+19), root_entries = le16(b+17);
++    v->spc = b[13];
++    v->fat1 = le16(b+14);
++    v->fatsz = le16(b+22);
++    if (total != v->reader->sectors || v->spc == 0 || v->spc > 8 ||
++        (v->spc & (v->spc - 1)) || v->fat1 == 0 || v->fat1 > 16 ||
++        v->fatsz == 0 || v->fatsz > 128 ||
++        root_entries == 0 || root_entries > 1024 || root_entries % 16)
++        return XNU_FAT16_INVALID;
++    /* Every add/multiply below has operands bounded above. In particular
++     * metadata sizes are independent of any offsets supplied by the caller. */
++    v->fat2 = v->fat1 + v->fatsz;
++    v->root = v->fat2 + v->fatsz;
++    v->root_sectors = root_entries / 16;
++    v->data = v->root + v->root_sectors;
++    if (v->data >= total) return XNU_FAT16_INVALID;
++    v->clusters = (total - v->data) / v->spc;
++    if (v->clusters < 4085 || v->clusters >= 65525 ||
++        (v->clusters + 2) * 2 > v->fatsz * XNU_FAT16_SECTOR_BYTES)
++        return XNU_FAT16_INVALID;
++    return XNU_FAT16_OK;
++}
++
++/* Read a FAT16 entry from both copies; never follow inconsistent FATs.
++ * Only entries used by this targeted read are compared, not the whole FAT. */
++static enum xnu_fat16_result
++fat_entry(struct volume *v, uint16_t cl, uint16_t *value)
++{
++    uint8_t b[XNU_FAT16_SECTOR_BYTES];
++    uint32_t offset = (uint32_t)cl * 2;
++    uint32_t s = offset / XNU_FAT16_SECTOR_BYTES, p = offset % XNU_FAT16_SECTOR_BYTES;
++    if (s >= v->fatsz) return XNU_FAT16_INVALID;
++    enum xnu_fat16_result r = sector(v, v->fat1 + s, b);
++    if (r != XNU_FAT16_OK) return r;
++    uint16_t first = le16(b+p);
++    r = sector(v, v->fat2 + s, b);
++    if (r != XNU_FAT16_OK) return r;
++    if (le16(b+p) != first) return XNU_FAT16_INVALID;
++    *value = first;
++    return XNU_FAT16_OK;
++}
++
++static enum xnu_fat16_result
++lookup_single(struct volume *v, struct xnu_fat16_metadata *metadata)
++{
++    uint8_t b[XNU_FAT16_SECTOR_BYTES];
++    int end = 0, found = 0, labels = 0;
++    for (uint32_t i = 0; i < v->root_sectors; ++i) {
++        enum xnu_fat16_result r = sector(v, v->root+i, b);
++        if (r != XNU_FAT16_OK) return r;
++        for (unsigned j = 0; j < XNU_FAT16_SECTOR_BYTES; j += 32) {
++            const uint8_t *e = b+j;
++            if (e[0] == 0) end = 1;
++            if (end) {
++                /* The generated test profile has no stale directory data. */
++                if (!zero(e, 32)) return XNU_FAT16_INVALID;
++                continue;
++            }
++            uint8_t attr = e[11];
++            uint16_t cl = le16(e+26);
++            uint32_t sz = le32(e+28);
++            if (e[0] == 0xe5 || le16(e+20) || !short_name_valid(e))
++                return XNU_FAT16_INVALID;
++            if (attr == 0x08) {
++                if (++labels > 1 || cl || sz) return XNU_FAT16_INVALID;
++                continue;
++            }
++            /* No LFN, subdirectories or deleted entries. Names are inert
++             * short-name bytes, never host device names. Read-only regular
++             * files only; FAT attributes are not POSIX execution permissions.
++             * This diagnostic profile contains exactly one root file. */
++            if (found || !(attr & 1) || (attr & 0xd8) ||
++                !cluster_valid(v, cl) || !sz)
++                return XNU_FAT16_INVALID;
++            found = 1;
++            for (unsigned k = 0; k < sizeof(metadata->name); ++k)
++                metadata->name[k] = e[k];
++            metadata->first_cluster = cl;
++            metadata->attributes = attr;
++            metadata->size = sz;
++        }
++    }
++    return found ? XNU_FAT16_OK : XNU_FAT16_NOT_FOUND;
++}
++
++#define MAX_CHAIN (XNU_FAT16_MAX_FILE_BYTES / XNU_FAT16_SECTOR_BYTES)
++
++/* Both public entry points share exactly this validation. No mount, device
++ * manipulation, or authority decision occurs here. */
++static enum xnu_fat16_result
++prepare(struct volume *v, struct xnu_fat16_metadata *metadata,
++        uint16_t chain[MAX_CHAIN], uint32_t *chain_count)
++{
++    if (!v->reader || !v->reader->read_sector || !v->reader->sectors ||
++        v->reader->sectors > XNU_FAT16_MAX_SECTORS)
++        return XNU_FAT16_INVALID;
++    enum xnu_fat16_result r = read_geometry(v);
++    if (r != XNU_FAT16_OK) return r;
++    uint16_t next = 0;
++    r = fat_entry(v, 0, &next);
++    if (r != XNU_FAT16_OK) return r;
++    if (next != 0xfff8) return XNU_FAT16_INVALID;
++    r = fat_entry(v, 1, &next);
++    if (r != XNU_FAT16_OK) return r;
++    if (next != 0xffff) return XNU_FAT16_INVALID;
++    r = lookup_single(v, metadata);
++    if (r != XNU_FAT16_OK) return r;
++    if (metadata->size > XNU_FAT16_MAX_FILE_BYTES) return XNU_FAT16_NO_SPACE;
++    uint32_t per_cluster = v->spc * XNU_FAT16_SECTOR_BYTES;
++    uint32_t count = (metadata->size + per_cluster - 1) / per_cluster;
++    if (!count || count > MAX_CHAIN) return XNU_FAT16_INVALID;
++    uint16_t cl = metadata->first_cluster;
++    for (uint32_t i = 0; i < count; ++i) {
++        if (!cluster_valid(v, cl)) return XNU_FAT16_INVALID;
++        for (uint32_t j = 0; j < i; ++j)
++            if (chain[j] == cl) return XNU_FAT16_INVALID;
++        chain[i] = cl;
++        r = fat_entry(v, cl, &next);
++        if (r != XNU_FAT16_OK) return r;
++        if (i+1 == count) {
++            if (next < 0xfff8) return XNU_FAT16_INVALID;
++        } else if (!cluster_valid(v, next)) {
++            return XNU_FAT16_INVALID;
++        }
++        cl = next;
++    }
++    metadata->sectors_per_cluster = v->spc;
++    metadata->data_lba = v->data;
++    metadata->sector_count = v->reader->sectors;
++    metadata->cluster_count = v->clusters;
++    *chain_count = count;
++    return XNU_FAT16_OK;
++}
++
++enum xnu_fat16_result
++xnu_fat16_inspect(const struct xnu_fat16_reader *reader,
++                  struct xnu_fat16_metadata *metadata)
++{
++    if (!metadata) return XNU_FAT16_INVALID;
++    struct xnu_fat16_metadata local = {0};
++    *metadata = local;
++    struct volume v = {.reader = reader};
++    uint16_t chain[MAX_CHAIN];
++    uint32_t count = 0;
++    enum xnu_fat16_result r = prepare(&v, &local, chain, &count);
++    if (r == XNU_FAT16_OK) *metadata = local;
++    return r;
++}
++
++enum xnu_fat16_result
++xnu_fat16_read_short(const struct xnu_fat16_reader *reader,
++                    const uint8_t name[11], uint8_t *out, size_t capacity,
++                    size_t *actual)
++{
++    if (!actual) return XNU_FAT16_INVALID;
++    *actual = 0;
++    if (!name || !out || !short_name_valid(name)) return XNU_FAT16_INVALID;
++    struct xnu_fat16_metadata metadata = {0};
++    struct volume v = {.reader = reader};
++    uint16_t chain[MAX_CHAIN];
++    uint32_t count = 0;
++    enum xnu_fat16_result r = prepare(&v, &metadata, chain, &count);
++    if (r != XNU_FAT16_OK) return r;
++    if (!equal(metadata.name, name, sizeof(metadata.name))) return XNU_FAT16_NOT_FOUND;
++    uint32_t length = metadata.size;
++    if (length > capacity) return XNU_FAT16_NO_SPACE;
++    uint8_t b[XNU_FAT16_SECTOR_BYTES];
++    size_t written = 0;
++    for (uint32_t i = 0; i < count && written < length; ++i) {
++        /* cluster_valid guarantees the complete cluster is in the volume. */
++        uint32_t lba = v.data + ((uint32_t)chain[i] - 2) * v.spc;
++        if (lba < v.data || lba >= reader->sectors ||
++            v.spc > reader->sectors - lba) {
++            r = XNU_FAT16_INVALID;
++            goto failed;
++        }
++        for (uint32_t j = 0; j < v.spc && written < length; ++j) {
++            r = sector(&v, lba+j, b);
++            if (r != XNU_FAT16_OK) goto failed;
++            size_t n = length - written;
++            if (n > sizeof(b)) n = sizeof(b);
++            for (size_t k = 0; k < n; ++k)
++                out[written+k] = b[k];
++            written += n;
++        }
++    }
++    if (written != length) {
++        r = XNU_FAT16_INVALID;
++        goto failed;
++    }
++    *actual = written;
++    return XNU_FAT16_OK;
++failed:
++    for (size_t i = 0; i < written; ++i) out[i] = 0;
++    return r;
++}
+diff --git a/bsd/miscfs/xnufatdiag/fat16-readonly-parser.h b/bsd/miscfs/xnufatdiag/fat16-readonly-parser.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/miscfs/xnufatdiag/fat16-readonly-parser.h
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#ifndef XNU_FAT16_READONLY_PARSER_H
++#define XNU_FAT16_READONLY_PARSER_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* Original source-level diagnostic reader, not an XNU filesystem driver.
++ * The caller must authenticate the immutable fixture before parsing. No
++ * filesystem namespace, mount, permissions, device access or execution.
++ * Supports only small clean unpartitioned FAT16 test volumes, 512-byte
++ * sectors, two FAT copies, root-directory regular 8.3 read-only files.
++ */
++#define XNU_FAT16_SECTOR_BYTES 512u
++#define XNU_FAT16_MAX_SECTORS 32768u
++#define XNU_FAT16_MAX_FILE_BYTES 4096u
++#define XNU_FAT16_MAX_READS 128u
++
++struct xnu_fat16_reader {
++    void *context;
++    /* Read exactly one bounded sector into out. Nonzero is a failure. */
++    int (*read_sector)(void *context, uint32_t lba,
++                       uint8_t out[XNU_FAT16_SECTOR_BYTES]);
++    uint32_t sectors;
++};
++
++enum xnu_fat16_result {
++    XNU_FAT16_OK = 0,
++    XNU_FAT16_INVALID,
++    XNU_FAT16_IO,
++    XNU_FAT16_NOT_FOUND,
++    XNU_FAT16_NO_SPACE
++};
++
++/* name is an 11-byte uppercase, space-padded DOS short name, not a path.
++ * On error *actual is set to zero; on I/O failure during file reads, any
++ * bytes already copied by this function are cleared. Does not verify SHA
++ * or authenticate origin; this is only an independent structural reader.
++ */
++/* Structurally inspect the sole read-only root file. Like read_short, this
++ * does not authenticate the fixture. The caller must pin immutable bytes.
++ * Metadata is published only on success, without reading file contents. */
++struct xnu_fat16_metadata {
++    uint8_t name[11];
++    uint8_t attributes;
++    uint16_t first_cluster;
++    uint32_t size;
++    uint32_t sectors_per_cluster;
++    uint32_t data_lba;
++    uint32_t sector_count;
++    uint32_t cluster_count;
++};
++
++enum xnu_fat16_result
++xnu_fat16_inspect(const struct xnu_fat16_reader *reader,
++                   struct xnu_fat16_metadata *metadata);
++
++enum xnu_fat16_result
++xnu_fat16_read_short(const struct xnu_fat16_reader *reader,
++                     const uint8_t name[11], uint8_t *out, size_t capacity,
++                     size_t *actual);
++
++#endif

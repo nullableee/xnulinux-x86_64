@@ -116,6 +116,101 @@ static void test_hosted_layout(void)
 	assert(!macho_x86_hosted_layout(&img, VM, d, d+8)); /* W+X data */
 }
 
+static void test_fat_diag_layout(void)
+{
+    struct fixture f = {0};
+    struct xnu_image_x86 img = {0};
+    struct mh64 *h = header(&f, 0, MH_EXECUTE);
+    const u64_t d = VM + 0x1000, entry = VM + 512;
+    struct seg64 *text = test_section(h, "__TEXT", 5, VM, 64);
+    struct seg64 *data = test_section(h, "__DATA", 3, d, 16);
+    struct sect64 *ts = (void *)(text + 1), *ds = (void *)(data + 1);
+    struct symtab_lc *syms = command(h, LC_SYMTAB, sizeof(*syms));
+    struct nlist64 *n = (void *)(f.b + SYMOFF);
+    static const char names[] = "\0_linux64_smoke_fat_diag_verified\0_xnufatdiag_probe_complete";
+    static const char first[] = "_linux64_smoke_fat_diag_verified";
+    const unsigned int string_offset = 800;
+
+    text->filesize = 640;
+    strcpy(ts->sectname, "__text"); ts->addr = entry; ts->offset = 512;
+    ts->flags = 0x80000400U;
+    strcpy(ds->sectname, "__common"); ds->flags = 1;
+    syms->nsyms = 2; syms->symoff = SYMOFF;
+    syms->stroff = string_offset; syms->strsize = sizeof(names);
+    memcpy(f.b + string_offset, names, sizeof(names));
+    n[0] = (struct nlist64){ .n_strx = 1, .n_type = 0x0f, .n_sect = 2, .n_value = d + 4 };
+    n[1] = (struct nlist64){ .n_strx = 1 + sizeof(first), .n_type = 0x0f, .n_sect = 1, .n_value = entry };
+    assert(!macho_x86_load(&img, f.b, sizeof(f.b), ~0UL));
+    assert(macho_x86_fat_diag_layout(&img, 1));
+    assert(!macho_x86_fat_diag_layout(&img, 0));
+    assert(!macho_x86_fat_diag_layout(&img, 2));
+    syms->nsyms = 0;
+    assert(macho_x86_fat_diag_layout(&img, 0));
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    syms->nsyms = 1;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    assert(!macho_x86_fat_diag_layout(&img, 0));
+    syms->nsyms = 2;
+    n[0].n_strx = 1 + sizeof(first); /* missing witness, duplicate stop */
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    n[0].n_strx = 1;
+    n[2] = n[0]; syms->nsyms = 3;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    syms->nsyms = 2;
+    n[0].n_type = 0x01; /* undefined declaration cannot be a witness */
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    assert(!macho_x86_fat_diag_layout(&img, 0));
+    n[0].n_type = 0x0f;
+    n[0].n_sect = 1;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    n[0].n_sect = 2;
+    n[0].n_value = d + 5;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    n[0].n_value = d + 16;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    n[0].n_value = d + 4;
+    ds->size = 7; /* fourth witness byte outside the section */
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    ds->size = 16;
+    data->maxprot = 7;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    data->maxprot = 3; data->initprot = 7;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    data->initprot = 3;
+    strcpy(ds->sectname, "__unrelated");
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    strcpy(ds->sectname, "__common"); ds->flags = 0x80000401U;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    ds->flags = 1;
+    n[1].n_value = d + 4; /* alias witness */
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    n[1].n_value = entry + 64;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    n[1].n_value = entry;
+    text->initprot = 3;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    text->initprot = 5;
+    ts->flags = 0;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    ts->flags = 0x80000400U;
+    ts->offset = 513;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    ts->offset = 512;
+    text->filesize = 512;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    text->filesize = 640;
+    img.filetype = MH_FILESET;
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+    img.filetype = MH_EXECUTE;
+    assert(macho_x86_fat_diag_layout(&img, 1));
+
+    /* An overlapping section in another segment cannot supply the same
+     * diagnostic symbol, even though its declared section is still good. */
+    test_section(h, "__DATA", 3, d, 16);
+    assert(!macho_x86_load(&img, f.b, sizeof(f.b), ~0UL));
+    assert(!macho_x86_fat_diag_layout(&img, 1));
+}
+
 static void check_hosted_file(const char *path)
 {
 	struct xnu_image_x86 img = {0};
@@ -173,9 +268,10 @@ int main(int argc, char **argv)
 	fe->fileoff = EMBED;
 	assert(macho_x86_load(&img, f.b, SYMOFF, ~0UL) == -ENOEXEC);
 	test_hosted_layout();
+	test_fat_diag_layout();
 	assert(argc <= 2);
 	if (argc == 2)
 		check_hosted_file(argv[1]);
-	puts("PASS: x86_64 thin/fileset parsing, copying, RIP, symbols, bounds, hosted RX/RW layout");
+	puts("PASS: x86_64 thin/fileset parsing, copying, RIP, symbols, bounds, hosted RX/RW layout, FAT diagnostic declarations");
 	return 0;
 }

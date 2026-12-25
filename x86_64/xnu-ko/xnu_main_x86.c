@@ -53,6 +53,9 @@ MODULE_PARM_DESC(smoke_exec_ramdisk, "Opt in to the fixed generated read-only MO
 static bool smoke_storage_transport;
 module_param(smoke_storage_transport, bool, 0444);
 MODULE_PARM_DESC(smoke_storage_transport, "Opt in to the fixed generated read-only nonbootable GPT/ext2 transport fixture");
+static bool smoke_fat_diag;
+module_param(smoke_fat_diag, bool, 0444);
+MODULE_PARM_DESC(smoke_fat_diag, "Opt in to the dedicated read-only nonbootable FAT16 diagnostic fixture");
 static int nr_cpus = 1;
 module_param(nr_cpus, int, 0444);
 static int allow_unhosted;
@@ -209,7 +212,9 @@ static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *d
 	snapshot->smoke_ramdisk = smoke_ramdisk;
 	snapshot->smoke_exec_ramdisk = smoke_exec_ramdisk;
 	snapshot->smoke_storage_transport = smoke_storage_transport;
-	if (!xnu_desc_layout_valid(snapshot) || !fki_rng_bounce_layout_valid(snapshot) ||
+	snapshot->smoke_fat_diag = smoke_fat_diag;
+	if ((smoke_fat_diag && snapshot->desc.smoke_root) ||
+	    !xnu_desc_layout_valid(snapshot) || !fki_rng_bounce_layout_valid(snapshot) ||
 	    memchr_inv((const char *)mem.kc.va + snapshot->rng_offset, 0,
 	    LINUX64_REPLY_PAGE_SIZE)) {
 		kfree(snapshot);
@@ -1287,7 +1292,7 @@ static int __init xnu_x86_init(void)
 	int err;
 
 	if ((unsigned int)smoke_ramdisk + (unsigned int)smoke_exec_ramdisk +
-	    (unsigned int)smoke_storage_transport > 1) {
+	    (unsigned int)smoke_storage_transport + (unsigned int)smoke_fat_diag > 1) {
 		pr_err("xnu86: select only one synthetic read-only ramdisk fixture\n");
 		return -EINVAL;
 	}
@@ -1305,6 +1310,21 @@ static int __init xnu_x86_init(void)
 		}
 	} else if (boot_line && strstr(boot_line, "linux64-smoke-storage-transport")) {
 		pr_err("xnu86: storage transport boot line requires its distinct fixture opt-in\n");
+		return -EINVAL;
+	}
+	/* The FAT diagnostic is a separate source-built DEVELOPMENT artifact
+	 * and immutable data-only fixture. Neither the alias nor boot line
+	 * authenticates it; the prepared controller pins its reviewed digest. */
+	if (smoke_fat_diag) {
+		if (!image || strcmp(image, "xnulinux-hosted-fatdiag.kernel") ||
+		    !boot_line || strcmp(boot_line,
+		    "-v mmio_uart=0 rd=md0 linux64-smoke-fat-diag")) {
+			pr_err("xnu86: FAT diagnostic requires the exact prepared firmware and boot line\n");
+			return -EINVAL;
+		}
+	} else if ((image && !strcmp(image, "xnulinux-hosted-fatdiag.kernel")) ||
+	    (boot_line && strstr(boot_line, "linux64-smoke-fat-diag"))) {
+		pr_err("xnu86: FAT diagnostic requires its distinct fixture opt-in\n");
 		return -EINVAL;
 	}
 	if (!conservative_boot || kprintf_probe || allow_unhosted) {
@@ -1375,6 +1395,17 @@ static int __init xnu_x86_init(void)
 			fki_blob_put(blob);
 			return -ENOEXEC;
 		}
+	}
+
+	/* Never enter a dedicated diagnostic as an ordinary kernel (even if
+	 * renamed). On its own mode, require exact linked RW/RX witnesses and
+	 * no alternate root. FKI separately pins the data-only storage and
+	 * rejects task/user execution; this check does not grant authorization. */
+	if (!macho_x86_fat_diag_layout(&img, smoke_fat_diag) ||
+	    (smoke_fat_diag && macho_x86_sym(&img, "_linux64_smoke_alt_root"))) {
+		pr_err("xnu86: invalid or unselected FAT diagnostic DEVELOPMENT declaration\n");
+		fki_blob_put(blob);
+		return -ENOEXEC;
 	}
 
 	total = (u64_t)ram_mb << 20;

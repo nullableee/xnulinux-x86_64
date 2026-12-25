@@ -94,7 +94,23 @@ int main(void)
     assert(actual == sizeof(sentinel)-1 && !memcmp(result+1,sentinel,actual));
     assert(result[0] == 0xa5 && result[1+actual] == 0xa5);
     assert(m.reads <= XNU_FAT16_MAX_READS);
-    puts("PASS: generated original read-only FAT16 sentinel, bounded reads");
+    struct xnu_fat16_metadata meta;
+    m.fail_lba = 161; /* inspecting metadata must not read file contents */
+    m.reads = 0;
+    assert(xnu_fat16_inspect(&reader, &meta) == XNU_FAT16_OK);
+    assert(!memcmp(meta.name,target,11) && meta.attributes == 0x21 &&
+           meta.first_cluster == 2 && meta.size == sizeof(sentinel)-1 &&
+           meta.sectors_per_cluster == 2 && meta.data_lba == 161 &&
+           meta.sector_count == SECTORS && meta.cluster_count == 16303);
+    m.fail_lba = UINT32_MAX;
+    /* The metadata name derives from actual bytes, not a constant. */
+    memcpy(m.bytes+ENTRY, missing, 11);
+    m.reads = 0;
+    assert(xnu_fat16_inspect(&reader,&meta) == XNU_FAT16_OK &&
+           !memcmp(meta.name,missing,11));
+    check_failure(target, sizeof(result)-2, XNU_FAT16_NOT_FOUND);
+    memcpy(m.bytes+ENTRY, target, 11);
+    puts("PASS: generated original read-only FAT16 sentinel, bounded reads and actual metadata");
 
     check_failure(missing, sizeof(result)-2, XNU_FAT16_NOT_FOUND);
     check_failure(invalid_name, sizeof(result)-2, XNU_FAT16_INVALID);
@@ -143,6 +159,16 @@ int main(void)
     set32(ENTRY+28, sizeof(sentinel)-1);
     memcpy(m.bytes+ENTRY+32, m.bytes+ENTRY, 32);
     check_failure(target, sizeof(result)-2, XNU_FAT16_INVALID);
+    /* A second distinct file also invalidates the one-file profile. */
+    memcpy(m.bytes+ENTRY+32, missing, 11);
+    check_failure(target, sizeof(result)-2, XNU_FAT16_INVALID);
+    memset(&meta, 0xa5, sizeof(meta));
+    m.reads = 0;
+    assert(xnu_fat16_inspect(&reader, &meta) == XNU_FAT16_INVALID);
+    for (unsigned i = 0; i < sizeof(meta.name); ++i) assert(!meta.name[i]);
+    assert(!meta.attributes && !meta.first_cluster && !meta.size &&
+           !meta.sectors_per_cluster && !meta.data_lba &&
+           !meta.sector_count && !meta.cluster_count);
     memset(m.bytes+ENTRY+32, 0, 32);
     corrupt_byte(DATA-1, 0x01, XNU_FAT16_INVALID);
 
@@ -174,6 +200,9 @@ int main(void)
     fat16(3, 4);
     check_failure(target, sizeof(result)-2, XNU_FAT16_INVALID); /* extra cluster */
     fat16(3, 0xffff);
+    m.reads = 0;
+    assert(xnu_fat16_inspect(&reader, &meta) == XNU_FAT16_OK);
+    assert(meta.size == size && meta.first_cluster == 2);
     for (unsigned i = 0; i < size; ++i) m.bytes[DATA+i] = (uint8_t)(i*17u+9u);
     fill_result();
     assert(xnu_fat16_read_short(&reader,target,result+1,size,&actual) == XNU_FAT16_OK);

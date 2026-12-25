@@ -42,6 +42,9 @@ Native IIG preflight proves generated pairs and IDs, not complete Apple ABI.
 XNU_LINUX_MOCKFS=1 enables the upstream MOCKFS option for this DEVELOPMENT
 smoke build only, using a private MASTER config copy. Default 0 keeps normal
 configuration. Runtime mounting requires the separate explicit smoke gate.
+XNU_LINUX_FAT_DIAG=1 selects a dedicated DEVELOPMENT-only xnufatdiag
+fixture kernel using the same private MOCKFS baseline plus XNUFATDIAG.
+Default 0 excludes all diagnostic registration and witness code.
 HELP
 }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
@@ -54,6 +57,10 @@ esac
 [[ $# == 4 ]] || { usage >&2; exit 2; }
 mockfs=${XNU_LINUX_MOCKFS:-0}
 [[ $mockfs == 0 || $mockfs == 1 ]] || fail 'XNU_LINUX_MOCKFS must be 0 or 1.'
+fat_diag=${XNU_LINUX_FAT_DIAG:-0}
+[[ $fat_diag == 0 || $fat_diag == 1 ]] || fail 'XNU_LINUX_FAT_DIAG must be 0 or 1.'
+# Keep the same known native baseline for the dedicated diagnostic build.
+[[ $fat_diag == 0 ]] || mockfs=1
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 && $EUID != 0 ]] || fail 'Use an ordinary user on x86_64 Linux.'
 src=$(realpath -e -- "$1")
 build=$(realpath -m -- "$2")
@@ -115,8 +122,10 @@ mkdir -p "$run/bin" "$run/probe" "$run/tmp"
 mockfs_master=
 if [[ $mockfs == 1 ]]; then
     mockfs_master="$run/mockfs-config"
-    python3 "$here/linux/stage-mockfs-config.py" "$src/config" "$mockfs_master" > "$run/mockfs-config.json" \
-        || fail 'Unable to stage private development MOCKFS configuration.'
+    config_args=()
+    [[ $fat_diag == 0 ]] || config_args+=(--fat-diag)
+    python3 "$here/linux/stage-mockfs-config.py" "$src/config" "$mockfs_master" "${config_args[@]}" > "$run/mockfs-config.json" \
+        || fail 'Unable to stage private development filesystem configuration.'
 fi
 export TMPDIR="$run/tmp"
 export XNU_LINUX_TC="$tc" XNU_LINUX_SDK="$sdk" XNU_LINUX_SDK_VERSION="$version"
@@ -204,7 +213,7 @@ export MIGCC="$run/bin/darwin-clang" MIGCOM="$migcom" SDKROOT="$sdk"
     "$target_cc" --version
     "$target_cxx" --version
     sha256sum "$src/config/MASTER.x86_64" "$src/osfmk/i386/i386_init.c" "$sdk/SDKSettings.json"
-    printf 'development_mockfs=%s\n' "$mockfs"
+    printf 'development_mockfs=%s\ndevelopment_fat_diag=%s\n' "$mockfs" "$fat_diag"
     if [[ -n $mockfs_master ]]; then
         sha256sum "$run/mockfs-config.json" "$mockfs_master/MASTER" "$mockfs_master/MASTER.x86_64"
     fi
@@ -537,7 +546,18 @@ file -b "$kernel" | grep -q 'Mach-O 64-bit x86_64 executable' || fail 'Built ker
 for sym in _vstart _linux64_hook _linux64_slide; do
     grep -q " $sym$" "$run/kernel-symbols.txt" || fail "Missing hosted kernel symbol $sym"
 done
-cp -- "$kernel" "$run/xnu-hosted.kernel"
-sha256sum "$run/xnu-hosted.kernel" > "$run/xnu-hosted.kernel.sha256"
-cat "$run/xnu-hosted.kernel.sha256"
-echo "PASS: built hosted x86_64 Mach-O; not boot-tested. Output: $run/xnu-hosted.kernel"
+artifact=xnu-hosted.kernel
+if [[ $fat_diag == 1 ]]; then
+    artifact=xnulinux-hosted-fatdiag.kernel
+    for sym in _linux64_smoke_fat_diag_verified _xnufatdiag_probe_complete; do
+        grep -q " $sym$" "$run/kernel-symbols.txt" || fail "Missing diagnostic symbol $sym"
+    done
+else
+    if grep -Eq ' (_linux64_smoke_fat_diag_verified|_xnufatdiag_probe_complete)$' "$run/kernel-symbols.txt"; then
+        fail 'Unexpected dedicated diagnostic code in normal kernel.'
+    fi
+fi
+cp -- "$kernel" "$run/$artifact"
+sha256sum "$run/$artifact" > "$run/$artifact.sha256"
+cat "$run/$artifact.sha256"
+echo "PASS: built hosted x86_64 Mach-O; not boot-tested. Output: $run/$artifact"

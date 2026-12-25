@@ -58,7 +58,9 @@ prologue = r'''
 static char *image = "mock.kernel", *boot_line = "-v", *cmdline_copy;
 static int ram_mb = 128, nr_cpus = 1, allow_unhosted, kprintf_probe;
 static int conservative_boot = 1;
-static int smoke_ramdisk, smoke_exec_ramdisk, smoke_storage_transport;
+static int smoke_ramdisk, smoke_exec_ramdisk, smoke_storage_transport, smoke_fat_diag;
+enum fat_declaration { FAT_ABSENT, FAT_VALID, FAT_BAD };
+static enum fat_declaration fat_decl;
 enum storage_fault {
     STORAGE_OK, STORAGE_NO_WITNESS, STORAGE_UNALIGNED_WITNESS,
     STORAGE_OUT_OF_RANGE_WITNESS, STORAGE_NO_STOP, STORAGE_OUT_OF_RANGE_STOP,
@@ -223,6 +225,12 @@ u64_t macho_x86_sym(struct xnu_image_x86 *p, const char *name) {
     if (!strcmp(name, "_linux64_smoke_alt_root"))
         return storage_missing == STORAGE_ALTROOT ? VLOW + PAGE_SIZE : 0;
     return VLOW + PAGE_SIZE;
+}
+int macho_x86_fat_diag_layout(const struct xnu_image_x86 *p, int selected) {
+    assert(p == &img && blob_live && selected == smoke_fat_diag);
+    /* The actual production symbol/section parser is tested separately in
+     * macho-loader.c; here ensure every mode uses its declaration gate. */
+    return selected ? (fat_decl == FAT_VALID && p->filetype == MH_EXECUTE) : fat_decl == FAT_ABSENT;
 }
 int macho_x86_boot_trap_span(const struct xnu_image_x86 *p, u64_t va) {
     assert(p == &img && va == STORAGE_STOP);
@@ -416,6 +424,71 @@ int main(void) {
     for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
     test_stage(SUCCESS);
     smoke_storage_transport = 0; image = old_image; boot_line = old_line;
+
+    /* FAT diagnostic is isolated from every previous fixture. Alias and
+     * boot argument alone are not authorization, and a renamed diagnostic
+     * declaration cannot quietly enter an ordinary execution path. */
+    allocs = releases = arena_zeroes = args_copies = runs = 0;
+    image = "xnulinux-hosted-fatdiag.kernel";
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    image = old_image;
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-fat-diag";
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    boot_line = old_line;
+    fat_decl = FAT_VALID;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs);
+    check_empty();
+    fat_decl = FAT_BAD;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs);
+    check_empty();
+    smoke_fat_diag = 1;
+    image = "xnulinux-hosted-fatdiag.kernel";
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-fat-diag";
+    smoke_ramdisk = 1;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    smoke_ramdisk = 0; smoke_exec_ramdisk = 1;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    smoke_exec_ramdisk = 0; smoke_storage_transport = 1;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    smoke_storage_transport = 0;
+    image = old_image;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    image = "xnulinux-hosted-fatdiag.kernel";
+    boot_line = old_line;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-fat-diag linux64-smoke-exec";
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    boot_line = "-v mmio_uart=0 rd=md1 linux64-smoke-fat-diag";
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-fat-diag";
+    fat_decl = FAT_ABSENT;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs);
+    check_empty();
+    fat_decl = FAT_BAD;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs);
+    check_empty();
+    fat_decl = FAT_VALID;
+    storage_missing = STORAGE_FILESET;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs);
+    check_empty();
+    storage_missing = STORAGE_ALTROOT;
+    assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs);
+    check_empty();
+    storage_missing = STORAGE_OK;
+    for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
+    test_stage(SUCCESS);
+    smoke_fat_diag = 0; fat_decl = FAT_ABSENT;
+    image = old_image; boot_line = old_line;
+    test_stage(SUCCESS);
     puts("PASS: actual loader init tears down original arena and all views/callbacks on staged faults and success");
     return 0;
 }

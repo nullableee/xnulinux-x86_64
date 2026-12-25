@@ -4,6 +4,7 @@
 
 #include "fki_rng_bounce.h"
 #include "fki_smoke_storage_transport.h"
+#include "fki_smoke_fat_diag.h"
 #ifdef __KERNEL__
 #include <linux/string.h>
 #else
@@ -20,14 +21,15 @@ static inline unsigned char fki_smoke_disk_byte(unsigned int offset)
 }
 
 /* Only one immutable generated medium may be registered at a time.
- * Separate flags distinguish the two 64KiB fixtures and the 4MiB
- * non-executable transport fixture. */
+ * Separate flags distinguish the two 64KiB fixtures, 4MiB non-executable
+ * transport, and 16MiB nonbootable FAT diagnostic. No FAT alternate root. */
 static inline int
 fki_disk_policy_valid(const struct xnu_kernel_tables_snapshot *l)
 {
 	return l && l->smoke_ramdisk <= 1 && l->smoke_exec_ramdisk <= 1 &&
-	    l->smoke_storage_transport <= 1 &&
-	    l->smoke_ramdisk + l->smoke_exec_ramdisk + l->smoke_storage_transport <= 1;
+	    l->smoke_storage_transport <= 1 && l->smoke_fat_diag <= 1 &&
+	    l->smoke_ramdisk + l->smoke_exec_ramdisk + l->smoke_storage_transport +
+	    l->smoke_fat_diag <= 1 && (!l->smoke_fat_diag || !l->desc.smoke_root);
 }
 
 /* Derived solely from validated, immutable host policy, never guest bytes. */
@@ -36,6 +38,8 @@ fki_disk_fixture_bytes(const struct xnu_kernel_tables_snapshot *l)
 {
 	if (!fki_disk_policy_valid(l))
 		return 0;
+	if (l->smoke_fat_diag)
+		return FKI_SMOKE_FAT_DIAG_BYTES;
 	if (l->smoke_storage_transport)
 		return FKI_SMOKE_STORAGE_TRANSPORT_BYTES;
 	return (l->smoke_ramdisk || l->smoke_exec_ramdisk) ? FKI_SMOKE_DISK_BYTES : 0;
@@ -75,7 +79,7 @@ _Static_assert(LINUX64_RAMDISK_DATA_OFFSET + LINUX64_RAMDISK_MAX_READ <=
  * The guest is parked, not concurrently accessing the mailbox. Real guests
  * must have reached the descriptor-ready stage; the only early exception
  * is the exact verified original synthetic alternate-root fixture; the
- * storage transport medium is READY-only. */
+ * storage transport and FAT diagnostic media are READY-only. */
 static inline int
 fki_disk_bounce(const struct xnu_kernel_tables_snapshot *l,
     const struct fki_x86_state *capture, uint64_t tables_root,
@@ -90,7 +94,8 @@ fki_disk_bounce(const struct xnu_kernel_tables_snapshot *l,
 	if (!fki_disk_policy_valid(l) || !capture ||
 	    !!bytes != !!disk ||
 	    (stage != XNU_DESC_STAGE_READY &&
-	    (l->smoke_storage_transport || stage != XNU_DESC_STAGE_BOOT || !l->desc.smoke_root ||
+	    (l->smoke_storage_transport || l->smoke_fat_diag ||
+	    stage != XNU_DESC_STAGE_BOOT || !l->desc.smoke_root ||
 	    l->desc.smoke_root >= l->desc.image_size ||
 	    l->desc.smoke_root > ~(uint64_t)0 - l->kc_pa ||
 	    capture->cr3 != l->kc_pa + l->desc.smoke_root)))

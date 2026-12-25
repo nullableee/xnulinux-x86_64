@@ -50,6 +50,8 @@ struct xnu_kernel_tables_snapshot {
 	unsigned int smoke_exec_ramdisk;
 	/* Distinct opt-in original non-executable storage transport fixture. */
 	unsigned int smoke_storage_transport;
+	/* Distinct opt-in original nonbootable FAT16 diagnostic fixture. */
+	unsigned int smoke_fat_diag;
 };
 
 /* The boot page-table walk is restricted to the KC scratch view inside the

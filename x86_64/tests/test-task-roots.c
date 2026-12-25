@@ -155,6 +155,8 @@ static void geometry_and_kernel(void)
     L_BAD(f.l.smoke_exec_ramdisk=2);
     L_BAD(f.l.smoke_ramdisk=1);
     L_BAD(f.l.smoke_storage_transport=1);
+    L_BAD(f.l.smoke_fat_diag=1);
+    L_BAD(f.l.smoke_fat_diag=2);
     L_BAD(f.l.arena_size=0);
     L_BAD(f.l.arena_size=UINT64_MAX);
     L_BAD(f.l.arena_size=32*MB);

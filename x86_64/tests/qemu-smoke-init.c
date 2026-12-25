@@ -115,11 +115,16 @@ static void run_real(void)
     int smoke_disk = access("/xnulinux-smoke-ramdisk", R_OK) == 0;
     int smoke_exec = access("/xnulinux-smoke-exec-ramdisk", R_OK) == 0;
     int smoke_storage = access("/xnulinux-smoke-storage-transport", R_OK) == 0;
-    if (smoke_disk + smoke_exec + smoke_storage > 1) end_guest(0);
+    int smoke_fat_diag = access("/xnulinux-smoke-fat-diag", R_OK) == 0;
+    if (smoke_disk + smoke_exec + smoke_storage + smoke_fat_diag > 1) end_guest(0);
     if (smoke_disk) puts("XNUSMOKE:REAL_DISK_FIXTURE_BEGIN");
     if (smoke_exec) puts("XNUSMOKE:REAL_EXEC_FIXTURE_BEGIN");
     if (smoke_storage) puts("XNUSMOKE:REAL_STORAGE_FIXTURE_BEGIN");
-    int err = load("/xnu_x86.ko", smoke_storage ?
+    if (smoke_fat_diag) puts("XNUSMOKE:REAL_FAT_DIAG_BEGIN");
+    int err = load("/xnu_x86.ko", smoke_fat_diag ?
+                   "image=xnulinux-hosted-fatdiag.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
+                   "kprintf_probe=0 allow_unhosted=0 smoke_fat_diag=1 "
+                   "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-fat-diag\"" : smoke_storage ?
                    "image=xnulinux-hosted-real.kernel ram_mb=128 nr_cpus=1 conservative_boot=1 "
                    "kprintf_probe=0 allow_unhosted=0 smoke_storage_transport=1 "
                    "boot_line=\"-v mmio_uart=0 rd=md0 linux64-smoke-storage-transport\"" : smoke_exec ?
@@ -155,7 +160,8 @@ int main(void)
         end_guest(0);
     }
     int real = access("/xnulinux-smoke-real", R_OK) == 0;
-    if (!real && access("/xnulinux-smoke-storage-transport", R_OK) == 0) end_guest(0);
+    if (!real && (access("/xnulinux-smoke-storage-transport", R_OK) == 0 ||
+                  access("/xnulinux-smoke-fat-diag", R_OK) == 0)) end_guest(0);
     if (real && pin_cpu(0) < 0) { perror("pin guest loader"); end_guest(0); }
     int err = load("/fki_x86.ko", "");
     if (err || access("/proc/fki_x86_live", R_OK) != 0) {

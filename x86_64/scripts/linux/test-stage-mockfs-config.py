@@ -38,6 +38,32 @@ class StageMockFS(unittest.TestCase):
         self.assertEqual({p.name:p.read_bytes() for p in self.src.iterdir()}, old)
         with self.assertRaises(FileExistsError): module.stage(self.src, self.dst)
 
+    def test_fat_diag_private_config_only(self):
+        master = self.src / "MASTER"
+        master.write_bytes(master.read_bytes() + b"options XNUFATDIAG # <xnufatdiag>\n")
+        old = {p.name:p.read_bytes() for p in self.src.iterdir()}
+        hashes = module.stage(self.src, self.dst, fat_diag=True)
+        new = {p.name:p.read_bytes() for p in self.dst.iterdir()}
+        self.assertEqual(new["MASTER.x86_64"], old["MASTER.x86_64"].replace(
+            b"config_iocount_trace ]", b"config_iocount_trace mockfs xnufatdiag ]"))
+        self.assertEqual(new["MASTER"], old["MASTER"])
+        self.assertEqual(hashes["input_sha256"]["MASTER"], hashes["staged_sha256"]["MASTER"])
+        self.assertEqual({p.name:p.read_bytes() for p in self.src.iterdir()}, old)
+        other = self.dst.with_name("ordinary-mockfs")
+        module.stage(self.src, other)
+        self.assertNotIn(b"xnufatdiag", (other / "MASTER.x86_64").read_bytes())
+
+    def test_fat_diag_missing_or_preselected_option_rejected(self):
+        with self.assertRaises(ValueError):
+            module.stage(self.src, self.dst, fat_diag=True)
+        master = self.src / "MASTER"
+        master.write_bytes(master.read_bytes() + b"options XNUFATDIAG # <xnufatdiag>\n")
+        x86 = self.src / "MASTER.x86_64"
+        x86.write_bytes(x86.read_bytes().replace(b"config_iocount_trace ]", b"config_iocount_trace xnufatdiag ]"))
+        with self.assertRaises(ValueError):
+            module.stage(self.src, self.dst, fat_diag=True)
+        self.assertFalse(self.dst.exists())
+
     def test_reject_ambiguous_or_already_enabled(self):
         p = self.src / "MASTER.x86_64"
         orig = p.read_bytes()

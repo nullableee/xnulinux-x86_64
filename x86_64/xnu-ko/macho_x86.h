@@ -64,5 +64,7 @@ int macho_x86_slide_header(struct xnu_image_x86 *img, u64_t *mh_unslid);
 
 int macho_x86_hib_desc_span(const struct xnu_image_x86 *img, u64_t va, u64_t size);
 int macho_x86_boot_trap_span(const struct xnu_image_x86 *img, u64_t va);
+/* Explicit FAT diagnostic declaration; no execution or authentication decision. */
+int macho_x86_fat_diag_layout(const struct xnu_image_x86 *img, int selected);
 int macho_x86_hib_altroot_span(const struct xnu_image_x86 *img, u64_t va);
 int macho_x86_rng_span(const struct xnu_image_x86 *img, u64_t va);

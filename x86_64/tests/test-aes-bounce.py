@@ -37,6 +37,7 @@ source = r'''
 #include <stdbool.h>
 #include <stdarg.h>
 #include "fki_aes_bounce.h"
+#include "fki_disk_bounce.h"
 #include "fki_task_roots.h"
 #define KOFF 8u
 #define IOFF 40u
