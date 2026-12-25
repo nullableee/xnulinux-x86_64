@@ -31,6 +31,12 @@ XNU_PROFILE_RUNTIME and XNU_PROFILE_RUNTIME_SHA256 select a verified, pinned
 single-architecture Mach-O compiler-rt profile archive for the target compiler.
 The 10.15 SDK's libcc_kext implements an incompatible older PGO ABI. Build
 the compatible archive with build-xnu-profile-runtime.sh first.
+Optional XNU_BUILTINS_RUNTIME and XNU_BUILTINS_RUNTIME_SHA256 select a
+trusted freestanding x86_64 Mach-O compiler-rt arithmetic archive. This is
+separate from the PGO runtime. Its digest, required 128-bit division exports,
+self-contained objects, actual kernel-shaped link and explicit absolute
+linker forwarding must all pass. Omit both to retain the SDK libcc_kext path.
+A requested but invalid archive never falls back to the SDK runtime.
 Optional XNU_FIREHOSE_KERNEL_ARCHIVE, XNU_FIREHOSE_KERNEL_HEADER and
 XNU_FIREHOSE_SOURCE_SHA256 must be set together. The pinned source-built
 firehose candidate and generated header are verified, and only a new private
@@ -65,6 +71,14 @@ case "${1:-}" in
     --build) mode=build; shift ;;
 esac
 [[ $# == 4 ]] || { usage >&2; exit 2; }
+builtins=0
+if [[ -n ${XNU_BUILTINS_RUNTIME:-} || -n ${XNU_BUILTINS_RUNTIME_SHA256:-} ]]; then
+    [[ ${XNU_BUILTINS_RUNTIME:-} == /* && -f ${XNU_BUILTINS_RUNTIME:-} &&
+       -r ${XNU_BUILTINS_RUNTIME:-} && ! -L ${XNU_BUILTINS_RUNTIME:-} &&
+       ${XNU_BUILTINS_RUNTIME_SHA256:-} =~ ^[[:xdigit:]]{64}$ ]] ||
+        fail 'Set absolute XNU_BUILTINS_RUNTIME and its trusted XNU_BUILTINS_RUNTIME_SHA256 together.'
+    builtins=1
+fi
 firehose=0
 if [[ -n ${XNU_FIREHOSE_KERNEL_ARCHIVE:-} || -n ${XNU_FIREHOSE_KERNEL_HEADER:-} ||
       -n ${XNU_FIREHOSE_SOURCE_SHA256:-} ]]; then
@@ -285,14 +299,38 @@ echo 'PASS: Darwin C compiler (Mach-O x86_64)'
 blockers=0
 blocked() { echo "BLOCKER: $*" >&2; blockers=$((blockers + 1)); }
 archive="$sdk/usr/local/lib/kernel/libcc_kext.a"
+builtin_link_arg=-lcc_kext
+if (( builtins )); then
+    # Stage the exact trusted archive before verifying and forwarding it.
+    # An opt-in failure cannot silently select an old SDK archive.
+    builtin_stage="$run/probe/libxnu_builtins.a"
+    builtin_link_arg="-Wl,$builtin_stage"
+    archive=
+    if [[ $builtin_stage =~ ^[a-zA-Z0-9_./+-]+$ ]] &&
+        cp -- "$XNU_BUILTINS_RUNTIME" "$builtin_stage" &&
+        bash "$here/linux/verify-builtins-archive.sh" "$builtin_stage" "$XNU_BUILTINS_RUNTIME_SHA256" > "$run/probe/builtins-archive.log" 2>&1 &&
+        "$run/bin/darwin-clang++" -### -fapple-kext -nostdlib -mmacosx-version-min=26.0 "$run/probe/target.o" \
+            "$builtin_link_arg" -o "$run/probe/unused-builtins" > "$run/probe/builtins-driver.log" 2>&1 &&
+        awk -v ld="\"$run/bin/darwin-ld\"" -v archive="\"$builtin_stage\"" \
+            '$1 == ld { for (i=2; i<=NF; i++) {
+                if ($i == archive) forwarded++
+                if ($i == "-lcc_kext" || $i == "\"-lcc_kext\"") fallback++
+            } } END { exit !(forwarded == 1 && !fallback) }' "$run/probe/builtins-driver.log"; then
+        archive="$builtin_stage"
+        printf 'builtins_runtime=%s\nbuiltins_runtime_sha256=%s\n' "$builtin_stage" "${XNU_BUILTINS_RUNTIME_SHA256,,}" >> "$run/inputs.txt"
+        echo 'PASS: freestanding arithmetic archive verified and forwarded to Darwin linker exactly once'
+    else
+        blocked "Requested builtin runtime validation or linker forwarding failed: $run/probe/builtins-*.log"
+    fi
+fi
 if [[ -s $archive ]]; then
     if bash "$here/test-linux-macho-toolchain.sh" "$target_cxx" "$run/bin/darwin-ld" "$archive" > "$run/probe/link.log" 2>&1; then
         tail -8 "$run/probe/link.log"
     else
         blocked "Kernel-shaped Mach-O link or compiler runtime failed: $run/probe/link.log"
     fi
-else
-    blocked 'Missing Mach-O libcc_kext.a in SDK.'
+elif (( ! builtins )); then
+    blocked 'Missing Mach-O libcc_kext.a in SDK; supply a separately verified freestanding builtins archive.'
 fi
 # Never let -lcc_kext silently substitute an older PGO implementation.
 # Copy into this private run before checking its digest and link that same copy.
@@ -305,7 +343,7 @@ elif [[ ! $profile_stage =~ ^[a-zA-Z0-9_./+-]+$ ]]; then
 elif cp -- "$XNU_PROFILE_RUNTIME" "$profile_stage" &&
      bash "$here/linux/verify-profile-archive.sh" "$profile_stage" "$XNU_PROFILE_RUNTIME_SHA256" > "$run/probe/profile-archive.log" 2>&1 &&
      "$run/bin/darwin-clang++" -### -fapple-kext -nostdlib -mmacosx-version-min=26.0 "$run/probe/target.o" \
-         "-Wl,$profile_stage" -lcc_kext -o "$run/probe/unused" > "$run/probe/profile-driver.log" 2>&1 &&
+         "-Wl,$profile_stage" "$builtin_link_arg" -o "$run/probe/unused" > "$run/probe/profile-driver.log" 2>&1 &&
      awk -v ld="\"$run/bin/darwin-ld\"" -v archive="\"$profile_stage\"" \
          '$1 == ld { for (i=2; i<=NF; i++) if ($i == archive) forwarded++ }
           END { exit !(forwarded == 1) }' "$run/probe/profile-driver.log"; then
@@ -449,7 +487,7 @@ host_headers=${XNU_HOST_MACHO_HEADERS:-}
 host_libdir=${XNU_HOST_MACHO_LIBDIR:-$tc/lib}
 [[ -f $host_headers/mach-o/loader.h && -f $host_headers/stuff/bytesex.h ]] || blocked 'Set XNU_HOST_MACHO_HEADERS to native cctools headers (mach-o/loader.h and stuff/bytesex.h required).'
 [[ -s $host_libdir/libmacho.a && -s $host_libdir/libstuff.a ]] || blocked 'Set XNU_HOST_MACHO_LIBDIR to native cctools libmacho.a/libstuff.a directory.'
-if [[ -f $sdk/usr/local/lib/kernel/libcc_kext.a ]] && ! "$tc/bin/lipo" -archs "$sdk/usr/local/lib/kernel/libcc_kext.a" | grep -qw x86_64; then
+if (( ! builtins )) && [[ -f $sdk/usr/local/lib/kernel/libcc_kext.a ]] && ! "$tc/bin/lipo" -archs "$sdk/usr/local/lib/kernel/libcc_kext.a" | grep -qw x86_64; then
     blocked 'SDK libcc_kext.a has no x86_64 slice.'
 fi
 # Apple makefiles still have Darwin-specific host SETUP utility recipes.
@@ -574,9 +612,10 @@ opts=(
 if [[ -n $mockfs_master ]]; then
     opts+=("MASTERCONFDIR=$mockfs_master")
 fi
-# Forward our archive before the stock kernel runtime (which some upstream
-# Clang distributions silently omit). Do not override other SDK archives.
-opts+=("LD_KERNEL_LIBS=-Wl,$profile_stage -lcc_kext" IIG="$iig_selected")
+# Keep the real PGO runtime separate from the selected arithmetic archive.
+# Defaults retain -lcc_kext; an opt-in uses only the verified absolute archive.
+# Do not override other SDK archives or the opt-in firehose source staging.
+opts+=("LD_KERNEL_LIBS=-Wl,$profile_stage $builtin_link_arg" IIG="$iig_selected")
 printf '%q ' make -j1 -C "$src" build "${opts[@]}" > "$run/make-command.txt"
 printf '\n' >> "$run/make-command.txt"
 log="$run/xnu-build.log"
