@@ -66,9 +66,12 @@ AMFI 1.0.5, AppleImage4, CoreTrust, corecrypto и CoreAnalyticsFamily.
   ненулевые интерфейсы провайдеров и успешный штатный trust-cache init.
   Уже зафиксированная остановка hosted 0041 перед entitlement-запросом
   показала пустой указатель AMFI. [Свидетельства Ring 3](ring3-evidence.md)
-- KDK точного релиза пригодится для символикации, проверки ABI и
-  breakpoint-ов. Комплект для штатной загрузки и его политики берутся
-  из той же установленной системы. [Документация Apple о KDK](https://developer.apple.com/documentation/apple-silicon/debugging-a-custom-kernel-extension)
+- Найден комплект KDK точного релиза 25F71 для символикации, проверки
+  ABI и breakpoint-ов; внутренняя подпись пакета Apple проверена.
+  Комплект для штатной загрузки и его политики берутся из той же
+  установленной системы.
+  [Метаданные KDK](tahoe-storage-and-kdk.md#exact-kernel-debug-kit-and-signed-metadata),
+  [документация Apple о KDK](https://developer.apple.com/documentation/apple-silicon/debugging-a-custom-kernel-extension).
 
 Сейчас путь доказан по исходникам XNU и метаданным точной BootKC. Реальная
 регистрация AMFI в hosted-ядре и положительный штатный вердикт exec
@@ -122,9 +125,15 @@ MH_EXECUTE, 21 load command (5 568 байт), отсутствие fileset membe
   [0009](../patches/0009-trustcache-api-stub.patch) и
   [0010](../patches/0010-sdk-header-stubs.patch) нужны только для
   компиляции; точный ABI настоящих runtime-провайдеров не установлен.
-  Наличие exact-release KDK 25F71 и этих заголовков в нём не
-  подтверждено; KDK даёт средства отладки/символы, не доказанную
-  загрузочную цепочку или реализацию отсутствующих компонентов.
+  Теперь наличие exact-release KDK 25F71 подтверждено: его внутренний
+  XAR подписан Apple Software Update, а все 164 заявленных члена
+  проверены по подписанному TOC. В main/SDK BOM присутствуют все три
+  указанных заголовка и `CodeSignature/Entitlements.h`. Это устраняет
+  неопределённость об источнике официальных заголовков, но не
+  подтверждает private ABI, полноту зависимостей или наличие настоящих
+  runtime-провайдеров в hosted-ядре. KDK даёт средства отладки/символы,
+  а не доказанную загрузочную цепочку или реализацию отсутствующих
+  компонентов. [Проверенные метаданные пакета](tahoe-storage-and-kdk.md#exact-kernel-debug-kit-and-signed-metadata).
 - Существующая в 0003 отсрочка trust-cache init предназначена для
   диагностики без провайдеров. Возврат из инициализации или отметка
   «вызвана» не доказывают установленный runtime и валидные
