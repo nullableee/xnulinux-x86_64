@@ -58,7 +58,15 @@ prologue = r'''
 static char *image = "mock.kernel", *boot_line = "-v", *cmdline_copy;
 static int ram_mb = 128, nr_cpus = 1, allow_unhosted, kprintf_probe;
 static int conservative_boot = 1;
-static int smoke_ramdisk, smoke_exec_ramdisk;
+static int smoke_ramdisk, smoke_exec_ramdisk, smoke_storage_transport;
+enum storage_fault {
+    STORAGE_OK, STORAGE_NO_WITNESS, STORAGE_UNALIGNED_WITNESS,
+    STORAGE_OUT_OF_RANGE_WITNESS, STORAGE_NO_STOP, STORAGE_OUT_OF_RANGE_STOP,
+    STORAGE_ALIAS_STOP, STORAGE_NONEXEC_STOP, STORAGE_ALTROOT, STORAGE_FILESET
+};
+static enum storage_fault storage_missing;
+#define STORAGE_WITNESS (VLOW + 2 * MiB + 4)
+#define STORAGE_STOP (VLOW + MiB + PAGE_SIZE)
 static struct xnu_image_x86 img;
 static struct fki_region ram_owner, efi_region;
 static struct xnu_ram_layout ram_layout;
@@ -190,7 +198,7 @@ int macho_x86_load(struct xnu_image_x86 *out, const void *file,
     if (fault(PARSE)) return -ENOEXEC;
     memset(out, 0, sizeof(*out));
     out->symtab = &fake_symtab;
-    out->filetype = MH_EXECUTE;
+    out->filetype = storage_missing == STORAGE_FILESET ? MH_FILESET : MH_EXECUTE;
     out->vmlow = VLOW;
     out->vmhigh = VLOW + IMG;
     out->text_vmaddr = VLOW + MiB;
@@ -198,7 +206,27 @@ int macho_x86_load(struct xnu_image_x86 *out, const void *file,
 }
 u64_t macho_x86_sym(struct xnu_image_x86 *p, const char *name) {
     assert(p == &img && name);
+    if (!strcmp(name, "_linux64_smoke_storage_verified")) {
+        assert(smoke_storage_transport);
+        if (storage_missing == STORAGE_NO_WITNESS) return 0;
+        if (storage_missing == STORAGE_UNALIGNED_WITNESS) return STORAGE_WITNESS + 1;
+        if (storage_missing == STORAGE_OUT_OF_RANGE_WITNESS) return VLOW + IMG;
+        return STORAGE_WITNESS;
+    }
+    if (!strcmp(name, "_mdev_storage_probe_complete")) {
+        assert(smoke_storage_transport);
+        if (storage_missing == STORAGE_NO_STOP) return 0;
+        if (storage_missing == STORAGE_OUT_OF_RANGE_STOP) return VLOW + IMG;
+        if (storage_missing == STORAGE_ALIAS_STOP) return STORAGE_WITNESS;
+        return STORAGE_STOP;
+    }
+    if (!strcmp(name, "_linux64_smoke_alt_root"))
+        return storage_missing == STORAGE_ALTROOT ? VLOW + PAGE_SIZE : 0;
     return VLOW + PAGE_SIZE;
+}
+int macho_x86_boot_trap_span(const struct xnu_image_x86 *p, u64_t va) {
+    assert(p == &img && va == STORAGE_STOP);
+    return storage_missing != STORAGE_NONEXEC_STOP;
 }
 int macho_x86_hosted_layout(const struct xnu_image_x86 *p, u64_t v, u64_t h, u64_t s) {
     assert(p == &img && v && h && s);
@@ -348,6 +376,46 @@ int main(void) {
     test_stage(SUCCESS);
     smoke_ramdisk = 1; test_stage(SUCCESS); smoke_ramdisk = 0;
     smoke_exec_ramdisk = 1; test_stage(SUCCESS); smoke_exec_ramdisk = 0;
+
+    /* Only the separately selected diagnostic may use the exact prepared
+     * kernel name and transport boot line; no mixed fixtures or stale
+     * boot argument, even before firmware or arena acquisition. */
+    allocs = releases = arena_zeroes = args_copies = runs = 0;
+    char *old_image = image, *old_line = boot_line;
+    image = "xnulinux-hosted-real.kernel";
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-storage-transport";
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    smoke_storage_transport = 1;
+    smoke_ramdisk = 1;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    smoke_ramdisk = 0; smoke_exec_ramdisk = 1;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    smoke_ramdisk = 1;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    smoke_ramdisk = smoke_exec_ramdisk = 0;
+    boot_line = old_line;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-storage-transport linux64-smoke-exec";
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    boot_line = "-v mmio_uart=0 rd=md0 linux64-smoke-storage-transport";
+    image = old_image;
+    assert(xnu_x86_init() == -EINVAL && !allocs && !runs);
+    check_empty();
+    image = "xnulinux-hosted-real.kernel";
+    for (storage_missing = STORAGE_NO_WITNESS; storage_missing <= STORAGE_FILESET; ++storage_missing) {
+        assert(xnu_x86_init() == -ENOEXEC && !allocs && !runs);
+        check_empty();
+    }
+    storage_missing = STORAGE_OK;
+    for (enum fail_stage stage = FIRMWARE; stage <= RUN_ABORT; ++stage) test_stage(stage);
+    test_stage(SUCCESS);
+    smoke_storage_transport = 0; image = old_image; boot_line = old_line;
     puts("PASS: actual loader init tears down original arena and all views/callbacks on staged faults and success");
     return 0;
 }

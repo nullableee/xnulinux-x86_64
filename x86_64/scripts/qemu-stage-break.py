@@ -40,6 +40,9 @@ _bsdinit_spec.loader.exec_module(bsdinit)
 _entitlement_spec=importlib.util.spec_from_file_location("qemu_pid1_entitlement_entry", HERE/"qemu_pid1_entitlement_entry.py")
 entitlement=importlib.util.module_from_spec(_entitlement_spec)
 _entitlement_spec.loader.exec_module(entitlement)
+_storage_spec = importlib.util.spec_from_file_location("qemu_storage_transport", HERE/"qemu_storage_transport.py")
+storage = importlib.util.module_from_spec(_storage_spec)
+_storage_spec.loader.exec_module(storage)
 LIMIT = 64 * 1024 * 1024
 BASE = 0xffffff8000000000
 END = BASE + (1 << 32)
@@ -84,6 +87,7 @@ RAMDISK_ENTRIES = {"dev", "proc", "sys", "home", "home/spotlight", "dev/console"
     "xnulinux-smoke-initramfs", "fki_x86.ko", "xnu_x86.ko", "lib", "lib/firmware",
     "lib/firmware/xnulinux-hosted-real.kernel", "xnulinux-smoke-real", RAMDISK_FILE, RAMDISK_MARKER}
 EXEC_RAMDISK_ENTRIES = (RAMDISK_ENTRIES - {RAMDISK_FILE,RAMDISK_MARKER}) | {EXEC_RAMDISK_FILE,EXEC_RAMDISK_MARKER}
+STORAGE_ENTRIES = (RAMDISK_ENTRIES - {RAMDISK_FILE,RAMDISK_MARKER}) | {storage.FILE,storage.MARKER}
 SECTOR_PROOF = "xnu log: LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)"
 ROOT_SELECTION = re.compile(r"^xnu log: BSD root: md0, major ([0-9]{1,3}), minor 0$")
 RAMDISK_FAILURE = re.compile(r"(?i)(?:\bLINUX64: unhandled\b|\bxnu(?::| log:)\s*panic:|"
@@ -143,10 +147,13 @@ def parse_read(spec, symbols, width):
             f"unsafe observation range: {spec}")
     return (spec, addr, width, count)
 
-def select_stage_mode(ramdisk_fixture, symbol, exec_ramdisk_fixture=False, pid1_prewake_fixture=False,pid1_ring0_fixture=False,pid1_ast_entry_fixture=False,pid1_bsdinit_entry_fixture=False,pid1_entitlement_entry_fixture=False):
+def select_stage_mode(ramdisk_fixture, symbol, exec_ramdisk_fixture=False, pid1_prewake_fixture=False,pid1_ring0_fixture=False,pid1_ast_entry_fixture=False,pid1_bsdinit_entry_fixture=False,pid1_entitlement_entry_fixture=False,storage_transport_fixture=False):
     """Opt-in fixtures allow only explicitly audited pre-exec stage stops."""
-    require(sum(map(bool,(ramdisk_fixture,exec_ramdisk_fixture,pid1_prewake_fixture,pid1_ring0_fixture,pid1_ast_entry_fixture,pid1_bsdinit_entry_fixture,pid1_entitlement_entry_fixture)))<=1,
+    require(sum(map(bool,(ramdisk_fixture,exec_ramdisk_fixture,pid1_prewake_fixture,pid1_ring0_fixture,pid1_ast_entry_fixture,pid1_bsdinit_entry_fixture,pid1_entitlement_entry_fixture,storage_transport_fixture)))<=1,
             "disk fixture modes are mutually exclusive")
+    if storage_transport_fixture:
+        require(symbol is None or symbol==storage.SYMBOL,"--storage-transport-fixture requires exact native completion entry")
+        return "--real-storage-transport",storage.SYMBOL
     if pid1_entitlement_entry_fixture:
         require(symbol is None or symbol==entitlement.SYMBOL,"--pid1-entitlement-entry-fixture requires pinned _IOCurrentTaskHasEntitlement entry")
         return "--real-exec-ramdisk",entitlement.SYMBOL
@@ -225,13 +232,22 @@ def mockfs_gdb_observations(mockfs):
     return lines
 
 
-def check_disk_initramfs(path, expected, *, file, marker, entries, payload_sha, payload=None):
+def check_disk_initramfs(path, expected, *, file, marker, entries, payload_sha, payload=None,
+                         storage_module_hashes=None):
     """Inspect newc only: exact names, read-only fixture and trusted generated
     hash, archived kernel SHA. No extraction or block-device access."""
     size = path.stat().st_size
     require(0 < size <= 256 * 1024 * 1024, "bad ramdisk initramfs size")
     found = set()
     firmware_sha = fixture_sha = None
+    sector_hashes = None
+    module_hashes = {}
+    transport = storage_module_hashes is not None
+    payload_size = storage.FIXTURE_BYTES if transport else 65536
+    if transport:
+        require(set(storage_module_hashes)=={"fki_x86.ko","xnu_x86.ko"} and
+                all(re.fullmatch(r"[0-9a-f]{64}",sha) for sha in storage_module_hashes.values()),
+                "missing exact storage module digests")
     require(re.fullmatch(r"[0-9a-f]{64}",payload_sha or ""),"missing trusted generated fixture SHA")
     with path.open("rb") as f:
         def pad():
@@ -249,30 +265,60 @@ def check_disk_initramfs(path, expected, *, file, marker, entries, payload_sha, 
             name=name[:-1].decode("ascii")
             pad()
             require(n <= size - f.tell(), "cpio payload outside archive")
+            if transport:
+                # The dedicated generated archive has no symlinks, writable
+                # disk payload, arbitrary device nodes, or untrusted ownership.
+                require(fields[2:6]==[0,0,1,0] and fields[7:9]==[0,0] and fields[12]==0,
+                        "unexpected storage archive owner/link/device/mtime fields")
+                require(fields[9:11]==([5,1] if name=="dev/console" else [0,0]),"unexpected storage archive device")
+                if name in {"dev","proc","sys","home","home/spotlight","lib","lib/firmware"}:
+                    require(mode==0o040755 and n==0,"invalid storage archive directory")
+                elif name=="dev/console":
+                    require(mode==0o020600 and n==0,"invalid storage archive console")
+                elif name=="init":
+                    require(mode==0o100755 and n>0,"invalid storage archive init")
+                elif name in {marker,"xnulinux-smoke-initramfs","xnulinux-smoke-real"}:
+                    require(mode==0o100444 and n==0,"invalid storage archive marker")
+                elif name=="TRAILER!!!":
+                    require(mode==0 and n==0,"invalid storage archive trailer")
+                else:
+                    require(mode==0o100400 and n>0,"invalid storage archive data file")
             if name == "TRAILER!!!":
                 require(n==0 and found==entries and firmware_sha==expected and fixture_sha is not None,
                         "missing fixture, unexpected archive content, or kernel SHA mismatch")
                 require(not any(f.read()), "extra data after cpio trailer")
-                return {"entries": sorted(found), "size": 65536, "sha256": fixture_sha}
+                result={"entries": sorted(found), "size": payload_size, "sha256": fixture_sha}
+                if transport:
+                    require(module_hashes==storage_module_hashes and sector_hashes is not None,
+                            "storage archive module or fixture evidence missing")
+                    result.update(module_sha256=module_hashes,sector_sha256=sector_hashes)
+                return result
             require(name in entries and name not in found, f"unexpected/duplicate fixture archive entry: {name}")
             found.add(name)
             if name == file:
-                require(mode & 0o170000 == 0o100000 and mode & 0o222 == 0 and n == 65536,
+                require(mode & 0o170000 == 0o100000 and mode & 0o222 == 0 and n == payload_size,
+                        "fixture is not exact read-only regular 4MiB storage payload" if transport else
                         "fixture is not exact read-only regular 64KiB payload")
                 content=f.read(n)
-                require(len(content)==65536,"truncated ramdisk fixture")
+                require(len(content)==payload_size,"truncated ramdisk fixture")
                 fixture_sha=hashlib.sha256(content).hexdigest()
                 require(fixture_sha==payload_sha and (payload is None or content==payload),"ramdisk fixture bytes/hash mismatch")
+                if transport:
+                    sector_hashes=storage.reference_hashes(content)
             elif name == marker:
                 require(mode & 0o170000 == 0o100000 and mode & 0o222 == 0 and n == 0, "bad explicit ramdisk marker")
-            elif name == "lib/firmware/xnulinux-hosted-real.kernel":
+            elif name == "lib/firmware/xnulinux-hosted-real.kernel" or (transport and name in storage_module_hashes):
                 require(mode & 0o170000 == 0o100000,"hosted kernel is not an archive regular file")
                 digest=hashlib.sha256()
                 while n:
                     chunk=f.read(min(n,1024*1024))
                     require(chunk,"truncated hosted kernel archive entry")
                     digest.update(chunk); n-=len(chunk)
-                firmware_sha=digest.hexdigest()
+                if name=="lib/firmware/xnulinux-hosted-real.kernel":
+                    firmware_sha=digest.hexdigest()
+                else:
+                    module_hashes[name]=digest.hexdigest()
+                    require(module_hashes[name]==storage_module_hashes[name],"storage archive module identity mismatch")
             else:
                 f.seek(n,os.SEEK_CUR)
             pad()
@@ -287,6 +333,11 @@ def check_ramdisk_initramfs(path,expected):
 def check_exec_ramdisk_initramfs(path,expected):
     return check_disk_initramfs(path,expected,file=EXEC_RAMDISK_FILE,marker=EXEC_RAMDISK_MARKER,
         entries=EXEC_RAMDISK_ENTRIES,payload_sha=EXEC_RAMDISK_SHA256)
+
+
+def check_storage_initramfs(path,expected,module_hashes):
+    return check_disk_initramfs(path,expected,file=storage.FILE,marker=storage.MARKER,
+        entries=STORAGE_ENTRIES,payload_sha=storage.FIXTURE_SHA256,storage_module_hashes=module_hashes)
 
 
 def check_exec_generator():
@@ -444,7 +495,7 @@ def mockfs_stage_evidence(serial_text,debugger_text,qmp_registers,addr,stage_sym
             "root_log_seen":bool(roots),"native_mount_completed":True,"stop_symbol":stage_symbol,"before_user_exec":True,"user_executed":False}
 
 
-def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None, mockfs=None, *, pid1_prewake=False,pid1_ring0=False,pid1_ast_entry=False,pid1_bsdinit_entry=False,pid1_entitlement_entry=False,pid1_profile=pid1.ORIGINAL):
+def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None, mockfs=None, *, pid1_prewake=False,pid1_ring0=False,pid1_ast_entry=False,pid1_bsdinit_entry=False,pid1_entitlement_entry=False,pid1_profile=pid1.ORIGINAL,storage_transport=None):
     # No quit/detach/continue after the breakpoint! The orchestration process
     # holds stdin open and destroys the VM over QMP before releasing GDB.
     require(re.fullmatch(r"/tmp/[A-Za-z0-9_/.-]+", str(sock)), "unsafe UNIX socket path")
@@ -464,9 +515,16 @@ def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None, mockfs=None, 
                 mockfs.get("guard")==pid1_profile.symbols[EXEC_RAMDISK_GUARD] and
                 mockfs.get("late_guard")==pid1_profile.symbols[EXEC_RAMDISK_SYMBOL],
                 "invalid PID1 pre-wake breakpoint/guard/read configuration")
+    if storage_transport is not None:
+        require(ramdisk is None and mockfs is None and not any((pid1_prewake,pid1_ring0,pid1_ast_entry,pid1_bsdinit_entry,pid1_entitlement_entry))
+                and not expectations and not reads and addr==storage_transport["target"],
+                "invalid storage completion configuration")
+        storage.validate_layout(storage_transport)
     lines = ["set pagination off", "set confirm off", "set width 0",
              "set architecture i386:x86-64", "set remotetimeout 10",
              f"target remote {sock}", f"hbreak *0x{addr:x}"]
+    if storage_transport is not None:
+        lines.extend(f"hbreak *0x{guard:x}" for guard in storage_transport["guards"])
     if mockfs is not None:
         require(ramdisk is None,"mutually exclusive disk observations")
         guard=mockfs["guard"]
@@ -510,6 +568,8 @@ def gdb_commands(sock, addr, expectations, reads=(), ramdisk=None, mockfs=None, 
         lines += bsdinit.observations()[0]
     if pid1_entitlement_entry:
         lines += entitlement.observations()[0]
+    if storage_transport is not None:
+        lines += storage.observations(storage_transport)
     lines += ["  if $xnustage_ok", r"    echo \nXNUSTAGE:BREAKPOINT_REACHED\n",
               "  else", r"    echo \nXNUSTAGE:EXPECTATION_FAILED\n", "  end", "end"]
     return "\n".join(lines) + "\n"
@@ -673,6 +733,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="validate inputs/symbols only; no VM or compilation")
     parser.add_argument("--trace", action="store_true", help="optional interrupt/guest-error trace (64 MiB child file limit)")
     fixture=parser.add_mutually_exclusive_group()
+    fixture.add_argument("--storage-transport-fixture",action="store_true",help="original generated nonbootable 4MiB GPT/ext2 transport, exact native completion breakpoint before mount or user execution")
     fixture.add_argument("--ramdisk-fixture", action="store_true", help="only generated 64KiB pattern; stop before _vfs_mountroot")
     fixture.add_argument("--exec-ramdisk-fixture", action="store_true", help="only generated static 64KiB Mach-O; certify native MOCKFS then stop at pre-exec _bsdinit_task or earlier _devfs_kernel_mount, no user execution")
     fixture.add_argument("--pid1-prewake-fixture",action="store_true",help="exact audited DEVELOPMENT artifacts only: native MOCKFS and PID1 task/blocked-thread proof, stop just before task wake; new artifact also proves host root registration; no user execution")
@@ -697,7 +758,7 @@ def main():
     opts = parser.parse_args()
     pid1_fixture=opts.pid1_prewake_fixture or opts.pid1_ring0_fixture or opts.pid1_ast_entry_fixture or opts.pid1_bsdinit_entry_fixture or opts.pid1_entitlement_entry_fixture
     exec_fixture=opts.exec_ramdisk_fixture or pid1_fixture
-    budget=work_budget(opts.timeout,opts.ramdisk_fixture or exec_fixture)
+    budget=work_budget(opts.timeout,opts.ramdisk_fixture or exec_fixture or opts.storage_transport_fixture)
     deadline=time.monotonic()+budget
     require(os.geteuid() != 0 and sys.platform == "linux", "run as an ordinary Linux user")
     signal.signal(signal.SIGTERM, interrupted)
@@ -712,7 +773,10 @@ def main():
         require(expected==ring0.SHA,"Ring0 fixture requires exact audited registered-root kernel SHA")
     firmware, linux, fki, xnu = [p.resolve(strict=True) for p in (opts.hosted_kernel, opts.linux_bzimage, opts.fki, opts.xnu)]
     env = dict(os.environ, LC_ALL="C", DEBUGINFOD_URLS="")
-    prepare_mode, opts.symbol = select_stage_mode(opts.ramdisk_fixture, opts.symbol, opts.exec_ramdisk_fixture,opts.pid1_prewake_fixture,opts.pid1_ring0_fixture,opts.pid1_ast_entry_fixture,opts.pid1_bsdinit_entry_fixture,opts.pid1_entitlement_entry_fixture)
+    prepare_mode, opts.symbol = select_stage_mode(opts.ramdisk_fixture, opts.symbol, opts.exec_ramdisk_fixture,opts.pid1_prewake_fixture,opts.pid1_ring0_fixture,opts.pid1_ast_entry_fixture,opts.pid1_bsdinit_entry_fixture,opts.pid1_entitlement_entry_fixture,opts.storage_transport_fixture)
+    if opts.storage_transport_fixture:
+        require(not (opts.expect_u32 or opts.read_u32 or opts.read_u64 or opts.trace),
+                "storage fixture requires only fixed native observations and no trace")
     if pid1_fixture:
         if pid1_profile.host_module_hashes is not None:
             require((sha(fki),sha(xnu))==pid1_profile.host_module_hashes,
@@ -722,6 +786,8 @@ def main():
     stage_args = [prepare_mode, firmware, expected, linux, fki, xnu]
     check = bounded_command(["bash", HERE/"qemu-smoke.sh", "--check", *stage_args], env, remaining_timeout(deadline,30))
     print(check, end="", flush=True)
+    if opts.storage_transport_fixture:
+        storage_modules={"fki_x86.ko":storage.module_sha(fki),"xnu_x86.ko":storage.module_sha(xnu)}
     nm = shutil.which("llvm-nm")
     require(nm is not None, "install llvm-nm")
     require(sha(firmware) == expected, "hosted kernel SHA changed before symbol lookup")
@@ -729,7 +795,12 @@ def main():
     require(sha(firmware) == expected, "hosted kernel SHA changed during symbol lookup")
     addr = entitlement.verify_symbols(symbols,resolve,expected) if opts.pid1_entitlement_entry_fixture else bsdinit.verify_symbols(symbols,resolve,expected) if opts.pid1_bsdinit_entry_fixture else ast.verify_symbols(symbols,resolve,expected) if opts.pid1_ast_entry_fixture else ring0.verify_symbols(symbols,resolve,expected) if opts.pid1_ring0_fixture else pid1.verify_symbols(symbols,resolve,expected) if opts.pid1_prewake_fixture else resolve(symbols, opts.symbol, True)
     expectations = [parse_expect(spec, symbols) for spec in opts.expect_u32]
-    ramdisk = mockfs = None
+    ramdisk = mockfs = storage_transport = None
+    if opts.storage_transport_fixture:
+        storage_transport=storage.layout(symbols,resolve)
+        require(addr==storage_transport["target"],"storage completion address mismatch")
+        storage.verify_kernel(firmware,storage_transport)
+        require(sha(firmware)==expected,"storage kernel SHA changed during section validation")
     if opts.ramdisk_fixture:
         expectations.append(parse_expect("_rootdevice=0x0030646d", symbols)) # "md0\0" little-endian
         expectations.append(parse_expect(RAMDISK_WITNESS+"=1",symbols))
@@ -746,7 +817,7 @@ def main():
         expectations.append(parse_expect("_rootdevice=0x0030646d",symbols))
     reads = ([parse_read(spec, symbols, 4) for spec in opts.read_u32] +
              [parse_read(spec, symbols, 8) for spec in opts.read_u64])
-    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) + (20 if ramdisk else 0) + (mockfs["bytes"] if mockfs else 0) + (sum(pid1.field_widths(pid1_profile).values()) if opts.pid1_prewake_fixture else 0) + (sum(ring0.FIELDS.values()) if opts.pid1_ring0_fixture else 0) + (sum(ast.FIELDS.values()) if opts.pid1_ast_entry_fixture else 0) + (sum(bsdinit.FIELDS.values()) if opts.pid1_bsdinit_entry_fixture else 0) + (sum(entitlement.FIELDS.values()) if opts.pid1_entitlement_entry_fixture else 0) <= 4096,
+    require(sum(width * count for _, _, width, count in reads) + 4 * len(expectations) + (20 if ramdisk else 0) + (mockfs["bytes"] if mockfs else 0) + (sum(pid1.field_widths(pid1_profile).values()) if opts.pid1_prewake_fixture else 0) + (sum(ring0.FIELDS.values()) if opts.pid1_ring0_fixture else 0) + (sum(ast.FIELDS.values()) if opts.pid1_ast_entry_fixture else 0) + (sum(bsdinit.FIELDS.values()) if opts.pid1_bsdinit_entry_fixture else 0) + (sum(entitlement.FIELDS.values()) if opts.pid1_entitlement_entry_fixture else 0) + (storage.validate_layout(storage_transport) if storage_transport is not None else 0) <= 4096,
             "guest observation exceeds 4096 total bytes")
     stop_label=opts.symbol+f"+0x{pid1_profile.stop-pid1_profile.entry:x}" if opts.pid1_prewake_fixture else opts.symbol
     print(f"Breakpoint: {stop_label}=0x{addr:x}", flush=True)
@@ -770,17 +841,19 @@ def main():
     require(initramfs.is_relative_to(work) and initramfs.is_file(), "initramfs escaped private work dir")
     require(sha(firmware) == expected, "hosted kernel SHA changed before boot")
     fixture_manifest=check_ramdisk_initramfs(initramfs,expected) if opts.ramdisk_fixture else None
+    if opts.storage_transport_fixture:
+        fixture_manifest=check_storage_initramfs(initramfs,expected,storage_modules)
     if exec_fixture:
         fixture_manifest=check_exec_ramdisk_initramfs(initramfs,expected)
         fixture_manifest["generated_manifest"]=check_exec_manifest(initramfs.parent/"smoke-exec-manifest.json")
     sock = work/"gdb.sock"
     qmp_path = work/"qmp.sock"
     commands = work/"break.gdb"
-    commands.write_text(gdb_commands(sock, addr, expectations, reads, ramdisk, mockfs,pid1_prewake=opts.pid1_prewake_fixture,pid1_ring0=opts.pid1_ring0_fixture,pid1_ast_entry=opts.pid1_ast_entry_fixture,pid1_bsdinit_entry=opts.pid1_bsdinit_entry_fixture,pid1_entitlement_entry=opts.pid1_entitlement_entry_fixture,pid1_profile=pid1_profile))
+    commands.write_text(gdb_commands(sock, addr, expectations, reads, ramdisk, mockfs,pid1_prewake=opts.pid1_prewake_fixture,pid1_ring0=opts.pid1_ring0_fixture,pid1_ast_entry=opts.pid1_ast_entry_fixture,pid1_bsdinit_entry=opts.pid1_bsdinit_entry_fixture,pid1_entitlement_entry=opts.pid1_entitlement_entry_fixture,pid1_profile=pid1_profile,storage_transport=storage_transport))
     evidence = {"kernel_sha256": expected, "symbol": opts.symbol, "address": hex(addr),
                 "expectations": expectations, "reads": reads, "work_timeout_seconds":budget}
     if fixture_manifest is not None:
-        evidence["exec_ramdisk_fixture" if exec_fixture else "ramdisk_fixture"]=fixture_manifest
+        evidence["storage_transport_fixture" if opts.storage_transport_fixture else "exec_ramdisk_fixture" if exec_fixture else "ramdisk_fixture"]=fixture_manifest
     if opts.pid1_prewake_fixture:
         evidence["pid1_prewake_fixture"]=True
         evidence["stop_instruction"]=stop_label
@@ -813,10 +886,12 @@ def main():
         wait_socket(qmp_path, vm, stop)
         qmp = QMP(qmp_path,deadline=stop)
         require(qmp.command("query-status").get("running") is False, "QEMU not initially paused")
-        if opts.ramdisk_fixture or exec_fixture:
+        if opts.ramdisk_fixture or exec_fixture or opts.storage_transport_fixture:
             disks=qmp.command("query-block")
             require(isinstance(disks,list) and all(isinstance(d,dict) and not d.get("inserted") for d in disks),
                     "ramdisk fixture must not have QEMU block media")
+            if opts.storage_transport_fixture:
+                require(disks==[],"storage fixture requires zero QEMU block devices")
             evidence["qmp_block_devices"]=disks
         wait_socket(sock, vm, stop)
         with (work/"gdb-stop.log").open("wb") as gout:
@@ -832,6 +907,8 @@ def main():
         evidence["marker"] = marker
         require(vm.poll() is None and gdb.poll() is None, "VM or debugger exited before stop verification")
         require(qmp.command("query-status").get("running") is False, "breakpoint did not stop VM")
+        if opts.storage_transport_fixture:
+            require(qmp.command("query-block")==[],"unexpected QEMU block devices at storage breakpoint")
     except (Exception, KeyboardInterrupt) as exc:
         evidence["failure"] = str(exc) or "interrupted"
     finally:
@@ -847,6 +924,13 @@ def main():
         # trace. An external kill during proof cannot erase the stop record,
         # and such a preliminary result never claims fixture certification.
         publish_result(work/"result.json",evidence)
+        if opts.storage_transport_fixture and marker == "XNUSTAGE:BREAKPOINT_REACHED" and "failure" not in evidence:
+            try:
+                evidence["storage_transport_proof"]=storage.prove((work/"serial.log").read_text(errors="replace"),
+                    (work/"gdb-stop.log").read_text(errors="replace"),evidence.get("registers",""),addr,
+                    fixture_manifest["sector_sha256"],debugger_observation,DISK_UPCALL,RAMDISK_FAILURE,MARKERS)
+            except (RuntimeError,OSError) as exc:
+                evidence["failure"]=str(exc)
         if opts.ramdisk_fixture and marker == "XNUSTAGE:BREAKPOINT_REACHED" and "failure" not in evidence:
             try:
                 evidence["ramdisk_proof"]=ramdisk_stage_evidence((work/"serial.log").read_text(errors="replace"),
@@ -890,7 +974,10 @@ def main():
               and evidence.get("status_before_stop", {}).get("running") is False
               and evidence.get("status_after_stop", {}).get("running") is False
               and evidence.get("qemu_exit") == 0)
-    if opts.ramdisk_fixture and passed:
+    if opts.storage_transport_fixture and passed:
+        require(evidence.get("storage_transport_proof",{}).get("before_mount") is True,"missing native storage transport proof")
+        print("PASS: native md0 DKIOC geometry, exact GPT/ext2 sectors and EOF residual; stopped before mount or any user execution.",work)
+    elif opts.ramdisk_fixture and passed:
         require(evidence.get("ramdisk_proof",{}).get("before_mount") is True,"missing pre-mount proof")
         print("PASS: native md0 first/last sector proof and root selection; stopped before vfs_mountroot, no filesystem mounted.",work)
     elif opts.pid1_entitlement_entry_fixture and passed:

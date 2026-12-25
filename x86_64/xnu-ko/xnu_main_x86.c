@@ -50,6 +50,9 @@ MODULE_PARM_DESC(smoke_ramdisk, "Opt in to the fixed generated read-only smoke r
 static bool smoke_exec_ramdisk;
 module_param(smoke_exec_ramdisk, bool, 0444);
 MODULE_PARM_DESC(smoke_exec_ramdisk, "Opt in to the fixed generated read-only MOCKFS executable fixture");
+static bool smoke_storage_transport;
+module_param(smoke_storage_transport, bool, 0444);
+MODULE_PARM_DESC(smoke_storage_transport, "Opt in to the fixed generated read-only nonbootable GPT/ext2 transport fixture");
 static int nr_cpus = 1;
 module_param(nr_cpus, int, 0444);
 static int allow_unhosted;
@@ -205,6 +208,7 @@ static int register_kernel_tables_snapshot(const struct xnu_descriptor_layout *d
 	snapshot->verify_rng = xnu_rng_verify_guest;
 	snapshot->smoke_ramdisk = smoke_ramdisk;
 	snapshot->smoke_exec_ramdisk = smoke_exec_ramdisk;
+	snapshot->smoke_storage_transport = smoke_storage_transport;
 	if (!xnu_desc_layout_valid(snapshot) || !fki_rng_bounce_layout_valid(snapshot) ||
 	    memchr_inv((const char *)mem.kc.va + snapshot->rng_offset, 0,
 	    LINUX64_REPLY_PAGE_SIZE)) {
@@ -1282,8 +1286,25 @@ static int __init xnu_x86_init(void)
 	struct x86_boot_args *ba;
 	int err;
 
-	if (smoke_ramdisk && smoke_exec_ramdisk) {
+	if ((unsigned int)smoke_ramdisk + (unsigned int)smoke_exec_ramdisk +
+	    (unsigned int)smoke_storage_transport > 1) {
 		pr_err("xnu86: select only one synthetic read-only ramdisk fixture\n");
+		return -EINVAL;
+	}
+	/* Storage transport is a prepared, nonbootable diagnostic only. Its
+	 * controller must bind the trusted DEVELOPMENT kernel hash. This
+	 * fixed firmware name and boot-line check prevent accidental use of the
+	 * fixture with a default, alternate-root, or executable smoke run;
+	 * neither is an authenticity check. */
+	if (smoke_storage_transport) {
+		if (!image || strcmp(image, "xnulinux-hosted-real.kernel") ||
+		    !boot_line || strcmp(boot_line,
+		    "-v mmio_uart=0 rd=md0 linux64-smoke-storage-transport")) {
+			pr_err("xnu86: storage transport requires the exact prepared firmware and boot line\n");
+			return -EINVAL;
+		}
+	} else if (boot_line && strstr(boot_line, "linux64-smoke-storage-transport")) {
+		pr_err("xnu86: storage transport boot line requires its distinct fixture opt-in\n");
 		return -EINVAL;
 	}
 	if (!conservative_boot || kprintf_probe || allow_unhosted) {
@@ -1333,6 +1354,27 @@ static int __init xnu_x86_init(void)
 		pr_err("xnu86: invalid hosted ABI: need executable vstart and two distinct aligned data slots\n");
 		fki_blob_put(blob);
 		return -ENOEXEC;
+	}
+
+	if (smoke_storage_transport) {
+		u64_t witness = macho_x86_sym(&img, "_linux64_smoke_storage_verified");
+		u64_t complete = macho_x86_sym(&img, "_mdev_storage_probe_complete");
+
+		/* Do not enter an older/alternate diagnostic kernel without the
+		 * dedicated DEVELOPMENT stop and witness. The prepared controller
+		 * checks their section metadata and artifact hash independently.
+		 * These addresses are never used as loader write targets. */
+		if (img.filetype != MH_EXECUTE || img.vmhigh <= img.vmlow ||
+		    !witness || (witness & 3) || witness < img.vmlow ||
+		    witness >= img.vmhigh || img.vmhigh - witness < 4 ||
+		    !complete || complete < img.vmlow || complete >= img.vmhigh ||
+		    (complete >= witness && complete - witness < 4) ||
+		    !macho_x86_boot_trap_span(&img, complete) ||
+		    macho_x86_sym(&img, "_linux64_smoke_alt_root")) {
+			pr_err("xnu86: storage transport requires its dedicated DEVELOPMENT witness and terminal stop\n");
+			fki_blob_put(blob);
+			return -ENOEXEC;
+		}
 	}
 
 	total = (u64_t)ram_mb << 20;

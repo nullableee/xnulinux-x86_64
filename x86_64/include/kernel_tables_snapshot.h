@@ -48,6 +48,8 @@ struct xnu_kernel_tables_snapshot {
 	unsigned int smoke_ramdisk;
 	/* Distinct opt-in original static Mach-O development fixture. */
 	unsigned int smoke_exec_ramdisk;
+	/* Distinct opt-in original non-executable storage transport fixture. */
+	unsigned int smoke_storage_transport;
 };
 
 /* The boot page-table walk is restricted to the KC scratch view inside the

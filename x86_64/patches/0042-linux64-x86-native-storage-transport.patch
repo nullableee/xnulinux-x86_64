@@ -1,0 +1,288 @@
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -961,6 +961,234 @@
+ 	linux64_smoke_ramdisk_verified = 1;
+ 	printf("LINUX64: native md0 read-only first/last sector proof PASS (1024 bytes)\n");
+ }
++
++/* This is a separate, explicitly opted-in, nonbootable 4 MiB fixture.
++ * Retain only actual native bytes/geometry for a debugger to validate against
++ * the host-pinned original. The proof never chooses or mounts a filesystem. */
++volatile uint32_t linux64_smoke_storage_verified;
++volatile uint32_t linux64_smoke_storage_dev;
++volatile uint32_t linux64_smoke_storage_md0;
++volatile uint64_t linux64_smoke_storage_bytes;
++volatile uint32_t linux64_smoke_storage_block_size;
++volatile uint64_t linux64_smoke_storage_block_count;
++volatile uint32_t linux64_smoke_storage_writable;
++volatile uint32_t linux64_smoke_storage_checks;
++volatile uint32_t linux64_smoke_storage_eof_resid;
++volatile uint8_t linux64_smoke_storage_sectors[6][512] __attribute__((aligned(8)));
++
++/* STORAGE_METADATA_BEGIN: fixed fixture metadata only, not a GPT/FS parser.
++ * These helpers never interpret offsets or lengths from untrusted metadata. */
++static uint64_t
++mdev_storage_le(const volatile uint8_t *p, unsigned int n)
++{
++	uint64_t v = 0;
++	for (unsigned int i = 0; i < n; i++) {
++		v |= (uint64_t)p[i] << (i * 8);
++	}
++	return v;
++}
++
++static boolean_t
++mdev_storage_equal(const volatile uint8_t *p, const uint8_t *expected, unsigned int n)
++{
++	for (unsigned int i = 0; i < n; i++) {
++		if (p[i] != expected[i]) {
++			return FALSE;
++		}
++	}
++	return TRUE;
++}
++
++static boolean_t
++mdev_storage_mbr(const volatile uint8_t *p)
++{
++	for (unsigned int i = 0; i < 446; i++) {
++		if (p[i] != 0) {
++			return FALSE;
++		}
++	}
++	return p[446] == 0 && p[450] == 0xee && mdev_storage_le(p + 454, 4) == 1 &&
++	       mdev_storage_le(p + 458, 4) == 8191 && mdev_storage_le(p + 510, 2) == 0xaa55;
++}
++
++static boolean_t
++mdev_storage_gpt(const volatile uint8_t *p, boolean_t backup)
++{
++	static const uint8_t disk_guid[] = {
++		0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x43,
++		0x84, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
++	};
++	uint32_t crc = UINT32_MAX;
++	/* Header is exactly 92 bytes; zero its checksum field for IEEE CRC-32. */
++	for (unsigned int i = 0; i < 92; i++) {
++		crc ^= (i >= 16 && i < 20) ? 0 : p[i];
++		for (unsigned int j = 0; j < 8; j++) {
++			crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
++		}
++	}
++	return mdev_storage_equal(p, (const uint8_t *)"EFI PART", 8) &&
++	       mdev_storage_le(p + 8, 4) == 0x10000 && mdev_storage_le(p + 12, 4) == 92 &&
++	       mdev_storage_le(p + 16, 4) == (crc ^ UINT32_MAX) && mdev_storage_le(p + 20, 4) == 0 &&
++	       mdev_storage_le(p + 24, 8) == (backup ? 8191 : 1) &&
++	       mdev_storage_le(p + 32, 8) == (backup ? 1 : 8191) &&
++	       mdev_storage_le(p + 40, 8) == 34 && mdev_storage_le(p + 48, 8) == 8158 &&
++	       mdev_storage_equal(p + 56, disk_guid, sizeof(disk_guid)) &&
++	       mdev_storage_le(p + 72, 8) == (backup ? 8159 : 2) &&
++	       mdev_storage_le(p + 80, 4) == 128 && mdev_storage_le(p + 84, 4) == 128 &&
++	       mdev_storage_le(p + 88, 4) == 0x75aeed10u;
++}
++
++static boolean_t
++mdev_storage_gpt_entry(const volatile uint8_t *p)
++{
++	static const uint8_t linux_type[] = {
++		0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47,
++		0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
++	};
++	static const uint8_t part_guid[] = {
++		0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44,
++		0x85, 0x55, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
++	};
++	static const uint8_t label[] = "XNU_TRANSPORT";
++	for (unsigned int i = 0; i < sizeof(label); i++) {
++		if (p[56 + 2 * i] != label[i] || p[57 + 2 * i] != 0) {
++			return FALSE;
++		}
++	}
++	return mdev_storage_equal(p, linux_type, sizeof(linux_type)) &&
++	       mdev_storage_equal(p + 16, part_guid, sizeof(part_guid)) &&
++	       mdev_storage_le(p + 32, 8) == 2048 && mdev_storage_le(p + 40, 8) == 6143 &&
++	       mdev_storage_le(p + 48, 8) == 0;
++}
++
++static boolean_t
++mdev_storage_ext2(const volatile uint8_t *p)
++{
++	static const uint8_t fs_uuid[] = {
++		0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0x4d, 0xef,
++		0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
++	};
++	static const uint8_t label[] = "XNU_TRANSPORT";
++	/* Only the fixed synthetic superblock fields are interpreted; no mount. */
++	return mdev_storage_le(p + 4, 4) == 2048 && mdev_storage_le(p + 8, 4) == 0 &&
++	       mdev_storage_le(p + 24, 4) == 0 && mdev_storage_le(p + 56, 2) == 0xef53 &&
++	       mdev_storage_le(p + 58, 2) == 1 && mdev_storage_le(p + 88, 2) == 256 &&
++	       mdev_storage_equal(p + 104, fs_uuid, sizeof(fs_uuid)) &&
++	       mdev_storage_equal(p + 120, label, sizeof(label));
++}
++/* STORAGE_METADATA_END */
++
++/* A debugger must stop at this real call before mount. If no debugger is
++ * listening, fail-stop instead of letting the transport fixture become root. */
++void mdev_storage_probe_complete(void) __attribute__((noinline, noreturn));
++void
++mdev_storage_probe_complete(void)
++{
++	panic("LINUX64 storage smoke: completed; stop before root mount required");
++}
++
++static void
++mdev_storage_transport_probe(dev_t dev, uint64_t size)
++{
++	const daddr64_t sectors[] = { 0, 1, 2, 2050, 2051, 8191 };
++	const dev_t md0 = mdevlookup(0);
++	vnode_t vp = NULLVP;
++	buf_t bp = NULL;
++	uint32_t block_size = UINT32_MAX, writable = UINT32_MAX;
++	uint64_t block_count = UINT64_MAX;
++	int error, close_error;
++
++	if (size != 4194304 || dev == (dev_t)-1 || minor(dev) != 0 || md0 != dev ||
++	    mdev[0].mdFlags != (mdHost | mdRO | mdInited) || mdev[0].mdBDev != dev ||
++	    mdev[0].mdBase != 0 || ((uint64_t)mdev[0].mdSize << 12) != size ||
++	    mdev[0].mdSecsize != DEV_BSIZE || mdev[0].mdbdevb == NULL || mdev[0].mdcdevb == NULL) {
++		panic("LINUX64 storage smoke: unexpected host device/geometry");
++	}
++	error = bdevvp(dev, &vp);
++	if (error || vp == NULLVP) {
++		panic("LINUX64 storage smoke: native bdevvp failed");
++	}
++	if (VNOP_IOCTL(vp, DKIOCGETBLOCKSIZE, (caddr_t)&block_size, 0, vfs_context_kernel()) ||
++	    VNOP_IOCTL(vp, DKIOCGETBLOCKCOUNT, (caddr_t)&block_count, 0, vfs_context_kernel()) ||
++	    VNOP_IOCTL(vp, DKIOCISWRITABLE, (caddr_t)&writable, 0, vfs_context_kernel()) ||
++	    block_size != 512 || block_count != 8192 || writable != 0) {
++		error = EIO;
++		goto out;
++	}
++	linux64_smoke_storage_dev = (uint32_t)dev;
++	linux64_smoke_storage_md0 = (uint32_t)md0;
++	linux64_smoke_storage_bytes = size;
++	linux64_smoke_storage_block_size = block_size;
++	linux64_smoke_storage_block_count = block_count;
++	linux64_smoke_storage_writable = writable;
++	linux64_smoke_storage_checks = 1u;
++
++	for (unsigned int i = 0; i < sizeof(sectors) / sizeof(sectors[0]); i++) {
++		error = buf_meta_bread(vp, sectors[i], DEV_BSIZE, NOCRED, &bp);
++		if (!error && (bp == NULL || buf_count(bp) != DEV_BSIZE ||
++		    buf_resid(bp) != 0 || buf_error(bp) != 0 || buf_dataptr(bp) == 0)) {
++			error = EIO;
++		}
++		if (!error) {
++			const uint8_t *data = (const uint8_t *)buf_dataptr(bp);
++			for (unsigned int j = 0; j < DEV_BSIZE; j++) {
++				linux64_smoke_storage_sectors[i][j] = data[j];
++			}
++		}
++		if (bp != NULL) {
++			buf_markinvalid(bp);
++			buf_brelse(bp);
++			bp = NULL;
++		}
++		if (error) {
++			goto out;
++		}
++	}
++	if (!mdev_storage_mbr(linux64_smoke_storage_sectors[0])) {
++		error = EIO;
++		goto out;
++	}
++	linux64_smoke_storage_checks |= 1u << 1;
++	if (!mdev_storage_gpt(linux64_smoke_storage_sectors[1], FALSE) ||
++	    !mdev_storage_gpt_entry(linux64_smoke_storage_sectors[2])) {
++		error = EIO;
++		goto out;
++	}
++	linux64_smoke_storage_checks |= 1u << 2;
++	if (!mdev_storage_ext2(linux64_smoke_storage_sectors[3])) {
++		error = EIO;
++		goto out;
++	}
++	linux64_smoke_storage_checks |= 1u << 3;
++	if (!mdev_storage_gpt(linux64_smoke_storage_sectors[5], TRUE)) {
++		error = EIO;
++		goto out;
++	}
++	linux64_smoke_storage_checks |= 1u << 4;
++
++	/* At exactly EOF native strategy completes a read with full residual. */
++	error = buf_meta_bread(vp, (daddr64_t)block_count, DEV_BSIZE, NOCRED, &bp);
++	if (!error && (bp == NULL || buf_count(bp) != DEV_BSIZE ||
++	    buf_resid(bp) != DEV_BSIZE || buf_error(bp) != 0)) {
++		error = EIO;
++	}
++	if (!error) {
++		linux64_smoke_storage_eof_resid = (uint32_t)buf_resid(bp);
++		linux64_smoke_storage_checks |= 1u << 5;
++	}
++	if (bp != NULL) {
++		buf_markinvalid(bp);
++		buf_brelse(bp);
++	}
++out:
++	close_error = vnode_close(vp, FREAD, vfs_context_kernel());
++	if (error || close_error) {
++		panic("LINUX64 storage smoke: native read proof failed (%d, %d)", error, close_error);
++	}
++	linux64_smoke_storage_checks |= 1u << 6;
++	linux64_smoke_storage_verified = 1;
++	mdev_storage_probe_complete();
++}
+ #endif
+ 
+ /* Discover the one explicitly provided immutable host disk, if any. */
+@@ -970,9 +1198,11 @@
+ 	uint64_t bytes;
+ 	dev_t dev;
+ #if DEVELOPMENT
+-	boolean_t smoke;
++	boolean_t smoke, transport;
+ 
+ 	linux64_smoke_ramdisk_verified = 0;
++	linux64_smoke_storage_verified = 0;
++	linux64_smoke_storage_checks = 0;
+ #endif
+ 
+ 	if (!linux64_hook) {
+@@ -980,6 +1210,10 @@
+ 	}
+ #if DEVELOPMENT
+ 	smoke = PE_parse_boot_argn("linux64-smoke-ramdisk", NULL, 0);
++	transport = PE_parse_boot_argn("linux64-smoke-storage-transport", NULL, 0);
++	if (transport && (smoke || PE_parse_boot_argn("linux64-smoke-exec", NULL, 0))) {
++		panic("LINUX64 storage smoke: conflicting fixture modes");
++	}
+ #endif
+ 	bytes = linux64_ramdisk_size();
+ 	if (bytes == 0) {
+@@ -987,14 +1221,25 @@
+ 		if (smoke) {
+ 			panic("LINUX64 smoke disk: no backing fixture");
+ 		}
++		if (transport) {
++			panic("LINUX64 storage smoke: no backing fixture");
++		}
+ #endif
+ 		return -1;
+ 	}
+ 	if ((bytes & 4095) != 0 || (bytes >> 12) > UINT32_MAX) {
+ 		panic("LINUX64: invalid read-only host disk size");
+ 	}
++#if DEVELOPMENT
++	if (transport && bytes != 4194304) {
++		panic("LINUX64 storage smoke: wrong fixture size");
++	}
++#endif
+ 	dev = mdevadd_internal(-1, 0, (unsigned int)(bytes >> 12), 0, TRUE);
+ #if DEVELOPMENT
++	if (transport) {
++		mdev_storage_transport_probe(dev, bytes);
++	}
+ 	if (smoke) {
+ 		if (dev == (dev_t)-1) {
+ 			panic("LINUX64 smoke disk: native registration failed");

@@ -274,6 +274,19 @@ int main(void) {
     deny_before_dispatch(&f,F,8);
     actual.cr3=KERNEL_ROOT;
     assert(fki_bounded_capture(&proof)==&actual);
+    /* Storage transport must never opt into dynamic task roots or user
+     * entry, including while its real canonical kernel root is valid. */
+    f.l.smoke_storage_transport=1;
+    deny_pair(&f,LINUX64_CALL_PMAP_REGISTER,F,U);
+    deny_pair(&f,LINUX64_CALL_PMAP_UNREGISTER,F,U);
+    assert(actual.cr3==KERNEL_ROOT);
+    assert(fixture_hook(LINUX64_CALL_USER_ENTER,0x100001000ULL,0)==1&&!n_user_enter);
+    assert(strstr(last_error,"prohibited for storage transport fixture"));
+    kernel_tables_registration.state.task_roots=&f.r;
+    deny_before_dispatch(&f,KERNEL_ROOT,8);
+    kernel_tables_registration.state.task_roots=NULL;
+    f.l.smoke_storage_transport=0;
+    assert(fixture_hook(LINUX64_CALL_USER_ENTER,0x100001000ULL,0)==0&&n_user_enter==1);
     capture_valid=false;
     unsigned before=root_side_effects;
     assert(fixture_hook(LINUX64_CALL_LOG_WORD,0,0)==1);

@@ -15,6 +15,7 @@
 #include "fki_aes_bounce.h"
 #include "fki_disk_bounce.h"
 #include "fki_smoke_exec.h"
+#include "fki_smoke_storage_transport.h"
 #include "fki_task_roots.h"
 #include <crypto/aes.h>
 #include <crypto/sha2.h>
@@ -159,8 +160,15 @@ static bool fki_smoke_backing_matches(const struct xnu_kernel_tables_snapshot *l
 	_Static_assert(sizeof(fki_smoke_exec_sha256) == SHA256_DIGEST_SIZE,
 	    "executable fixture digest size");
 
-	if (!fki_disk_policy_valid(ledger) || !disk || bytes != FKI_SMOKE_DISK_BYTES)
+	_Static_assert(sizeof(fki_smoke_storage_transport_sha256) == SHA256_DIGEST_SIZE,
+	    "storage transport fixture digest size");
+	if (!fki_disk_policy_valid(ledger) || !disk || !bytes ||
+	    bytes != fki_disk_fixture_bytes(ledger))
 		return false;
+	if (ledger->smoke_storage_transport) {
+		sha256(disk, bytes, digest);
+		return !memcmp(digest, fki_smoke_storage_transport_sha256, sizeof(digest));
+	}
 	if (ledger->smoke_exec_ramdisk) {
 		sha256(disk, bytes, digest);
 		return !memcmp(digest, fki_smoke_exec_sha256, sizeof(digest));
@@ -179,19 +187,27 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 	const struct firmware *fw = NULL;
 	struct device *dev;
 	unsigned char *disk;
-	unsigned int i;
+	unsigned int i, bytes;
+	const char *name;
 	int err;
 
 	if (!fki_disk_policy_valid(ledger) || !out)
 		return -EINVAL;
-	if (!ledger->smoke_ramdisk && !ledger->smoke_exec_ramdisk) {
+	bytes = fki_disk_fixture_bytes(ledger);
+	if (!bytes) {
 		*out = NULL;
 		return 0;
 	}
-	disk = vzalloc(FKI_SMOKE_DISK_BYTES);
+	if (ledger->smoke_storage_transport)
+		name = FKI_SMOKE_STORAGE_TRANSPORT_NAME;
+	else if (ledger->smoke_exec_ramdisk)
+		name = FKI_SMOKE_EXEC_NAME;
+	else
+		name = FKI_SMOKE_DISK_NAME;
+	disk = vzalloc(bytes);
 	if (!disk)
 		return -ENOMEM;
-	for (i = 0; i < FKI_SMOKE_DISK_BYTES; i += PAGE_SIZE) {
+	for (i = 0; i < bytes; i += PAGE_SIZE) {
 		if (!kernel_tables_page_private(ledger, disk + i)) {
 			err = -EACCES;
 			goto fail;
@@ -210,9 +226,7 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 		err = -ENODEV;
 		goto fail;
 	}
-	err = request_firmware_into_buf(&fw,
-	    ledger->smoke_exec_ramdisk ? FKI_SMOKE_EXEC_NAME : FKI_SMOKE_DISK_NAME,
-	    dev, disk, FKI_SMOKE_DISK_BYTES);
+	err = request_firmware_into_buf(&fw, name, dev, disk, bytes);
 	if (!err) {
 		if (!fw) {
 			err = -ENOEXEC;
@@ -227,7 +241,7 @@ static int fki_smoke_disk_open(const struct xnu_kernel_tables_snapshot *ledger,
 	root_device_unregister(dev);
 	if (err)
 		goto fail;
-	if (!fki_smoke_backing_matches(ledger, disk, FKI_SMOKE_DISK_BYTES)) {
+	if (!fki_smoke_backing_matches(ledger, disk, bytes)) {
 		err = -ENOEXEC;
 		goto fail;
 	}
@@ -322,7 +336,10 @@ int xnu_hook_set_kernel_tables_verify(xnu_hook_kernel_tables_fn fn,
 		vfree(copy);
 		return err;
 	}
-	if (disk && copy->smoke_exec_ramdisk)
+	if (disk && copy->smoke_storage_transport)
+		pr_info("xnu: synthetic read-only storage transport registered (%u bytes, SHA256 verified)\n",
+		    FKI_SMOKE_STORAGE_TRANSPORT_BYTES);
+	else if (disk && copy->smoke_exec_ramdisk)
 		pr_info("xnu: synthetic read-only smoke executable registered (%u bytes, SHA256 verified)\n",
 		    FKI_SMOKE_EXEC_BYTES);
 	else if (disk)
@@ -360,7 +377,8 @@ static int fki_root_proof_pa(const struct fki_x86_state *state,
     if (!ledger || !state || !proof_pa || state->cs != 0x08U ||
         !state->cr3 || (state->cr3 & ~XNU_TR_PFN))
         return -EINVAL;
-    if ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1))
+    if ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1) ||
+        (roots && ledger->smoke_storage_transport))
         return -EINVAL;
     if (stage == XNU_DESC_STAGE_BOOT) {
         if (kernel_root || (roots && roots->phase) ||
@@ -623,7 +641,7 @@ static long fki_task_pair(unsigned long call, unsigned long a1, unsigned long a2
     char trace[192];
     int err = -EINVAL, n;
 
-    if (!ledger || !roots || !actual || !capture ||
+    if (!ledger || !roots || !actual || !capture || ledger->smoke_storage_transport ||
         stage != XNU_DESC_STAGE_READY ||
         (call != LINUX64_CALL_PMAP_REGISTER &&
         call != LINUX64_CALL_PMAP_UNREGISTER))
@@ -934,7 +952,13 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		return 1;
 	}
 
-	case LINUX64_CALL_USER_ENTER:
+	case LINUX64_CALL_USER_ENTER: {
+		const struct xnu_kernel_tables_snapshot *ledger =
+		    READ_ONCE(kernel_tables_registration.state.ledger);
+		if (ledger && ledger->smoke_storage_transport) {
+			pr_err("xnu: native user entry is prohibited for storage transport fixture\n");
+			return 1;
+		}
 		if (READ_ONCE(kernel_tables_registration.state.task_roots)) {
 			pr_err("xnu: native user entry is not enabled by task root registration\n");
 			return 1;
@@ -943,6 +967,7 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		if (n_user_enter == 1)
 			pr_info("xnu: first user entry at 0x%lx\n", a1);
 		return 0;
+	}
 
 	case LINUX64_CALL_KERNEL_TABLES: {
 		xnu_hook_kernel_tables_fn verify =
@@ -958,6 +983,7 @@ long xnu_hook_x86(unsigned long call, unsigned long a1, unsigned long a2)
 		if (!verify || !ledger || a2 || !capture || capture->cs != 0x08U ||
             capture->cr3 != a1 ||
             ((roots != NULL) != (ledger->smoke_exec_ramdisk == 1)) ||
+            (roots && ledger->smoke_storage_transport) ||
             kernel_tables_registration.state.desc_stage != XNU_DESC_STAGE_BOOT ||
             verify(ledger, a1)) {
 			pr_err("xnu: invalid KERNEL_TABLES request\n");

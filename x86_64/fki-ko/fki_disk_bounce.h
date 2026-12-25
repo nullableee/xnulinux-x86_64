@@ -3,6 +3,7 @@
 #define FKI_DISK_BOUNCE_H
 
 #include "fki_rng_bounce.h"
+#include "fki_smoke_storage_transport.h"
 #ifdef __KERNEL__
 #include <linux/string.h>
 #else
@@ -19,13 +20,25 @@ static inline unsigned char fki_smoke_disk_byte(unsigned int offset)
 }
 
 /* Only one immutable generated medium may be registered at a time.
- * Separate flags keep the sector-pattern fixture and executable fixture
- * from being mistaken for each other. */
+ * Separate flags distinguish the two 64KiB fixtures and the 4MiB
+ * non-executable transport fixture. */
 static inline int
 fki_disk_policy_valid(const struct xnu_kernel_tables_snapshot *l)
 {
 	return l && l->smoke_ramdisk <= 1 && l->smoke_exec_ramdisk <= 1 &&
-	    !(l->smoke_ramdisk && l->smoke_exec_ramdisk);
+	    l->smoke_storage_transport <= 1 &&
+	    l->smoke_ramdisk + l->smoke_exec_ramdisk + l->smoke_storage_transport <= 1;
+}
+
+/* Derived solely from validated, immutable host policy, never guest bytes. */
+static inline unsigned int
+fki_disk_fixture_bytes(const struct xnu_kernel_tables_snapshot *l)
+{
+	if (!fki_disk_policy_valid(l))
+		return 0;
+	if (l->smoke_storage_transport)
+		return FKI_SMOKE_STORAGE_TRANSPORT_BYTES;
+	return (l->smoke_ramdisk || l->smoke_exec_ramdisk) ? FKI_SMOKE_DISK_BYTES : 0;
 }
 
 static inline int fki_smoke_disk_pattern(const unsigned char *disk,
@@ -61,7 +74,8 @@ _Static_assert(LINUX64_RAMDISK_DATA_OFFSET + LINUX64_RAMDISK_MAX_READ <=
  * every backing page is absent from both guest RAM and explicit bridges.
  * The guest is parked, not concurrently accessing the mailbox. Real guests
  * must have reached the descriptor-ready stage; the only early exception
- * is the exact verified original synthetic alternate-root fixture. */
+ * is the exact verified original synthetic alternate-root fixture; the
+ * storage transport medium is READY-only. */
 static inline int
 fki_disk_bounce(const struct xnu_kernel_tables_snapshot *l,
     const struct fki_x86_state *capture, uint64_t tables_root,
@@ -70,12 +84,13 @@ fki_disk_bounce(const struct xnu_kernel_tables_snapshot *l,
 {
 	unsigned char *page;
 	uint64_t payload, status = 0;
+	unsigned int bytes = fki_disk_fixture_bytes(l);
 	int err;
 
 	if (!fki_disk_policy_valid(l) || !capture ||
-	    (l->smoke_ramdisk + l->smoke_exec_ramdisk) != (unsigned int)!!disk ||
+	    !!bytes != !!disk ||
 	    (stage != XNU_DESC_STAGE_READY &&
-	    (stage != XNU_DESC_STAGE_BOOT || !l->desc.smoke_root ||
+	    (l->smoke_storage_transport || stage != XNU_DESC_STAGE_BOOT || !l->desc.smoke_root ||
 	    l->desc.smoke_root >= l->desc.image_size ||
 	    l->desc.smoke_root > ~(uint64_t)0 - l->kc_pa ||
 	    capture->cr3 != l->kc_pa + l->desc.smoke_root)))
@@ -100,13 +115,13 @@ fki_disk_bounce(const struct xnu_kernel_tables_snapshot *l,
 		return err;
 	if (call == LINUX64_CALL_RAMDISK_SIZE) {
 		fki_disk_store_le64(page + LINUX64_REPLY_HEADER_SIZE,
-		    disk ? FKI_SMOKE_DISK_BYTES : 0);
+		    bytes);
 	} else {
 		/* Byte offset/length arithmetic is subtract-first and bounded;
 		 * invalid media/range are ordinary replies, not host reads. */
 		if (!disk)
 			status = 0ULL - LINUX64_RAMDISK_ENXIO;
-		else if (a1 > FKI_SMOKE_DISK_BYTES || a2 > FKI_SMOKE_DISK_BYTES - a1)
+		else if (a1 > bytes || a2 > bytes - a1)
 			status = 0ULL - LINUX64_RAMDISK_EINVAL;
 		if (status)
 			memset(page + LINUX64_RAMDISK_DATA_OFFSET, 0, a2);
