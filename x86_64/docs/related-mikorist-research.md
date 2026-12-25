@@ -39,6 +39,39 @@ older filesystem objects should be treated as interchangeable with our pinned
 sources. The December 15 launchd report is encouraging context, not a port or
 proof of macOS 26 userland.
 
+## User-supplied TheBetaFish fork
+
+The public [TheBetaFish/xnu-linux-amd64](https://github.com/TheBetaFish/xnu-linux-amd64)
+main tip was independently resolved to
+[`15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be`](https://github.com/TheBetaFish/xnu-linux-amd64/commit/15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be).
+The GitHub API comparison against the surviving December 15 Mikorist
+commit `fdc477ba67cb55a17a7563361390257c762f7746` reports 12 commits ahead,
+zero behind. Main's changed files are README/AGENTS documentation and
+assets, not new kernel or module implementation. The three separately
+examined assistant branches contain comparison documentation, reverted
+proposals or an unapplied diagnostic candidate; no new native runtime
+result was established there. This is a derivative snapshot, not evidence
+of independently advancing the technical baseline.
+
+The pinned [README](https://github.com/TheBetaFish/xnu-linux-amd64/blob/15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be/README.md)
+leaves the shell environment, launchd identity and exact version as
+unfilled placeholders. The pinned
+[PROJECT-STATE.json](https://github.com/TheBetaFish/xnu-linux-amd64/blob/15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be/PROJECT-STATE.json)
+and [December 14 changelog](https://github.com/TheBetaFish/xnu-linux-amd64/blob/15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be/CHANGELOG.md)
+distinguish the functional R112 **project-owned PID 1** shell, PTY, Mach
+IPC and HFS reads in a private Intel KVM run from Apple launchd. The later
+[December 15 Astra report](https://github.com/TheBetaFish/xnu-linux-amd64/blob/15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be/research/2026-12/dp361-interim/reports/2026-12-15-astra-source-and-recovery.md)
+and the state file's later `current_status` explicitly report original
+Apple **Monterey** launchd executing from an owner-provided 21G83 Recovery
+BaseSystem, before the subsequent host transition errors summarized above.
+Do not dismiss that claim as the earlier stand-in, or call it a working
+macOS installation: it is an owner-reported scoped run on the older XNU
+`8020.140.41`, with no independently reproduced boot here. Tahoe
+`12377.121.6` is listed as preparation, not a qualified run. Its
+[engineering history](https://github.com/TheBetaFish/xnu-linux-amd64/blob/15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be/ENGINEERING-HISTORY.md)
+also distinguishes isolated standalone/hosted observations from a full
+clean-source build, physical-PC runtime and release, which remain open.
+
 ## Independent engineering ideas worth adopting
 
 1. **Real filesystem acceptance, not transport alone.** The related project's
@@ -82,6 +115,23 @@ proof of macOS 26 userland.
    preemption or SMP. Their [host interface note](https://github.com/simlexx-k/xnulinux-x86_64/blob/5ea3e99b93fe1126dfd38f6eb707b6e4422034b4/docs/subsystems/host-interface.md)
    is a useful checklist for independent ownership and fault-routing evidence,
    not a compatible Tahoe implementation.
+4. **Investigate ordinary IOKit matching readiness, not artificial success.**
+   Their [December 14 R112 report](https://github.com/TheBetaFish/xnu-linux-amd64/blob/15d73e3c17a3b5eee80eb7564cfd8edb9a7bf2be/research/2026-12/dp361-interim/reports/2026-12-14-fusion-optimized-terminal-r112.md)
+   records an empty IOResources pass and a positive IOBSD match alongside
+   removal of two readiness waits. This suggests checking the corresponding
+   stock Tahoe matching semantics, empty-set behavior and actual device
+   publication independently, with positive/negative controls and measured
+   readiness boundaries. It does not show that the same issue exists in
+   our kernel or validate a patch. Do not fabricate devices, force a
+   readiness result, skip existing checks or assume an older IOKit ABI.
+   The current native run of our SDK 26.5 kernel
+   (`5780bb664150be3ec2930072a87dbcd7ab0b039ec02e99303be3388e1f5b4cbc`)
+   was independently checked: no additional IOBSD false-wait has been
+   demonstrated. Approximately 60 seconds elapse before the first
+   wallclock call during RTC/NVRAM discovery. This is a measured
+   boundary, not a diagnosis of the exact cause or evidence for skipping
+   readiness. The matching logic was reviewed; no production patch is
+   justified by this observation. [Native evidence](native-machodiag-evidence.md#official-sdk-265-and-source-built-firehose-native-regression).
 
 No third-party source, binaries, proprietary payload, generated data or
 unverified patch has been copied into this repository. Public availability and

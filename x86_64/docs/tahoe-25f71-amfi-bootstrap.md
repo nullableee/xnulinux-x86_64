@@ -188,10 +188,43 @@ MH_EXECUTE, 21 load command (5 568 байт), отсутствие fileset membe
 итераторах: исходный 392-байтный буфер не изменён; отдельная
 448-байтная инертная копия содержит только имя узла
 `/chosen/memory-map`. Проверены три калибровки и точные wire bytes.
-В production builder ничего не добавлялось, в fixture нет booter
+Этот host-only тест сам по себе не менял production builder; в fixture нет booter
 driver descriptors, адресов или данных доверия. Это проверка
-структуры DT без IOKit registry, kext и trust initialization;
-ошибка штатного booter map в реальном ядре всё ещё открыта.
+структуры DT без IOKit registry, kext и trust initialization.
+
+### Нативная проверка name-only discovery OSKext
+
+Отдельный opt-in QEMU тест с host modules из исходников
+`13d627dd3428f0838c1c8b6ac56919c470d7ccab` и ранее проверенным
+SDK 26.5 ядром SHA-256
+`5780bb664150be3ec2930072a87dbcd7ab0b039ec02e99303be3388e1f5b4cbc`
+прошёл (**PASS**). Native DT размером 448 байт был дополнен
+инертным узлом `/chosen/memory-map` с единственным свойством
+`name`, а не booter driver descriptors или доверенные данные.
+Наблюдались пять фаз штатного discovery: найден настоящий
+ненулевой узел, словарь насчитывает ровно одно свойство,
+`name` является OSData из 11 байт (строка `memory-map` с
+терминатором, alias совпал), штатная проверка префикса Driver
+не нашла совпадения и итератор завершился. Driver keys: 0.
+
+Аппаратная остановка RIP `0xffffff80012de65f`, CPL0, CS8,
+RFLAGS `0x82` (IF=0), `initproc=0`, до MAC/PID 1 и монтирования
+root. QMP до запуска и на остановке подтвердил отсутствие
+block devices. QEMU exit 0; время сервиса 7.423s, пик 533.2 MiB,
+swap 0. Это native нахождение и обход пустого в отношении
+драйверов словаря через штатный код, а не регистрация kext,
+сборка настоящей primary KC или инициализация AMFI.
+Обычная сборка не получает настоящих booter descriptors/trust
+assets из этой отдельной name-only fixture.
+
+| Проверенный input / результат | SHA-256 |
+| --- | --- |
+| FKI module | `0e479e2982e4d504950b7c9bec776fa1e84f1e57c1cdb2c19c328668671ec9e1` |
+| XNU module | `4c35e936b4fdd38e337269abfd21d80e8b35e1d2f1569cd530a31f92632840ef` |
+| Профиль native-map | `28044e875d26437bd5aa4d109b99d55187bfa8e3f899f728ed84aa060597b2cd` |
+| Result | `8df34223ce71bc67e67eb3c711d5e4660ce9fb807c02900d3dab7c7697435570` |
+| Serial | `aad247d315973896dc23ffdb200c820193882df4eadadbccb0349dfe89af2091` |
+| GDB | `832224ace0125cd7d6779e4a4fcad0a8c3ae489c03aec2d3f62dedb6524b2997` |
 
 **Следующая контрольная точка:** получить доказанный совместимый
 комплект подлинных ABI-входов и штатно установленный точный 25F71 с
